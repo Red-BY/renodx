@@ -21,11 +21,13 @@ Read `.agents/agents/planner.md` and follow it as your complete role definition.
 
 The `renodx` MCP server is registered for the Antigravity provider in the ACP config root (`<gemini_home>/config/mcp_config.json`, where the Gemini home is T3's antigravity provider instance directory; a copy also exists under `~/.gemini/config/mcp_config.json` for standalone use). It connects to a running RenoDX DevKit over its named pipe and answers questions about the live game: device state, tracked resources, draws, shader declarations and bindings.
 
-Tools are exposed lazily, not as native tool names. Call them through the dispatcher:
+How you call them depends on the agent tool running you. In Antigravity they are exposed lazily; call them through the dispatcher:
 
 ```
 call_mcp_tool { ServerName: "renodx", ToolName: "<tool>", Arguments: { ... } }
 ```
+
+In Claude Code they are native tools named `mcp__renodx__<tool>`.
 
 Tool names are exactly `renodx_list_connections`, `renodx_connect`, `devkit_status`, `devkit_snapshot_summary`, `devkit_queue_snapshot`, `devkit_select_device`, `devkit_list_draws`, `devkit_list_shaders`, `devkit_get_draw`, `devkit_get_shader`, `devkit_analyze_resource`.
 

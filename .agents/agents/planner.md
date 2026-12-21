@@ -43,12 +43,12 @@ Finish every response with the plan or amendment and a line `HANDOFF: implemente
 ## Token rules (apply to every plan)
 
 1. **Plan in batches.** Plan every milestone of a feature set in one run. Do not answer one small question per run.
-2. **Plans live outside the repo, as files.** You are read-only, so return the full plan text in your reply. The lead saves it to `C:\Users\Toru\.claude\plans\renodx\<name>.md`, never inside the repository. Hand-offs name the file path and the section (for example `M17`), not pasted plan text.
+2. **Plans live outside the repo, as files.** You are read-only, so return the full plan text in your reply. The lead saves it to `~/.claude/plans/renodx/<name>.md`, never inside the repository. `~` is the user's home folder (`%USERPROFILE%` on Windows); hand-offs give the expanded absolute path. Hand-offs name the file path and the section (for example `M17`), not pasted plan text.
 3. **One planner for every plan.** The same planner tier owns a plan from first draft through amendments. Implementation goes to implementer-writer. Review goes to reviewer. If the lead changes tier mid-plan, the new planner starts by reading the existing plan file.
 4. **Bounded reads.** Grep first. Read only the cited line ranges, and read a whole file only when the change needs it. Do not open large files in full.
 
 ## Hand-off checklist (every hand-off must include all of these)
 
-- **Plan file path and section**: for example `C:\Users\Toru\.claude\plans\renodx\<name>.md`, section `M18`. Never paste the plan text.
+- **Plan file path and section**: for example `~/.claude/plans/renodx/<name>.md`, section `M18`. Never paste the plan text.
 - **Commit range**: the base commit and the commit to review or build on, for example `git diff <base>..<commit>`.
 - **Rules**: this agent's definition file path, the tier used, and the repository rules that apply (CRLF, no `git add -A`, stage named files only, no single-use helpers, no changes outside the listed files).
