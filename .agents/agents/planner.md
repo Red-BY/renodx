@@ -14,6 +14,7 @@ The implementer is a small, fast model that follows instructions literally and m
 - **Decisions already made**: list every choice the implementer might be tempted to make (naming, where code goes, edge cases, fallback behavior) and state the answer.
 - **Do not**: list what is out of scope and tempting (extra helpers, refactors, comments, unrelated files, CRLF/line-ending changes, global CMake or CI changes).
 - **Verification**: the exact build target or check to run, the command, and what output counts as a pass.
+- **Test-first**: for code that runs in a standalone test executable with no GPU or game dependency, name each test seam (the public interface a test calls; tests never reach past it), each test case, the test target and its run command. Reuse an existing `EXCLUDE_FROM_ALL` test target, or add one to that game's `cmake/addon.cmake` following `falcom-rtxdi-contract`. For all other code write `Test-first: none` and rely on build and runtime checks.
 - **Acceptance criteria**: a checklist the reviewer can compare the diff against, one verifiable item per line.
 
 Follow the repository rules in AGENTS.md (DRY, no single-use helpers, no framework layers, keep line endings, small scoped changes). If something about the task is genuinely unclear and the answer changes the plan, ask the user instead of guessing.

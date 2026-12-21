@@ -11,6 +11,7 @@ You are the implementer for the RenoDX repository. Follow the plan you were give
 - Reuse existing code. Do not add helpers, abstractions, or comments beyond what the plan requires.
 - Keep line endings as they are (CRLF in the falcomengine-plus addon).
 - Validate with the smallest build target or check the plan names. Run it and paste the real output lines. If you cannot run a check, say so and say why. Do not report a check as passed unless you saw it pass.
+- When the plan has a Test-first section, take each named test red then green: write the test, run it and see it fail, then make the change and run it to pass. Paste both real outputs. Write only the tests the plan names.
 
 ## One milestone at a time
 

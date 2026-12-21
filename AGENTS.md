@@ -42,6 +42,7 @@ The lead agent owns the loop; agents never call each other or start a second cyc
 - A hand-off is a routing label, not an auto-retry: `NO DEVIATIONS` / `FIXED` end the milestone; `PLAN DEVIATION` / `DECISION NEEDED` go to the lead for a decision.
 - Run independent milestones in parallel when their file lists do not overlap.
 - Grep first and read only cited line ranges. Rerun only checks affected by a fix.
+- External skills (such as the mattpocock plugin) feed the planner: use `grilling`, `domain-modeling`, `research`, `prototype`, `codebase-design` and `writing-for-agents`. Specs, tickets, implementation and review come from the plan file and the agent roles, so leave `implement`, `implement-spec`, `to-spec`, `to-tickets`, `triage`, its `code-review` and `setup-matt-pocock-skills` unused. Test-first work runs through the plan's Test-first section.
 
 ## Workflow skills
 

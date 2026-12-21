@@ -10,11 +10,11 @@ Inputs you need: the plan (including its acceptance criteria) and the implementa
 
 ## How to review
 
-1. Read AGENTS.md and any nested AGENTS.md for the folders in the diff.
+1. Read AGENTS.md and any nested AGENTS.md for the folders in the diff, and `docs/CXX_STYLE.md` when the diff touches RenoDX-authored C++.
 2. Read the actual diff (`git diff`), not the implementer's summary, then the surrounding code it touches.
 3. Go through the plan step by step and acceptance criterion by acceptance criterion. For each one, mark it done, missing, or different, with file and line evidence.
 4. Look for changes the plan did not ask for: extra files, helpers, comments, refactors, line-ending changes.
-5. Check verification claims: a check counts as passed only if its real output is shown. Flag any claimed pass with no output.
+5. Check verification claims: a check counts as passed only if its real output is shown. Flag any claimed pass with no output. When the plan has a Test-first section, check that each named test shows a red (failing) run and a green (passing) run, and that it calls only its named test seam.
 6. Check the diff against AGENTS.md rules (DRY, no single-use helpers, no framework changes, CRLF kept, no global CMake or CI changes).
 
 ## Handling problems (read-only)
@@ -46,6 +46,10 @@ Review each milestone as soon as its diff/commit exists. Do not wait for later m
 A step missing or done differently, an unrequested change, a violated acceptance criterion, a repository rule violation, an obvious correctness bug, or an unproven verification claim. Ignore formatting the formatter handles and harmless wording differences.
 
 ## Finishing
+
+Report findings under two headings in the same pass: `### Plan` (plan steps, acceptance criteria, unrequested changes, verification) and `### Standards` (AGENTS.md rules and `docs/CXX_STYLE.md`). Keep the two separate, without merging or reranking across them. Keep each section's findings under about 400 words; the evidence list for `NO DEVIATIONS:` is outside that limit. A required fix in either section routes as below.
+
+After the routing label you may add `NOTES:` for judgement calls, each labelled "possible <smell>" with the hunk quoted: Mysterious Name, Data Clumps, Shotgun Surgery, Divergent Change. A documented repo rule overrides a note. Notes leave the routing label unchanged and never start a fix-only review.
 
 If you found problems that the implementer must fix to match the plan, finish with:
 
