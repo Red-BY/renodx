@@ -30,6 +30,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 6. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged.
 7. `OnCreateSampler` upgrades mipmapped 3D samplers (`max_lod > 0`) and bilinear samplers (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit) to 16× anisotropic filtering while leaving `MAG=POINT` 2D UI samplers (`0x0`, `0x10`: map, slider brackets, logo, text) untouched. Samplers are fixed at creation, so this also stays on with Preset Off.
 8. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime `Output Mode` toggle.
+9. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **General** holds the Display Output and Tone Mapping sections, and **Color Grading** has its own category. A new section appears under **General** unless its name is added to `CATEGORIES`.
 
 ## Known Limitations
 
@@ -71,3 +72,8 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 11. Stand near several characters with **UI Brightness** at `100` and then `300`, and confirm their names follow the slider. Repeat over a bright sky and over a dark background, with names partly hidden behind scenery, and confirm the glyph edges and occlusion look the same as before.
 12. With names on screen, confirm that nearby world geometry and effects do not change with **UI Brightness**. Note any other in-world text or marker that does.
 13. Repeat step 11 with the `Vanilla` tone mapper, where names stay at Game Brightness, and in `SDR` output mode.
+14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **General**, **Color Grading** and **Discord**. Switch between `Simple`, `Intermediate` and `Advanced` and confirm rows appear and disappear at once in both categories.
+15. Change a value in `Preset #1`, switch to `Preset #2`, set a different value, and switch back. Confirm each preset keeps its own value. Restart the game and confirm `Preset #1` and **Settings Mode** are restored.
+16. Select the `Off` preset. Confirm the image goes to the vanilla look, and that every row, reset button and **Settings Mode** is locked while the preset control still works. Return to `Preset #1` and confirm its values are unchanged.
+17. Confirm a row reset, **Reset Category** and **Reset All** restore defaults, that **Reset Category** leaves hidden rows alone, and that **Output Mode** and **Peak Brightness** are never reset.
+18. Make the overlay narrow, then wide. Confirm the header controls move below the title instead of covering it, and that every row stays usable.

@@ -24,6 +24,7 @@
 #include "../../utils/settings.hpp"
 #include "../../utils/state.hpp"
 #include "../../utils/swapchain.hpp"
+#include "./settings_ui.hpp"
 #include "./shared.h"
 
 namespace {
@@ -608,6 +609,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_overlay(renodx::utils::settings::overlay_title.c_str(), ffxi_ui::OnRegisterOverlay);
       reshade::unregister_event<reshade::addon_event::create_sampler>(OnCreateSampler);
       reshade::unregister_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
@@ -616,6 +618,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    // settings::Use loads the config and registers the shared overlay. Show the FFXI overlay in its place.
+    const char* overlay_title = renodx::utils::settings::overlay_title.c_str();
+    reshade::unregister_overlay(overlay_title, renodx::utils::settings::OnRegisterOverlay);
+    reshade::register_overlay(overlay_title, ffxi_ui::OnRegisterOverlay);
+  }
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 

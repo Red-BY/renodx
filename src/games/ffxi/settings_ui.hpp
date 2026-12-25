@@ -1,0 +1,369 @@
+/*
+ * Copyright (C) 2026 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#define ImTextureID ImU64
+
+#include <algorithm>
+#include <cfloat>
+#include <cstddef>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <deps/imgui/imgui.h>
+#include <include/reshade.hpp>
+
+#include "../../utils/icons.hpp"
+#include "../../utils/mutex.hpp"
+#include "../../utils/platform.hpp"
+#include "../../utils/settings.hpp"
+
+// Game-local overlay in the Falcom Engine+ style. Settings, presets and saving stay in renodx::utils::settings.
+namespace ffxi_ui {
+
+// A section that does not match a category name is shown in the first category.
+constexpr const char* CATEGORIES[] = {"General", "Color Grading"};
+
+constexpr float SIDEBAR_MIN_WIDTH = 130.f;
+constexpr float SIDEBAR_MAX_WIDTH = 200.f;
+constexpr float SIDEBAR_ITEM_HEIGHT = 30.f;
+constexpr float HEADER_COMBO_MIN_WIDTH = 60.f;
+constexpr float HEADER_COMBO_MAX_WIDTH = 132.f;
+constexpr float CONTENT_MIN_HEIGHT = 160.f;
+constexpr float LABEL_MIN_WIDTH = 120.f;
+constexpr float CONTROL_MIN_WIDTH = 150.f;
+
+constexpr ImVec4 THEME_ACCENT = ImVec4(0.298f, 0.553f, 1.000f, 1.000f);
+constexpr ImVec4 THEME_ACCENT_BRIGHT = ImVec4(0.451f, 0.667f, 1.000f, 1.000f);
+constexpr ImVec4 THEME_ACCENT_DIM = ImVec4(0.231f, 0.427f, 0.784f, 1.000f);
+constexpr ImVec4 THEME_SURFACE = ImVec4(0.106f, 0.118f, 0.141f, 1.000f);
+constexpr ImVec4 THEME_CARD = ImVec4(0.133f, 0.149f, 0.180f, 1.000f);
+constexpr ImVec4 THEME_FRAME = ImVec4(0.161f, 0.180f, 0.216f, 1.000f);
+constexpr ImVec4 THEME_FRAME_HOVER = ImVec4(0.204f, 0.227f, 0.271f, 1.000f);
+constexpr ImVec4 THEME_FRAME_ACTIVE = ImVec4(0.239f, 0.267f, 0.318f, 1.000f);
+constexpr ImVec4 THEME_BORDER = ImVec4(0.200f, 0.227f, 0.271f, 1.000f);
+constexpr ImVec4 THEME_TEXT = ImVec4(0.847f, 0.871f, 0.914f, 1.000f);
+constexpr ImVec4 THEME_TEXT_DIM = ImVec4(0.435f, 0.467f, 0.522f, 1.000f);
+constexpr ImVec4 THEME_TEXT_SELECTED = ImVec4(1.000f, 1.000f, 1.000f, 1.000f);
+constexpr ImVec4 THEME_SELECTED = ImVec4(0.298f, 0.553f, 1.000f, 0.180f);
+constexpr ImVec4 THEME_HOVER = ImVec4(1.000f, 1.000f, 1.000f, 0.060f);
+constexpr ImVec4 THEME_TRANSPARENT = ImVec4(0.000f, 0.000f, 0.000f, 0.000f);
+
+constexpr std::pair<ImGuiCol, ImVec4> THEME_COLORS[] = {
+    {ImGuiCol_Text, THEME_TEXT},
+    {ImGuiCol_TextDisabled, THEME_TEXT_DIM},
+    {ImGuiCol_Border, THEME_BORDER},
+    {ImGuiCol_FrameBg, THEME_FRAME},
+    {ImGuiCol_FrameBgHovered, THEME_FRAME_HOVER},
+    {ImGuiCol_FrameBgActive, THEME_FRAME_ACTIVE},
+    {ImGuiCol_Button, THEME_FRAME},
+    {ImGuiCol_ButtonHovered, THEME_FRAME_HOVER},
+    {ImGuiCol_ButtonActive, THEME_ACCENT_DIM},
+    {ImGuiCol_SliderGrab, THEME_ACCENT},
+    {ImGuiCol_SliderGrabActive, THEME_ACCENT_BRIGHT},
+    {ImGuiCol_Header, THEME_SELECTED},
+    {ImGuiCol_HeaderHovered, THEME_HOVER},
+    {ImGuiCol_HeaderActive, THEME_SELECTED},
+    {ImGuiCol_PopupBg, THEME_CARD},
+    {ImGuiCol_Separator, THEME_BORDER},
+};
+
+static size_t active_category = 0u;
+
+static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
+  const auto is_active_row = [](const renodx::utils::settings::Setting* setting) {
+    // Settings Mode is the only global setting and is drawn in the header.
+    if (setting->is_global) return false;
+    if (setting->is_visible != nullptr && !setting->is_visible()) return false;
+
+    size_t setting_category = 0u;
+    for (size_t i = 0u; i < std::size(CATEGORIES); ++i) {
+      if (setting->section == CATEGORIES[i]) {
+        setting_category = i;
+      }
+    }
+    return setting_category == active_category;
+  };
+
+  const auto draw_label_combo = [](const char* id, int* value, const std::vector<std::string>& labels) {
+    // ImGui expects each item to end with a null, and one more null after the last item.
+    std::string items;
+    for (const auto& label : labels) {
+      items += label;
+      items.push_back('\0');
+    }
+    return ImGui::Combo(id, value, items.c_str());
+  };
+
+  // Call right after drawing text. When the controls would overlap that text, they stay on the next line.
+  const auto align_right = [](float width) {
+    const float right_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - width;
+    const float text_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + ImGui::GetScrollX();
+    if (right_x >= text_end_x + ImGui::GetStyle().ItemSpacing.x) {
+      ImGui::SameLine(right_x);
+    }
+  };
+
+  for (const auto& [color_index, color] : THEME_COLORS) {
+    ImGui::PushStyleColor(color_index, color);
+  }
+  ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 4.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.f, 8.f));
+
+  const auto& style = ImGui::GetStyle();
+  bool any_change = false;
+
+  // Header
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextColored(THEME_ACCENT, "RenoDX");
+  ImGui::SameLine();
+  ImGui::TextDisabled("Final Fantasy XI");
+
+  const float header_fixed_width = ImGui::CalcTextSize("Reset All").x
+                                   + (style.FramePadding.x * 2.f)
+                                   + (style.ItemSpacing.x * 2.f);
+  const float header_combo_width = std::clamp(
+      (ImGui::GetContentRegionAvail().x - header_fixed_width) * 0.5f,
+      HEADER_COMBO_MIN_WIDTH,
+      HEADER_COMBO_MAX_WIDTH);
+  align_right(header_fixed_width + (header_combo_width * 2.f));
+
+  ImGui::SetNextItemWidth(header_combo_width);
+  if (draw_label_combo(
+          "##Preset",
+          &renodx::utils::settings::preset_index,
+          renodx::utils::settings::preset_strings)) {
+    if (renodx::utils::settings::IsPresetOff()) {
+      for (const auto& callback : renodx::utils::settings::on_preset_off_callbacks) {
+        callback();
+      }
+    } else {
+      renodx::utils::settings::LoadSettings(renodx::utils::settings::GetCurrentPresetName());
+    }
+  }
+  ImGui::SetItemTooltip("Selects the settings preset. Off applies the vanilla look and locks all settings.");
+
+  const bool is_preset_off = renodx::utils::settings::IsPresetOff();
+  ImGui::BeginDisabled(is_preset_off);
+  if (auto* mode_setting = renodx::utils::settings::FindSetting("SettingsMode"); mode_setting != nullptr) {
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(header_combo_width);
+    if (draw_label_combo("##SettingsMode", &mode_setting->value_as_int, mode_setting->labels)) {
+      const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+      mode_setting->Write();
+      any_change = true;
+    }
+    ImGui::SetItemTooltip("Settings Mode. Intermediate and Advanced show more settings.");
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Reset All")) {
+    renodx::utils::settings::ResetSettings();
+    any_change = true;
+  }
+  ImGui::SetItemTooltip(
+      "Reset this preset to its default values, including hidden settings.\n"
+      "Output Mode and Peak Brightness are kept.");
+  ImGui::EndDisabled();
+  ImGui::Separator();
+
+  const float content_height = std::max(CONTENT_MIN_HEIGHT, ImGui::GetContentRegionAvail().y);
+
+  // Sidebar
+  const float sidebar_width = std::clamp(
+      ImGui::GetContentRegionAvail().x * 0.35f,
+      SIDEBAR_MIN_WIDTH,
+      SIDEBAR_MAX_WIDTH);
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, THEME_SURFACE);
+  ImGui::BeginChild("##FfxiSidebar", ImVec2(sidebar_width, content_height), ImGuiChildFlags_Borders);
+  for (size_t i = 0u; i < std::size(CATEGORIES); ++i) {
+    const bool is_selected = (i == active_category);
+    ImGui::PushStyleColor(ImGuiCol_Header, is_selected ? THEME_SELECTED : THEME_TRANSPARENT);
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, is_selected ? THEME_SELECTED : THEME_HOVER);
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, is_selected ? THEME_SELECTED : THEME_HOVER);
+    ImGui::PushStyleColor(ImGuiCol_Text, is_selected ? THEME_TEXT_SELECTED : THEME_TEXT);
+    if (ImGui::Selectable(CATEGORIES[i], is_selected, ImGuiSelectableFlags_None, ImVec2(0.f, SIDEBAR_ITEM_HEIGHT))) {
+      active_category = i;
+    }
+    ImGui::PopStyleColor(4);
+
+    if (is_selected) {
+      const ImVec2 item_min = ImGui::GetItemRectMin();
+      const ImVec2 item_max = ImGui::GetItemRectMax();
+      ImGui::GetWindowDrawList()->AddRectFilled(
+          ImVec2(item_min.x + 1.f, item_min.y + 4.f),
+          ImVec2(item_min.x + 4.f, item_max.y - 4.f),
+          ImGui::GetColorU32(THEME_ACCENT),
+          1.5f);
+    }
+  }
+
+  const float sidebar_free_height = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeight();
+  if (sidebar_free_height > 0.f) {
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + sidebar_free_height);
+  }
+  if (ImGui::Button("Discord", ImVec2(-FLT_MIN, 0.f))) {
+    renodx::utils::platform::LaunchURL("https://discord.com/invite/renodx");
+  }
+  ImGui::SetItemTooltip("Join the RenoDX Discord.");
+  ImGui::EndChild();
+  ImGui::PopStyleColor();
+
+  ImGui::SameLine();
+
+  // Content. The category name is the child ID, so each category keeps its own scroll position.
+  ImGui::BeginChild(
+      CATEGORIES[active_category],
+      ImVec2(0.f, content_height),
+      ImGuiChildFlags_AlwaysUseWindowPadding);
+  ImGui::BeginDisabled(is_preset_off);
+
+  ImGui::PushFont(nullptr, style.FontSizeBase * 1.2f);
+  ImGui::TextColored(THEME_ACCENT, "%s", CATEGORIES[active_category]);
+  ImGui::PopFont();
+  align_right(ImGui::CalcTextSize("Reset Category").x + (style.FramePadding.x * 2.f));
+  if (ImGui::Button("Reset Category")) {
+    for (const auto* setting : *renodx::utils::settings::settings) {
+      if (!setting->can_reset || !is_active_row(setting)) continue;
+      renodx::utils::settings::UpdateSetting(setting->key, setting->default_value);
+    }
+    any_change = true;
+  }
+  ImGui::SetItemTooltip("Reset the settings shown in this category.");
+  ImGui::Spacing();
+
+  std::vector<std::string> sections;
+  for (const auto* setting : *renodx::utils::settings::settings) {
+    if (!is_active_row(setting)) continue;
+    if (std::find(sections.begin(), sections.end(), setting->section) != sections.end()) continue;
+    sections.push_back(setting->section);
+  }
+
+  for (const auto& section : sections) {
+    ImGui::PushID(section.c_str());
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, THEME_CARD);
+    ImGui::BeginChild(
+        "##Card",
+        ImVec2(0.f, 0.f),
+        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::TextColored(THEME_ACCENT, "%s", section.c_str());
+    ImGui::Spacing();
+
+    const float available_width = ImGui::GetContentRegionAvail().x;
+    const float reset_width = ImGui::GetFrameHeight() + 4.f;
+    float label_width = std::clamp(available_width * 0.46f, 170.f, 360.f);
+    if (available_width - label_width - reset_width < CONTROL_MIN_WIDTH) {
+      label_width = std::max(LABEL_MIN_WIDTH, available_width - reset_width - CONTROL_MIN_WIDTH);
+    }
+
+    if (ImGui::BeginTable("##Rows", 3, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoPadOuterX)) {
+      ImGui::TableSetupColumn("##Label", ImGuiTableColumnFlags_WidthFixed, label_width);
+      ImGui::TableSetupColumn("##Control", ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn("##Reset", ImGuiTableColumnFlags_WidthFixed, reset_width);
+
+      for (auto* setting : *renodx::utils::settings::settings) {
+        if (setting->section != section || !is_active_row(setting)) continue;
+
+        bool changed = false;
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(setting->label.c_str());
+
+        ImGui::TableSetColumnIndex(1);
+        ImGui::PushID(setting->key.c_str());
+        ImGui::BeginDisabled(setting->is_enabled != nullptr && !setting->is_enabled());
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        switch (setting->value_type) {
+          case renodx::utils::settings::SettingValueType::FLOAT:
+            changed = ImGui::SliderFloat(
+                "##Value",
+                &setting->value,
+                setting->min,
+                setting->max,
+                setting->format.c_str());
+            break;
+          case renodx::utils::settings::SettingValueType::INTEGER:
+            changed = draw_label_combo("##Value", &setting->value_as_int, setting->labels);
+            break;
+          default:
+            // No-op: FFXI only has FLOAT settings and INTEGER settings with labels.
+            break;
+        }
+        if (!setting->tooltip.empty()) {
+          ImGui::SetItemTooltip("%s", setting->tooltip.c_str());
+        }
+
+        ImGui::TableSetColumnIndex(2);
+        if (setting->can_reset) {
+          const bool is_using_default = setting->IsUsingDefault();
+          ImGui::BeginDisabled(is_using_default);
+          if (is_using_default) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(ImColor::HSV(0.f, 0.f, 0.6f)));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(ImColor::HSV(0.f, 0.f, 0.7f)));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(ImColor::HSV(0.f, 0.f, 0.8f)));
+          }
+
+          const float row_font_size = ImGui::GetFontSize();
+          ImGui::PushFont(nullptr, style.FontSizeBase * 0.75f);
+          const float button_font_size = ImGui::GetFontSize();
+          ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, button_font_size * 2.f);
+          ImGui::SetCursorPosY(ImGui::GetCursorPosY() + ((row_font_size - button_font_size) * 0.5f));
+
+          const float button_size = ImGui::GetFrameHeight();
+          if (ImGui::Button(
+                  renodx::utils::icons::View(renodx::utils::icons::UNDO),
+                  ImVec2(button_size, button_size))) {
+            setting->Set(setting->default_value);
+            changed = true;
+          }
+
+          ImGui::PopStyleVar();
+          ImGui::PopFont();
+          if (is_using_default) {
+            ImGui::PopStyleColor(3);
+          }
+          ImGui::EndDisabled();
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+
+        if (changed) {
+          const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+          setting->Write();
+          any_change = true;
+        }
+      }
+      ImGui::EndTable();
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+    ImGui::PopID();
+    ImGui::Dummy(ImVec2(0.f, 2.f));
+  }
+
+  ImGui::EndDisabled();
+  ImGui::EndChild();
+
+  ImGui::PopStyleVar(6);
+  ImGui::PopStyleColor(static_cast<int>(std::size(THEME_COLORS)));
+
+  // Preset Off has no config section, so nothing may be saved while it is selected.
+  if (any_change && !is_preset_off) {
+    renodx::utils::settings::SaveSettings();
+    renodx::utils::settings::SaveGlobalSettings();
+  }
+}
+
+}  // namespace ffxi_ui
