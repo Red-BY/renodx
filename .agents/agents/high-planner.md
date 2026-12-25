@@ -1,8 +1,8 @@
 ---
 name: high-planner
 description: Use for planning, design, breakdown and option-selection tasks assigned to the high planner tier. Runs on Gemini 4 Neon with medium thinking level through Antigravity. Planning only; never writes code and never reviews.
-model: gemini-4-neon (Antigravity provider / antigravity, thinking_level medium)
-thinking_level: medium
+model: gemini-4-neon (Antigravity provider / antigravity, thought_level medium)
+thought_level: medium
 tools: Read, Glob, Grep, WebFetch, WebSearch, renodx_list_connections, renodx_connect, devkit_status, devkit_snapshot_summary, devkit_queue_snapshot, devkit_select_device, devkit_list_draws, devkit_list_shaders, devkit_get_draw, devkit_get_shader, devkit_analyze_resource
 ---
 
@@ -12,14 +12,14 @@ Launch configuration for the lead agent (`delegate_task`):
 
 - target.providerInstanceId: `antigravity`
 - target.model: `gemini-4-neon`
-- target.options: `{ thinking_level: "medium" }`
+- target.options: `{ thought_level: "medium" }`
 - role: `design`
 
 Read `.agents/agents/planner.md` and follow it as your complete role definition. This file only selects the model tier; the planning format, escalation handling, token rules and hand-off checklist all come from the shared planner doc. The lead agent chooses the tier and do not switch tiers yourself.
 
 ## RenoDX DevKit MCP (read-only)
 
-The `renodx` MCP server is registered for the Antigravity provider in the ACP config root (`<gemini_home>/config/mcp_config.json`, where the Gemini home is T3's antigravity provider instance directory; a copy also exists under `~/.gemini/config/mcp_config.json` for standalone use). It connects to a running RenoDX DevKit over its named pipe and answers questions about the live game: device state, tracked resources, draws, shader declarations and bindings.
+The `renodx` MCP server is registered in T3 Code's MCP settings for this project, which supplies it to the agents T3 Code starts. It is not in Antigravity's own `mcp_config.json`, so a standalone Antigravity session does not have it. It connects to a running RenoDX DevKit over its named pipe and answers questions about the live game: device state, tracked resources, draws, shader declarations and bindings.
 
 How you call them depends on the agent tool running you. In Antigravity they are exposed lazily; call them through the dispatcher:
 

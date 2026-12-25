@@ -29,6 +29,8 @@ When a task has more than one milestone, plan each milestone as its own section 
 
 Write the milestones so each one can be planned, implemented and reviewed on its own, and so the lead agent can start the next milestone's implementation as soon as its plan and dependencies are ready. Do not make later milestones wait on an unrelated earlier one. Keep the milestone order the owner asked for when there is no real dependency. If two steps touch the same function or the same shared header, make them one milestone or make one depend on the other.
 
+Plan one commit per milestone, plus one fix commit if review finds defects. The fix commit goes on top, never amended into the first, so the fix-only review has its own range. Write commit-count acceptance criteria to allow it.
+
 ## Handling escalations
 
 The implementer and reviewer must bring every unresolved question or plan mismatch to a planner instead of resolving it themselves. When you receive a `DECISION NEEDED:` or `PLAN DEVIATION:` report:
