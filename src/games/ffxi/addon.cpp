@@ -77,6 +77,11 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x37CCC159),
     CustomShaderEntry(0x73034FE9),
     CustomShaderEntry(0x89787B71),
+    CustomShaderEntry(0x17E85B0E),
+    CustomShaderEntry(0xAEB7F7F9),
+    CustomShaderEntry(0xC2FAB68B),
+    CustomShaderEntry(0xA468F74B),
+    CustomShaderEntry(0xB69C7584),
 };
 
 auto* output_mode_setting = new renodx::utils::settings::Setting{

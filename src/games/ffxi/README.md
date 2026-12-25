@@ -20,7 +20,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 ## How It Works
 
 1. `Default3DRenderFormat = argb16161616` allocates 64-bit `r16g16b16a16_typeless` render targets; `addon.cpp` upgrades full-size display and 3D scene targets (`min_dimensions = 1024×720`) from `r16g16b16a16_unorm` views to `r16g16b16a16_float`, leaving the `960×540` UI buffer native `UNORM` and tiny dynamic textures untouched.
-2. Thirteen dgVoodoo2-generated `ps_5_1` scene/sky/spell shaders unclamp RGB (`D3DTOP_MODULATE2X`, `MODULATE4X`, specular, cubemap reflections) while keeping alpha clamped to `[0, 1]`.
+2. Eighteen dgVoodoo2-generated `ps_5_1` shaders are replaced, with shared code in `common.hlsli`. They unclamp RGB (`D3DTOP_MODULATE2X`, `MODULATE4X`, specular, bump lighting, cubemap reflections) while keeping alpha clamped to `[0, 1]`. The Vanilla tone mapper keeps the original saturation points.
 3. `0x8C5BA69F.ps_5_1.hlsl` distinguishes three call sites via the bound render target size:
    - **Scene → Display blit** (swapchain resolution): decodes sRGB, applies RenoDX `ToneMapPass` (`RenoDRT` with live `Neutwo`/`Reinhard` toggle, default `Neutwo`), and encodes via `RenderIntermediatePass`.
    - **Scene → UI background blit** (smaller non-square UI target, e.g. `960×540`): clamps to SDR `[0, 1]` so semi-transparent UI panels (compass, chat box, party window) do not blow out over HDR highlights.
