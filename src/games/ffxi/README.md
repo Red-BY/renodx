@@ -58,7 +58,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 
 ### Prism looks
 
-The **HDR Look** and **Neutral** buttons below the Color Grading rows apply the web tool's curve presets to the current settings preset. **HDR Look** is the tool's "Prism Recommended". Both select `Prism`, turn **Gamma Correction** off, and set **Attenuation** and every Color Grading row that Prism uses, except **Exposure**. Brightness, **Output Mode** and gamut settings are kept.
+The **HDR Look** and **Neutral** buttons below the Color Grading rows apply the web tool's curve presets to the current settings preset. **HDR Look** is the tool's "Prism Recommended". Both select `Prism`, turn **Gamma Correction** off, and set every Color Grading row that Prism uses, except **Exposure**. Brightness, **Output Mode** and gamut settings are kept.
 
 | Look | Contrast | Shadow Softness | Shadows | Other rows |
 |---|---|---|---|---|
@@ -116,7 +116,7 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 22. Restart with **Text Glow Fix** at `Off`. Confirm `ReShade.log` has no `Overrode` line after interface text and damage numbers have been shown. Compare both over bright areas, and confirm damage numbers have no solid or dark boxes. Set it back to `On`, restart, and confirm both `Overrode` lines return.
 23. With no saved values, confirm **Tone Mapper** is `Prism`, **Gamma Correction** is `Off`, and applying the **Neutral** look does not change the image. Switch between `Prism` and every other tone mapper and confirm the image changes at once, with no black, flashing or wrongly colored pixels.
 24. In `Advanced`, select `Prism`. Confirm **Attenuation**, **Input Gamut**, **Output Gamut**, **Highlight Definition**, **Shadow Softness** and **Deep Shadow** appear. Confirm **RenoDRT Method**, **Scaling**, **Working Color Space**, **Hue Processor**, **Hue Correction**, **Hue Shift**, **Clamp Color Space**, **Clamp Peak**, **Blowout** and **Flare** disappear. Select `RenoDRT` and confirm the reverse.
-25. With `Prism`, move each visible Color Grading slider and **Attenuation**, and confirm each affects the scene. Use Lilium's HDR Analysis to confirm the scene does not exceed **Peak Brightness** with each **Gamma Correction** option.
+25. With `Prism`, move each visible Color Grading slider, including **Attenuation**, and confirm each affects the scene. Use Lilium's HDR Analysis to confirm the scene does not exceed **Peak Brightness** with each **Gamma Correction** option.
 26. With `Prism`, switch **Output Mode** to `SDR`. Confirm **Output Gamut** is disabled and the image looks correct.
 27. In `Advanced`, select `RenoDRT` and change **Blowout**. Select `Prism`, change **Attenuation**, and use **Reset Category**. Confirm **Tone Mapper** stays on `Prism` and **Attenuation** is `50`. Select `RenoDRT` and confirm **Blowout** kept its changed value. Use **Reset Category** again and confirm **Tone Mapper** returns to `Prism`.
 28. With `Prism`, repeat step 8, then select the `Off` preset and confirm the vanilla look returns.
