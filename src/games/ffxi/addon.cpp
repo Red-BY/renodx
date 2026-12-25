@@ -39,7 +39,7 @@ constexpr float SCENE_TEXT_MODE_NONE = 0.f;
 constexpr float SCENE_TEXT_MODE_ALPHA = 1.f;
 constexpr float SCENE_TEXT_MODE_MAX = 2.f;
 constexpr uint32_t ADDITIVE_UI_TEXT_PS_HASH = 0x575CF9B6u;
-constexpr uint32_t SCENE_TEXT_PS_HASH = 0xA468F74Bu;
+constexpr uint32_t ADDITIVE_SCENE_TEXT_PS_HASH = 0xA468F74Bu;
 constexpr uint32_t SCREEN_SPACE_VS_HASH = 0x150A0E4Cu;
 
 ShaderInjectData shader_injection;
@@ -48,6 +48,32 @@ float current_settings_mode = 0.f;
 std::atomic<uint64_t> swapchain_size = 0u;
 // Resource last blitted to the display buffer. Identifies the Scene Buffer when size alone is ambiguous.
 std::atomic<uint64_t> scene_buffer_handle = 0u;
+
+// Must be the callback of every shader that reads custom_scene_text_mode, so no draw sees a stale value.
+bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
+  shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_NONE;
+
+  // World draws can share these pixel shaders but use a different vertex shader.
+  const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
+      cmd_list, reshade::api::pipeline_stage::vertex_shader);
+  if (vertex_shader_hash != SCREEN_SPACE_VS_HASH) return true;
+
+  shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_ALPHA;
+
+  const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
+      cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  if (pipeline_info == nullptr) return true;
+
+  for (const auto& subobject : pipeline_info->details.subobjects) {
+    if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
+    const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
+    // OnCreatePipeline switches the additive scene text pipeline to MAX.
+    if (blend_desc->blend_enable[0] && blend_desc->color_blend_op[0] == reshade::api::blend_op::max) {
+      shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_MAX;
+    }
+  }
+  return true;
+}
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntryCallback(0x8C5BA69F, [](reshade::api::command_list* cmd_list) {
@@ -104,7 +130,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x4D0594FE),
     CustomShaderEntry(0x18587776),
     CustomShaderEntry(0x5B565211),
-    CustomShaderEntry(0x020AB888),
+    CustomShaderEntryCallback(0x020AB888, &OnReplaceSceneText),
     CustomShaderEntry(0x32F8ACA8),
     CustomShaderEntry(0x01129797),
     CustomShaderEntry(0x1C3239E8),
@@ -115,30 +141,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x17E85B0E),
     CustomShaderEntry(0xAEB7F7F9),
     CustomShaderEntry(0xC2FAB68B),
-    CustomShaderEntryCallback(0xA468F74B, [](reshade::api::command_list* cmd_list) {
-      shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_NONE;
-
-      // World particles share this pixel shader but use a different vertex shader.
-      const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
-          cmd_list, reshade::api::pipeline_stage::vertex_shader);
-      if (vertex_shader_hash != SCREEN_SPACE_VS_HASH) return true;
-
-      shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_ALPHA;
-
-      const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
-          cmd_list, reshade::api::pipeline_stage::pixel_shader);
-      if (pipeline_info == nullptr) return true;
-
-      for (const auto& subobject : pipeline_info->details.subobjects) {
-        if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
-        const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
-        // OnCreatePipeline switches the additive scene text pipeline to MAX.
-        if (blend_desc->blend_enable[0] && blend_desc->color_blend_op[0] == reshade::api::blend_op::max) {
-          shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_MAX;
-        }
-      }
-      return true;
-    }),
+    CustomShaderEntryCallback(0xA468F74B, &OnReplaceSceneText),
     CustomShaderEntry(0xB69C7584),
 };
 
@@ -525,7 +528,7 @@ bool OnCreatePipeline(reshade::api::device* device,
 
   // Damage numbers add SRC_ALPHA+ONE onto the float16 Scene Buffer, so the sum with the scene passes
   // 1.0 and becomes an HDR highlight. MAX ignores blend factors, so 0xA468F74B multiplies by alpha.
-  if (pixel_shader_hash == SCENE_TEXT_PS_HASH
+  if (pixel_shader_hash == ADDITIVE_SCENE_TEXT_PS_HASH
       && vertex_shader_hash == SCREEN_SPACE_VS_HASH
       && blend_desc->source_color_blend_factor[0] == reshade::api::blend_factor::source_alpha) {
     blend_desc->color_blend_op[0] = reshade::api::blend_op::max;
@@ -559,7 +562,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         renodx::utils::state::use_descriptor_tables = true;
         renodx::utils::descriptor::trace_descriptor_tables = true;
 
-        // Lets the 0xA468F74B callback read the blend state of the bound pipeline.
+        // Lets OnReplaceSceneText read the blend state of the bound pipeline.
         renodx::utils::pipeline::EnableSubobjectCaching();
 
         renodx::mods::swapchain::expected_constant_buffer_index = 13;

@@ -10,7 +10,8 @@ float4 main(
   float4 r0 = t0[0].Sample(s0[0], v5.xy);
   float4 r2 = saturate(v2);
 
-  const bool unclamp = IsUnclamped();
+  const bool is_scene_text = IsSceneText();
+  const bool unclamp = IsUnclamped() && !is_scene_text;
   float4 r1;
   r1.rgb = r2.rgb * r0.rgb;
   r1.rgb = ClampColor(r1.rgb + r1.rgb, unclamp);
@@ -20,5 +21,7 @@ float4 main(
 
   AlphaTest(r1.a);
 
-  return FinalizeOutput(r1, unclamp);
+  r1 = FinalizeOutput(r1, unclamp);
+  r1.rgb = ScaleSceneText(r1.rgb, is_scene_text);
+  return r1;
 }

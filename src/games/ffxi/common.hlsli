@@ -18,6 +18,21 @@ bool IsUnclamped() {
   return RENODX_TONE_MAP_TYPE > 0.f;
 }
 
+// addon.cpp sets custom_scene_text_mode before every draw of each shader that reads it:
+// 0 = world draw, 1 = scene text, 2 = scene text with MAX blend.
+bool IsSceneText() {
+  return shader_injection.custom_scene_text_mode > 0.5f;
+}
+
+// Cancels the Game Brightness scale of the display blit, so scene text lands at UI Brightness.
+// Vanilla is not scaled because its display blit clamps to [0, 1].
+float3 ScaleSceneText(float3 color, bool is_scene_text) {
+  if (is_scene_text && IsUnclamped()) {
+    color = renodx::color::srgb::EncodeSafe(renodx::draw::InvertIntermediatePass(color));
+  }
+  return color;
+}
+
 float3 ClampColor(float3 color, bool unclamp) {
   return unclamp ? max(0.f, color) : saturate(color);
 }

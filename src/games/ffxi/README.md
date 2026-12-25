@@ -27,8 +27,9 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
    - **3D scene draws** (everything else, such as a `4096×4096` Scene Buffer): outputs unclamped RGB.
 4. `OnCreatePipeline` switches FFXI's high-res text pass (`0x575CF9B6`) from `ONE + ONE` additive blending to `MAX` blending on the `RGBA16F` display buffer, preventing anti-aliased glyph edges from blooming over bright transparent chat backgrounds while preserving 3D HDR behind non-text pixels. The blend is fixed when the pipeline is created, so it stays on with Preset Off, where the display buffer is still float16.
 5. Battle damage numbers are drawn into the Scene Buffer before tone mapping, with `0xA468F74B` and vertex shader `0x150A0E4C`. World particles use the same pixel shader with a different vertex shader and stay unclamped. For the numbers, `addon.cpp` sets a per-draw flag, and the shader clamps them to SDR and rescales them so the display blit puts them at **UI Brightness**. `OnCreatePipeline` also switches their `SRC_ALPHA + ONE` blend to `MAX`, so they cannot add up with the scene into an HDR highlight.
-6. `OnCreateSampler` upgrades mipmapped 3D samplers (`max_lod > 0`) and bilinear samplers (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit) to 16× anisotropic filtering while leaving `MAG=POINT` 2D UI samplers (`0x0`, `0x10`: map, slider brackets, logo, text) untouched. Samplers are fixed at creation, so this also stays on with Preset Off.
-7. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime `Output Mode` toggle.
+6. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged.
+7. `OnCreateSampler` upgrades mipmapped 3D samplers (`max_lod > 0`) and bilinear samplers (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit) to 16× anisotropic filtering while leaving `MAG=POINT` 2D UI samplers (`0x0`, `0x10`: map, slider brackets, logo, text) untouched. Samplers are fixed at creation, so this also stays on with Preset Off.
+8. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime `Output Mode` toggle.
 
 ## Known Limitations
 
@@ -40,9 +41,9 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 - **Unreadable `t0` descriptor**: Classification falls back to target size only.
 - **Text blend override**: Any other `ONE + ONE` draw using `0x575CF9B6` also becomes `MAX`. No recorded pipeline state separates it from text.
 - **Still clamped at 1.0**: `0x607B2AA1`, `0xC20F73D9`, `0x5AA5078C`, `0x8E52541A`, `0x222C20ED`, `0x53DC6BA5` and `0xB765752A` are non-fogged `MODULATE2X` shaders that may draw UI. Each needs DevKit identification before it is replaced.
-- **Damage number brightness**: The numbers are still tone mapped and graded with the scene. They match UI Brightness exactly only with the `None` tone mapper and neutral grading. With `RenoDRT` Neutwo, a 1000-nit peak and default brightness, white is about 2% lower. Lower peaks and higher UI Brightness increase the difference.
-- **Damage numbers in Vanilla**: The Vanilla tone mapper keeps them at Game Brightness. The `MAX` blend is fixed when the pipeline is created, so it stays on in Vanilla and with Preset Off, where the additive layer can look slightly dimmer than the original.
-- **Other scene text**: Only physical damage numbers were identified in DevKit. Offensive spell damage numbers are also reported as too bright and look like the same system, but that is a visual observation only and is not confirmed in DevKit. Spell damage, healing and other pop-up text may use other shaders and stay HDR. Any non-text effect drawn with the same shader pair is also limited to UI Brightness.
+- **Damage number and name plate brightness**: Both are still tone mapped and graded with the scene. They match UI Brightness exactly only with the `None` tone mapper and neutral grading. With `RenoDRT` Neutwo, a 1000-nit peak and default brightness, white is about 2% lower. Lower peaks and higher UI Brightness increase the difference.
+- **Damage numbers and name plates in Vanilla**: The Vanilla tone mapper keeps both at Game Brightness. The `MAX` blend for damage numbers is fixed when the pipeline is created, so it stays on in Vanilla and with Preset Off, where the additive layer can look slightly dimmer than the original.
+- **Other scene text**: Melee and offensive spell damage numbers were confirmed in game to follow UI Brightness. Healing numbers were not tested. Other pop-up text may use other shaders and stay HDR. Any other draw that uses one of the two shader pairs is also limited to UI Brightness.
 
 ## Build
 
@@ -67,3 +68,6 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 8. Hit an enemy with **UI Brightness** at `100` and then `300`, and confirm the damage numbers follow the slider while hit sparks stay HDR. Repeat over a bright sky and over a dark background, and confirm the numbers have no dark or solid boxes around the glyphs.
 9. Repeat step 8 with offensive spell damage, healing numbers and other pop-up text, and with spell effects on screen. Note anything that stays too bright or is newly dimmed.
 10. Repeat step 8 without `renodx-devkit.addon32` loaded, then with the `Vanilla` tone mapper and in `SDR` output mode.
+11. Stand near several characters with **UI Brightness** at `100` and then `300`, and confirm their names follow the slider. Repeat over a bright sky and over a dark background, with names partly hidden behind scenery, and confirm the glyph edges and occlusion look the same as before.
+12. With names on screen, confirm that nearby world geometry and effects do not change with **UI Brightness**. Note any other in-world text or marker that does.
+13. Repeat step 11 with the `Vanilla` tone mapper, where names stay at Game Brightness, and in `SDR` output mode.
