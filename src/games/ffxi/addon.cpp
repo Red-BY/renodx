@@ -228,6 +228,23 @@ auto* text_glow_fix_setting = new renodx::utils::settings::Setting{
     .is_global = true,
 };
 
+void ApplyPrismLook(float contrast, float shadow_softness, float shadows) {
+  renodx::utils::settings::UpdateSettings({
+      {"ToneMapType", TONE_MAP_TYPE_PRISM},
+      // The looks are made without gamma correction, which would darken the shadows a second time.
+      {"GammaCorrection", 0.f},
+      {"PrismAttenuation", 50.f},
+      {"ColorGradeHighlights", 50.f},
+      {"PrismHighlightDefinition", 50.f},
+      {"ColorGradeShadows", shadows},
+      {"PrismShadowSoftness", shadow_softness},
+      {"PrismDeepShadow", 0.f},
+      {"ColorGradeContrast", contrast},
+      {"ColorGradeSaturation", 50.f},
+      {"ColorGradeHighlightSaturation", 50.f},
+  });
+}
+
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "SettingsMode",
@@ -398,6 +415,32 @@ renodx::utils::settings::Settings settings = {
         .labels = {"BT709", "Display P3", "BT2020"},
         .is_enabled = []() { return output_mode_setting->GetValue() != 0.f; },
         .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .can_reset = false,
+        .label = "Recommended",
+        .section = "Prism Looks",
+        .tooltip = "Applies the recommended Prism look, with more contrast and deeper shadows.\n"
+                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
+                   "Exposure and brightness settings are kept.",
+        .on_click = []() {
+          ApplyPrismLook(53.75f, 28.f, 36.f);
+          return true;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .can_reset = false,
+        .label = "Neutral",
+        .section = "Prism Looks",
+        .tooltip = "Applies Prism without extra contrast or shadow changes.\n"
+                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
+                   "Exposure and brightness settings are kept.",
+        .on_click = []() {
+          ApplyPrismLook(50.f, 50.f, 50.f);
+          return true;
+        },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeExposure",

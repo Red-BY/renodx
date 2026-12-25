@@ -288,7 +288,8 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         ImGui::TextUnformatted(setting->label.c_str());
 
         ImGui::TableSetColumnIndex(1);
-        ImGui::PushID(setting->key.c_str());
+        // Buttons have no key, so the pointer is the ID.
+        ImGui::PushID(setting);
         ImGui::BeginDisabled(setting->is_enabled != nullptr && !setting->is_enabled());
         ImGui::SetNextItemWidth(-FLT_MIN);
         switch (setting->value_type) {
@@ -321,6 +322,12 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
             ImGui::PushStyleColor(ImGuiCol_Text, THEME_ACCENT_BRIGHT);
             ImGui::TextWrapped("%s", setting->labels[0].c_str());
             ImGui::PopStyleColor();
+            break;
+          case renodx::utils::settings::SettingValueType::BUTTON:
+            // Runs before the lock below, because the callback can lock global_mutex itself.
+            if (ImGui::Button("Apply")) {
+              changed = setting->on_click();
+            }
             break;
           default:
             // No-op: FFXI has no other setting types.
