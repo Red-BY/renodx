@@ -19,6 +19,7 @@
 #include "../../mods/swapchain.hpp"
 #include "../../utils/descriptor.hpp"
 #include "../../utils/hash.hpp"
+#include "../../utils/pipeline.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/state.hpp"
@@ -34,7 +35,12 @@ constexpr float RENO_DRT_METHOD_NEUTWO = 3.f;
 constexpr float SCENE_BLIT_MODE_NONE = 0.f;
 constexpr float SCENE_BLIT_MODE_DISPLAY = 1.f;
 constexpr float SCENE_BLIT_MODE_SDR = 2.f;
+constexpr float SCENE_TEXT_MODE_NONE = 0.f;
+constexpr float SCENE_TEXT_MODE_ALPHA = 1.f;
+constexpr float SCENE_TEXT_MODE_MAX = 2.f;
 constexpr uint32_t ADDITIVE_UI_TEXT_PS_HASH = 0x575CF9B6u;
+constexpr uint32_t SCENE_TEXT_PS_HASH = 0xA468F74Bu;
+constexpr uint32_t SCREEN_SPACE_VS_HASH = 0x150A0E4Cu;
 
 ShaderInjectData shader_injection;
 
@@ -109,7 +115,30 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x17E85B0E),
     CustomShaderEntry(0xAEB7F7F9),
     CustomShaderEntry(0xC2FAB68B),
-    CustomShaderEntry(0xA468F74B),
+    CustomShaderEntryCallback(0xA468F74B, [](reshade::api::command_list* cmd_list) {
+      shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_NONE;
+
+      // World particles share this pixel shader but use a different vertex shader.
+      const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
+          cmd_list, reshade::api::pipeline_stage::vertex_shader);
+      if (vertex_shader_hash != SCREEN_SPACE_VS_HASH) return true;
+
+      shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_ALPHA;
+
+      const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
+          cmd_list, reshade::api::pipeline_stage::pixel_shader);
+      if (pipeline_info == nullptr) return true;
+
+      for (const auto& subobject : pipeline_info->details.subobjects) {
+        if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
+        const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
+        // OnCreatePipeline switches the additive scene text pipeline to MAX.
+        if (blend_desc->blend_enable[0] && blend_desc->color_blend_op[0] == reshade::api::blend_op::max) {
+          shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_MAX;
+        }
+      }
+      return true;
+    }),
     CustomShaderEntry(0xB69C7584),
 };
 
@@ -450,25 +479,35 @@ bool OnCreatePipeline(reshade::api::device* device,
                       reshade::api::pipeline_layout layout,
                       uint32_t subobject_count,
                       const reshade::api::pipeline_subobject* subobjects) {
-  bool is_additive_ui_text_ps = false;
+  uint32_t vertex_shader_hash = 0u;
+  uint32_t pixel_shader_hash = 0u;
   reshade::api::blend_desc* blend_desc = nullptr;
 
   for (uint32_t i = 0u; i < subobject_count; ++i) {
-    if (subobjects[i].type == reshade::api::pipeline_subobject_type::pixel_shader) {
-      const auto* shader_desc = static_cast<const reshade::api::shader_desc*>(subobjects[i].data);
-      if (shader_desc != nullptr && shader_desc->code != nullptr && shader_desc->code_size > 0u) {
-        const uint32_t hash = renodx::utils::hash::ComputeCRC32(
-            static_cast<const uint8_t*>(shader_desc->code), shader_desc->code_size);
-        if (hash == ADDITIVE_UI_TEXT_PS_HASH) {
-          is_additive_ui_text_ps = true;
-        }
-      }
-    } else if (subobjects[i].type == reshade::api::pipeline_subobject_type::blend_state) {
+    const auto type = subobjects[i].type;
+    if (type == reshade::api::pipeline_subobject_type::blend_state) {
       blend_desc = static_cast<reshade::api::blend_desc*>(subobjects[i].data);
+    } else if (type == reshade::api::pipeline_subobject_type::vertex_shader
+               || type == reshade::api::pipeline_subobject_type::pixel_shader) {
+      const auto* shader_desc = static_cast<const reshade::api::shader_desc*>(subobjects[i].data);
+      if (shader_desc == nullptr || shader_desc->code == nullptr || shader_desc->code_size == 0u) continue;
+
+      const uint32_t hash = renodx::utils::hash::ComputeCRC32(
+          static_cast<const uint8_t*>(shader_desc->code), shader_desc->code_size);
+      if (type == reshade::api::pipeline_subobject_type::vertex_shader) {
+        vertex_shader_hash = hash;
+      } else {
+        pixel_shader_hash = hash;
+      }
     }
   }
 
-  if (!is_additive_ui_text_ps || blend_desc == nullptr) return false;
+  if (blend_desc == nullptr
+      || !blend_desc->blend_enable[0]
+      || blend_desc->dest_color_blend_factor[0] != reshade::api::blend_factor::one
+      || blend_desc->color_blend_op[0] != reshade::api::blend_op::add) {
+    return false;
+  }
 
   // FFXI's high-res text pass (0x575CF9B6) uses ONE+ONE additive blending directly onto the
   // float16 display buffer. In UNORM that hardware-clamped at 1.0, but in RGBA16F it sums past
@@ -476,13 +515,22 @@ bool OnCreatePipeline(reshade::api::device* device,
   // caps text edges and leaves the scene unchanged where text is black (0).
   // Blend state is fixed at creation, and the UI, scene and display targets share one format. This
   // therefore also affects any other ONE+ONE draw using this shader, and stays on with Preset Off.
-  if (blend_desc->blend_enable[0]
-      && blend_desc->source_color_blend_factor[0] == reshade::api::blend_factor::one
-      && blend_desc->dest_color_blend_factor[0] == reshade::api::blend_factor::one
-      && blend_desc->color_blend_op[0] == reshade::api::blend_op::add) {
+  if (pixel_shader_hash == ADDITIVE_UI_TEXT_PS_HASH
+      && blend_desc->source_color_blend_factor[0] == reshade::api::blend_factor::one) {
     blend_desc->color_blend_op[0] = reshade::api::blend_op::max;
     reshade::log::message(reshade::log::level::info,
                           "Overrode 0x575CF9B6 ONE+ONE additive blend to MAX.");
+    return true;
+  }
+
+  // Damage numbers add SRC_ALPHA+ONE onto the float16 Scene Buffer, so the sum with the scene passes
+  // 1.0 and becomes an HDR highlight. MAX ignores blend factors, so 0xA468F74B multiplies by alpha.
+  if (pixel_shader_hash == SCENE_TEXT_PS_HASH
+      && vertex_shader_hash == SCREEN_SPACE_VS_HASH
+      && blend_desc->source_color_blend_factor[0] == reshade::api::blend_factor::source_alpha) {
+    blend_desc->color_blend_op[0] = reshade::api::blend_op::max;
+    reshade::log::message(reshade::log::level::info,
+                          "Overrode 0xA468F74B SRC_ALPHA+ONE additive blend to MAX.");
     return true;
   }
 
@@ -510,6 +558,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         // Lets the 0x8C5BA69F callback read the texture bound to t0 on D3D12.
         renodx::utils::state::use_descriptor_tables = true;
         renodx::utils::descriptor::trace_descriptor_tables = true;
+
+        // Lets the 0xA468F74B callback read the blend state of the bound pipeline.
+        renodx::utils::pipeline::EnableSubobjectCaching();
 
         renodx::mods::swapchain::expected_constant_buffer_index = 13;
         renodx::mods::swapchain::expected_constant_buffer_space = 50;

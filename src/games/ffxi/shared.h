@@ -26,6 +26,7 @@ struct ShaderInjectData {
   float swap_chain_output_preset;
   float custom_is_scene_blit;
   float tone_map_method;
+  float custom_scene_text_mode;
 };
 
 #ifndef __cplusplus
