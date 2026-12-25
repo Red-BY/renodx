@@ -21,13 +21,24 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 
 1. `Default3DRenderFormat = argb16161616` allocates 64-bit `r16g16b16a16_typeless` render targets; `addon.cpp` upgrades full-size display and 3D scene targets (`min_dimensions = 1024×720`) from `r16g16b16a16_unorm` views to `r16g16b16a16_float`, leaving the `960×540` UI buffer native `UNORM` and tiny dynamic textures untouched.
 2. Eighteen dgVoodoo2-generated `ps_5_1` shaders are replaced, with shared code in `common.hlsli`. They unclamp RGB (`D3DTOP_MODULATE2X`, `MODULATE4X`, specular, bump lighting, cubemap reflections) while keeping alpha clamped to `[0, 1]`. The Vanilla tone mapper keeps the original saturation points.
-3. `0x8C5BA69F.ps_5_1.hlsl` distinguishes three call sites via the bound render target size:
-   - **Scene → Display blit** (swapchain resolution): decodes sRGB, applies RenoDX `ToneMapPass` (`RenoDRT` with live `Neutwo`/`Reinhard` toggle, default `Neutwo`), and encodes via `RenderIntermediatePass`.
-   - **Scene → UI background blit** (smaller non-square UI target, e.g. `960×540`): clamps to SDR `[0, 1]` so semi-transparent UI panels (compass, chat box, party window) do not blow out over HDR highlights.
-   - **3D scene draws** (square scene buffer, e.g. `4096×4096`): outputs unclamped RGB.
-4. `OnCreatePipeline` switches FFXI's high-res text pass (`0x575CF9B6`) from `ONE + ONE` additive blending to `MAX` blending on the `RGBA16F` display buffer, preventing anti-aliased glyph edges from blooming over bright transparent chat backgrounds while preserving 3D HDR behind non-text pixels.
-5. `OnCreateSampler` upgrades mipmapped 3D samplers (`max_lod > 0`) and bilinear samplers (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit) to 16× anisotropic filtering while leaving `MAG=POINT` 2D UI samplers (`0x0`, `0x10`: map, slider brackets, logo, text) untouched.
+3. `0x8C5BA69F.ps_5_1.hlsl` serves several kinds of draw. `addon.cpp` classifies each one from the bound render target, the texture bound to `t0`, and the resource last blitted to the display buffer (the Scene Buffer):
+   - **Scene → Display blit** (window-sized target, `t0` is an upgraded render target): decodes sRGB, applies RenoDX `ToneMapPass` (`RenoDRT` with live `Neutwo`/`Reinhard` toggle, default `Neutwo`), and encodes via `RenderIntermediatePass`.
+   - **SDR draws** (ordinary textures drawn to the display buffer, or any draw to a non-square target narrower than the window that is not the Scene Buffer, such as the `960×540` UI background): clamps to SDR `[0, 1]` so UI panels do not blow out over HDR highlights.
+   - **3D scene draws** (everything else, such as a `4096×4096` Scene Buffer): outputs unclamped RGB.
+4. `OnCreatePipeline` switches FFXI's high-res text pass (`0x575CF9B6`) from `ONE + ONE` additive blending to `MAX` blending on the `RGBA16F` display buffer, preventing anti-aliased glyph edges from blooming over bright transparent chat backgrounds while preserving 3D HDR behind non-text pixels. The blend is fixed when the pipeline is created, so it stays on with Preset Off, where the display buffer is still float16.
+5. `OnCreateSampler` upgrades mipmapped 3D samplers (`max_lod > 0`) and bilinear samplers (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit) to 16× anisotropic filtering while leaving `MAG=POINT` 2D UI samplers (`0x0`, `0x10`: map, slider brackets, logo, text) untouched. Samplers are fixed at creation, so this also stays on with Preset Off.
 6. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime `Output Mode` toggle.
+
+## Known Limitations
+
+- **Window-sized display buffer**: The final blit is recognized only when the game's display buffer has the same size as the swapchain.
+- **Background resolution equal to the window size**: A scene draw through `0x8C5BA69F` that samples another upgraded render target (at least `1024×720`) looks the same as the final blit and is tone mapped early.
+- **Large UI buffers**: A UI buffer of at least `1024×720` is upgraded to float16. Blits into a window-sized UI buffer, or from any upgraded UI buffer to the display, look the same as the final scene blit.
+- **Extra scene targets**: Non-square effect targets that are narrower than the window and are not the Scene Buffer are clamped to SDR.
+- **First frame**: When the Scene Buffer is window-sized, or non-square and narrower than the window, `0x8C5BA69F` scene draws are clamped until the first final blit after that buffer is created.
+- **Unreadable `t0` descriptor**: Classification falls back to target size only.
+- **Text blend override**: Any other `ONE + ONE` draw using `0x575CF9B6` also becomes `MAX`. No recorded pipeline state separates it from text.
+- **Still clamped at 1.0**: `0x607B2AA1`, `0xC20F73D9`, `0x5AA5078C`, `0x8E52541A`, `0x222C20ED`, `0x53DC6BA5` and `0xB765752A` are non-fogged `MODULATE2X` shaders that may draw UI. Each needs DevKit identification before it is replaced.
 
 ## Build
 
@@ -46,4 +57,6 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 2. Launch FFXI via Ashita 4 and confirm **RenoDX for Final Fantasy XI** loads in ReShade (`Home` → Add-ons) with `D3D12CreateDevice` and `r10g10b10a2_unorm` swapchain upgrade in `ReShade.log`.
 3. Verify HDR headroom (> `203` nits) on bright lanterns, sunlit terrain, and magic spells using Lilium's HDR Analysis while midtones remain neutral.
 4. Verify **Game Brightness** and **UI Brightness** scale the 3D scene and 2D HUD / Ashita overlays independently, and confirm transparent UI (compass, chat fade, party window) stays legible over bright highlights.
-5. Verify **RenoDRT Method** (`Neutwo` / `Reinhard`), **Tone Mapper → Vanilla / Off**, and **Output Mode** (`HDR10` / `SDR`) switch cleanly at runtime.
+5. Verify **RenoDRT Method** (`Neutwo` / `Reinhard`), **Tone Mapper** (`Vanilla` / `None` / `ACES` / `RenoDRT`), and **Output Mode** (`HDR10` / `SDR`) switch cleanly at runtime.
+6. In `SDR` output mode, resize or recreate the window and confirm the image stays SDR instead of switching to HDR10.
+7. Repeat steps 3 and 4 with the background resolution equal to the window size, with a non-square background narrower than the window, and with the UI resolution equal to the window size.

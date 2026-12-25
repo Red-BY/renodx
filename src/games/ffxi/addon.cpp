@@ -9,7 +9,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <optional>
 
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
@@ -18,9 +17,11 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/descriptor.hpp"
 #include "../../utils/hash.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
+#include "../../utils/state.hpp"
 #include "../../utils/swapchain.hpp"
 #include "./shared.h"
 
@@ -28,41 +29,69 @@ namespace {
 
 constexpr float SWAP_CHAIN_OUTPUT_PRESET_SDR = 0.f;
 constexpr float SWAP_CHAIN_OUTPUT_PRESET_HDR10 = 1.f;
-constexpr float SWAP_CHAIN_OUTPUT_PRESET_SCRGB = 2.f;
 constexpr float RENO_DRT_METHOD_REINHARD = 1.f;
 constexpr float RENO_DRT_METHOD_NEUTWO = 3.f;
 constexpr float SCENE_BLIT_MODE_NONE = 0.f;
 constexpr float SCENE_BLIT_MODE_DISPLAY = 1.f;
-constexpr float SCENE_BLIT_MODE_UI_BACKGROUND = 2.f;
+constexpr float SCENE_BLIT_MODE_SDR = 2.f;
 constexpr uint32_t ADDITIVE_UI_TEXT_PS_HASH = 0x575CF9B6u;
 
 ShaderInjectData shader_injection;
 
 float current_settings_mode = 0.f;
-std::optional<reshade::api::color_space> current_color_space = std::nullopt;
 std::atomic<uint64_t> swapchain_size = 0u;
+// Resource last blitted to the display buffer. Identifies the Scene Buffer when size alone is ambiguous.
+std::atomic<uint64_t> scene_buffer_handle = 0u;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntryCallback(0x8C5BA69F, [](reshade::api::command_list* cmd_list) {
-      float blit_mode = SCENE_BLIT_MODE_NONE;
+      shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_NONE;
+
       const uint64_t packed_size = swapchain_size.load(std::memory_order_relaxed);
       const uint32_t swapchain_width = static_cast<uint32_t>(packed_size >> 32u);
       const uint32_t swapchain_height = static_cast<uint32_t>(packed_size & 0xFFFFFFFFu);
-      if (swapchain_width > 0u && swapchain_height > 0u) {
-        const auto& rtvs = renodx::utils::swapchain::GetRenderTargets(cmd_list);
-        if (!rtvs.empty() && rtvs[0].handle != 0u) {
-          auto* view_info = renodx::utils::resource::GetResourceViewInfo(rtvs[0]);
-          if (view_info != nullptr && view_info->resource_info != nullptr) {
-            const auto& tex = view_info->resource_info->desc.texture;
-            if (tex.width == swapchain_width && tex.height == swapchain_height) {
-              blit_mode = SCENE_BLIT_MODE_DISPLAY;
-            } else if (tex.width != tex.height && tex.width < swapchain_width) {
-              blit_mode = SCENE_BLIT_MODE_UI_BACKGROUND;
-            }
-          }
+      if (swapchain_width == 0u || swapchain_height == 0u) return true;
+
+      const auto& rtvs = renodx::utils::swapchain::GetRenderTargets(cmd_list);
+      if (rtvs.empty()) return true;
+
+      auto* device = cmd_list->get_device();
+      const auto target = renodx::utils::resource::GetResourceFromView(device, rtvs[0]);
+      if (target.handle == 0u) return true;
+
+      uint32_t target_width = 0u;
+      uint32_t target_height = 0u;
+      renodx::utils::resource::GetLiveResourceInfo(target, [&](const renodx::utils::resource::ResourceInfo& info) {
+        target_width = info.desc.texture.width;
+        target_height = info.desc.texture.height;
+      });
+
+      const bool is_scene_buffer = (target.handle == scene_buffer_handle.load(std::memory_order_relaxed));
+      if (target_width == swapchain_width && target_height == swapchain_height) {
+        const auto source_view = renodx::utils::state::GetBoundResourceView(
+            cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
+        const auto source = renodx::utils::resource::GetResourceFromView(device, source_view);
+
+        bool is_source_known = false;
+        bool is_source_upgraded = false;
+        if (source.handle != 0u && source.handle != target.handle) {
+          is_source_known = renodx::utils::resource::GetLiveResourceInfo(source, [&](const renodx::utils::resource::ResourceInfo& info) {
+            is_source_upgraded = info.upgraded;
+          });
         }
+
+        if (is_source_upgraded) {
+          scene_buffer_handle.store(source.handle, std::memory_order_relaxed);
+        }
+        // An unresolved descriptor falls back to size-only detection so the scene is still tone mapped.
+        if (is_source_upgraded || !is_source_known) {
+          shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_DISPLAY;
+        } else if (!is_scene_buffer) {
+          shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
+        }
+      } else if (!is_scene_buffer && target_width != target_height && target_width < swapchain_width) {
+        shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
       }
-      shader_injection.custom_is_scene_blit = blit_mode;
       return true;
     }),
     CustomShaderEntry(0x4B592F3A),
@@ -380,31 +409,25 @@ void OnPresent(reshade::api::command_queue* queue,
       (static_cast<uint64_t>(back_buffer_desc.texture.width) << 32u) | back_buffer_desc.texture.height,
       std::memory_order_relaxed);
 
-  const bool is_hdr10 = renodx::mods::swapchain::target_format == reshade::api::format::r10g10b10a2_unorm;
   const bool is_hdr_output = output_mode_setting->GetValue() != 0.f;
-
-  reshade::api::color_space desired_color_space = reshade::api::color_space::extended_srgb_linear;
   if (is_hdr_output) {
     shader_injection.peak_white_nits = tone_map_peak_nits_setting->GetValue();
     shader_injection.diffuse_white_nits = tone_map_game_nits_setting->GetValue();
     shader_injection.graphics_white_nits = tone_map_ui_nits_setting->GetValue();
-    shader_injection.swap_chain_output_preset = (is_hdr10 ? SWAP_CHAIN_OUTPUT_PRESET_HDR10 : SWAP_CHAIN_OUTPUT_PRESET_SCRGB);
-    desired_color_space = (is_hdr10
-                               ? reshade::api::color_space::hdr10_st2084
-                               : reshade::api::color_space::extended_srgb_linear);
+    shader_injection.swap_chain_output_preset = SWAP_CHAIN_OUTPUT_PRESET_HDR10;
   } else {
     shader_injection.peak_white_nits = 1.f;
     shader_injection.diffuse_white_nits = 1.f;
     shader_injection.graphics_white_nits = 1.f;
-    shader_injection.swap_chain_output_preset = (is_hdr10 ? SWAP_CHAIN_OUTPUT_PRESET_SDR : SWAP_CHAIN_OUTPUT_PRESET_SCRGB);
-    desired_color_space = (is_hdr10
-                               ? reshade::api::color_space::srgb_nonlinear
-                               : reshade::api::color_space::extended_srgb_linear);
+    shader_injection.swap_chain_output_preset = SWAP_CHAIN_OUTPUT_PRESET_SDR;
   }
 
-  if (!current_color_space.has_value() || current_color_space.value() != desired_color_space) {
-    renodx::utils::swapchain::ChangeColorSpace(swapchain, desired_color_space);
-    current_color_space = desired_color_space;
+  // mods::swapchain applies the requested space later in this present and again on every swapchain init.
+  const auto output_color_space = (is_hdr_output
+                                       ? reshade::api::color_space::hdr10_st2084
+                                       : reshade::api::color_space::srgb_nonlinear);
+  if (renodx::mods::swapchain::target_color_space != output_color_space) {
+    renodx::mods::swapchain::SetColorSpace(output_color_space);
   }
 }
 
@@ -413,6 +436,7 @@ bool OnCreateSampler(reshade::api::device* device, reshade::api::sampler_desc& d
   // 0x15) and bilinear samplers (0x14, including the 4096x4096 -> 3840x2160 scene downsample
   // blit) to 16x anisotropic filtering, while leaving all MAG=POINT UI samplers (0x0, 0x10:
   // map, slider brackets, logo, text) untouched.
+  // Samplers are immutable after creation, so this also applies with Preset Off.
   const bool is_mipmapped = (desc.max_lod > 0.f);
   const bool is_bilinear = (desc.filter == reshade::api::filter_mode::min_mag_linear_mip_point);
   if (!is_mipmapped && !is_bilinear) return false;
@@ -448,15 +472,17 @@ bool OnCreatePipeline(reshade::api::device* device,
 
   // FFXI's high-res text pass (0x575CF9B6) uses ONE+ONE additive blending directly onto the
   // float16 display buffer. In UNORM that hardware-clamped at 1.0, but in RGBA16F it sums past
-  // 1.0 and blooms anti-aliased glyph edges over bright transparent chat backgrounds. Switching
-  // to MAX blend preserves 3D HDR where text is black (0) while capping text edges cleanly.
+  // 1.0 and blooms anti-aliased glyph edges over bright transparent chat backgrounds. MAX blend
+  // caps text edges and leaves the scene unchanged where text is black (0).
+  // Blend state is fixed at creation, and the UI, scene and display targets share one format. This
+  // therefore also affects any other ONE+ONE draw using this shader, and stays on with Preset Off.
   if (blend_desc->blend_enable[0]
       && blend_desc->source_color_blend_factor[0] == reshade::api::blend_factor::one
       && blend_desc->dest_color_blend_factor[0] == reshade::api::blend_factor::one
       && blend_desc->color_blend_op[0] == reshade::api::blend_op::add) {
     blend_desc->color_blend_op[0] = reshade::api::blend_op::max;
     reshade::log::message(reshade::log::level::info,
-                          "[RenoDX FFXI] Overrode 0x575CF9B6 ONE+ONE additive blend to MAX.");
+                          "Overrode 0x575CF9B6 ONE+ONE additive blend to MAX.");
     return true;
   }
 
@@ -481,6 +507,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         renodx::mods::shader::expected_constant_buffer_index = 13;
         renodx::mods::shader::allow_multiple_push_constants = true;
 
+        // Lets the 0x8C5BA69F callback read the texture bound to t0 on D3D12.
+        renodx::utils::state::use_descriptor_tables = true;
+        renodx::utils::descriptor::trace_descriptor_tables = true;
+
         renodx::mods::swapchain::expected_constant_buffer_index = 13;
         renodx::mods::swapchain::expected_constant_buffer_space = 50;
         renodx::mods::swapchain::use_resource_cloning = true;
@@ -491,7 +521,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         // native UNORM and tiny dynamic textures are left untouched. Using min_dimensions instead
         // of BACK_BUFFER also handles dgVoodoo2 creating the display buffer before the final
         // swapchain resize completes.
-        renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({
+        renodx::mods::swapchain::resource_upgrade_infos.push_back({
             .old_format = reshade::api::format::r16g16b16a16_typeless,
             .new_format = reshade::api::format::r16g16b16a16_typeless,
             .dimensions = {
