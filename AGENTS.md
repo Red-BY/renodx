@@ -39,10 +39,10 @@ The lead agent owns the loop; agents never call each other or start a second cyc
 - Review one milestone commit range at a time (`git diff <base>..<commit>`). Never re-review a range already reported on. The reviewer gets one pass per launch.
 - Cap reviewer launches at two per milestone. If the second pass still finds deviations, stop and bring the decision to the user.
 - Batch open questions into one amendment request and route to a higher planner tier (low → mid → high) once instead of re-planning repeatedly. Keep one tier per plan.
-- A hand-off is a routing label, not an auto-retry: `NO DEVIATIONS` / `FIXED` end the milestone; `PLAN DEVIATION` / `DECISION NEEDED` go to the lead for a decision.
+- A hand-off is a routing label, not an auto-retry: `NO DEVIATIONS` ends the milestone; `FIX NEEDED` goes to `implementer-writer`, then one fix-only review; `PLAN DEVIATION` / `DECISION NEEDED` go to the lead for a decision.
 - Run independent milestones in parallel when their file lists do not overlap.
 - Grep first and read only cited line ranges. Rerun only checks affected by a fix.
-- External skills (such as the mattpocock plugin) feed the planner: use `grilling`, `domain-modeling`, `research`, `prototype`, `codebase-design` and `writing-for-agents`. Specs, tickets, implementation and review come from the plan file and the agent roles, so leave `implement`, `implement-spec`, `to-spec`, `to-tickets`, `triage`, its `code-review` and `setup-matt-pocock-skills` unused. Test-first work runs through the plan's Test-first section.
+- External skills are optional and only for discovery before planning: `grilling` and `domain-modeling` (the user can start both with `/grill-with-docs`). Once decisions are settled, hand off to a planner instead of editing from chat. Do not use external skills for specs, tickets, implementation or review; the plan file and agent roles own those.
 
 ## Workflow skills
 
