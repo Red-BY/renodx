@@ -22,7 +22,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 1. `Default3DRenderFormat = argb16161616` allocates 64-bit `r16g16b16a16_typeless` render targets; `addon.cpp` upgrades full-size display and 3D scene targets (`min_dimensions = 1024×720`) from `r16g16b16a16_unorm` views to `r16g16b16a16_float`, leaving the `960×540` UI buffer native `UNORM` and tiny dynamic textures untouched.
 2. Eighteen dgVoodoo2-generated `ps_5_1` shaders are replaced, with shared code in `common.hlsli`. They unclamp RGB (`D3DTOP_MODULATE2X`, `MODULATE4X`, specular, bump lighting, cubemap reflections) while keeping alpha clamped to `[0, 1]`. The Vanilla tone mapper keeps the original saturation points.
 3. `0x8C5BA69F.ps_5_1.hlsl` serves several kinds of draw. `addon.cpp` classifies each one from the bound render target, the texture bound to `t0`, and the resource last blitted to the display buffer (the Scene Buffer):
-   - **Scene → Display blit** (window-sized target, `t0` is an upgraded render target): decodes sRGB, applies RenoDX `ToneMapPass` (`RenoDRT` with live `Neutwo`/`Reinhard` toggle, default `Neutwo`), and encodes via `RenderIntermediatePass`.
+   - **Scene → Display blit** (window-sized target, `t0` is an upgraded render target): decodes sRGB, applies the selected tone mapper, and encodes via `RenderIntermediatePass`. `Prism` calls `prism.hlsl` directly. The other tone mappers use RenoDX `ToneMapPass` (default `RenoDRT` with a live `Neutwo`/`Reinhard` toggle).
    - **SDR draws** (ordinary textures drawn to the display buffer, or any draw to a non-square target narrower than the window that is not the Scene Buffer, such as the `960×540` UI background): clamps to SDR `[0, 1]` so UI panels do not blow out over HDR highlights.
    - **3D scene draws** (everything else, such as a `4096×4096` Scene Buffer): outputs unclamped RGB.
 4. `OnCreatePipeline` switches FFXI's high-res text pass (`0x575CF9B6`) from `ONE + ONE` additive blending to `MAX` blending on the `RGBA16F` display buffer, preventing anti-aliased glyph edges from blooming over bright transparent chat backgrounds while preserving 3D HDR behind non-text pixels. The blend is fixed when the pipeline is created, so it stays on with Preset Off, where the display buffer is still float16. The **Text Glow Fix** setting controls this override and the one in item 5.
@@ -49,6 +49,22 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 - **Anisotropic Filtering reach**: UI draws that use a bilinear sampler are upgraded too. For the `4096×4096 → 3840×2160` scene blit, 4×, 8× and 16× should look the same, and only **Off** should differ.
 - **Text Glow Fix off**: This restores the original blend, not the unmodded image. The buffers are still float16, so text can pass `1.0` and glow, and damage numbers still use the replaced shader.
 - **Text Glow Fix on**: `MAX` keeps the brighter of text and background instead of adding them, so text can look slightly dimmer than the original over mid-tones.
+- **Prism and in-world text**: Prism compresses highlights earlier than `RenoDRT` Neutwo, so damage numbers and name plates end up further below UI Brightness.
+- **Prism Output Gamut**: With `Display P3` or `BT2020`, colors outside BT.709 are stored as negative values. While **Text Glow Fix** is on, the `MAX` blend clips them to BT.709 inside text areas, so very saturated colors can look slightly different there.
+
+## Prism
+
+`prism.hlsl` is an unmodified copy of [Prism](https://oopydoopy.github.io/Prism-Primary-Tool/) v1.1.1 by OopyDoopy (MIT). Do not edit it. The FFXI wiring is in `0x8C5BA69F.ps_5_1.hlsl`, `shared.h` and `addon.cpp`.
+
+### Tuning Prism primaries
+
+1. Install `EXRCapture.addon32` next to the game.
+2. Note your current settings, then set **Tone Mapper** to `None`, **Gamma Correction** to `Off`, **Output Mode** to `HDR10`, **Peak Brightness** to `4000` and **Game Brightness** to `80`. Set all Color Grading rows to their defaults.
+3. In the capture addon, select HDR10 PQ/BT.2020 as the source and set SDR reference white to `80`. A value of `1.0` in the EXR is then game white. Highlights are clipped at 50 times game white.
+4. Capture several scenes with bright and saturated colors. The capture includes the UI, so hide it if possible.
+5. Load the EXR files in the [web tool](https://oopydoopy.github.io/Prism-Primary-Tool/), tune the primaries, and select **Download RenoDX HLSL**.
+6. Replace `prism.hlsl` with the download and rebuild. If the new version changes `CreateResolved`, update its call in `0x8C5BA69F.ps_5_1.hlsl`. Update the version above.
+7. Restore your settings.
 
 ## Build
 
@@ -85,3 +101,9 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 20. Change each **Graphics** setting. Confirm the image does not change, the restart notice appears, and it disappears when the original value is selected again. Switch presets and confirm both values stay the same.
 21. Restart with **Anisotropic Filtering** at `Off`, `4x`, `8x` and `16x`. Compare ground textures at a shallow angle, and confirm the value is kept and no notice is shown.
 22. Restart with **Text Glow Fix** at `Off`. Confirm `ReShade.log` has no `Overrode` line after interface text and damage numbers have been shown. Compare both over bright areas, and confirm damage numbers have no solid or dark boxes. Set it back to `On`, restart, and confirm both `Overrode` lines return.
+23. With no saved **Tone Mapper** value, confirm it is `RenoDRT` and the image matches the previous version. Switch between `Prism` and every other tone mapper and confirm the image changes at once, with no black, flashing or wrongly colored pixels.
+24. In `Advanced`, select `Prism`. Confirm **Attenuation**, **Input Gamut**, **Output Gamut**, **Highlight Definition**, **Shadow Softness** and **Deep Shadow** appear. Confirm **RenoDRT Method**, **Scaling**, **Working Color Space**, **Hue Processor**, **Hue Correction**, **Hue Shift**, **Clamp Color Space**, **Clamp Peak**, **Blowout** and **Flare** disappear. Select `RenoDRT` and confirm the reverse.
+25. With `Prism`, move each visible Color Grading slider and **Attenuation**, and confirm each affects the scene. Use Lilium's HDR Analysis to confirm the scene does not exceed **Peak Brightness** with each **Gamma Correction** option.
+26. With `Prism`, switch **Output Mode** to `SDR`. Confirm **Output Gamut** is disabled and the image looks correct.
+27. In `Advanced`, note **Blowout** with `RenoDRT` selected. Select `Prism`, change **Attenuation**, and use **Reset Category**. Confirm **Tone Mapper** returns to `RenoDRT` and **Blowout** is unchanged. Select `Prism` again and confirm **Attenuation** is `50`.
+28. With `Prism`, repeat step 8, then select the `Off` preset and confirm the vanilla look returns.

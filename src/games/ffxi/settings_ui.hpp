@@ -234,8 +234,13 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
   ImGui::PopFont();
   align_right(ImGui::CalcTextSize("Reset Category").x + (style.FramePadding.x * 2.f));
   if (ImGui::Button("Reset Category")) {
+    // Collect the rows first. Resetting Tone Mapper changes which rows are visible.
+    std::vector<const renodx::utils::settings::Setting*> rows_to_reset;
     for (const auto* setting : *renodx::utils::settings::settings) {
       if (!setting->can_reset || !is_active_row(setting)) continue;
+      rows_to_reset.push_back(setting);
+    }
+    for (const auto* setting : rows_to_reset) {
       renodx::utils::settings::UpdateSetting(setting->key, setting->default_value);
     }
     any_change = true;

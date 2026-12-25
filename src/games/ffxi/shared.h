@@ -27,6 +27,12 @@ struct ShaderInjectData {
   float custom_is_scene_blit;
   float tone_map_method;
   float custom_scene_text_mode;
+  float prism_highlight_definition;
+  float prism_shadow_softness;
+  float prism_deep_shadow;
+  float prism_attenuation;
+  float prism_input_gamut;
+  float prism_output_gamut;
 };
 
 #ifndef __cplusplus
@@ -60,6 +66,12 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_TONE_MAP_FLARE                shader_injection.tone_map_flare
 #define RENODX_SWAP_CHAIN_OUTPUT_PRESET      shader_injection.swap_chain_output_preset
 #define RENODX_RENO_DRT_TONE_MAP_METHOD      shader_injection.tone_map_method
+#define RENODX_PRISM_HIGHLIGHT_DEFINITION    shader_injection.prism_highlight_definition
+#define RENODX_PRISM_SHADOW_SOFTNESS         shader_injection.prism_shadow_softness
+#define RENODX_PRISM_DEEP_SHADOW             shader_injection.prism_deep_shadow
+#define RENODX_PRISM_ATTENUATION             shader_injection.prism_attenuation
+#define RENODX_PRISM_INPUT_GAMUT             shader_injection.prism_input_gamut
+#define RENODX_PRISM_OUTPUT_GAMUT            shader_injection.prism_output_gamut
 
 #include "../../shaders/renodx.hlsl"
 
