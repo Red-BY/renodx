@@ -42,6 +42,8 @@ constexpr float SCENE_TEXT_MODE_MAX = 2.f;
 constexpr uint32_t ADDITIVE_UI_TEXT_PS_HASH = 0x575CF9B6u;
 constexpr uint32_t ADDITIVE_SCENE_TEXT_PS_HASH = 0xA468F74Bu;
 constexpr uint32_t SCREEN_SPACE_VS_HASH = 0x150A0E4Cu;
+// Indexed by the Anisotropic Filtering setting. The first entry is Off.
+constexpr float ANISOTROPY_LEVELS[] = {0.f, 4.f, 8.f, 16.f};
 
 ShaderInjectData shader_injection;
 
@@ -49,6 +51,10 @@ float current_settings_mode = 0.f;
 std::atomic<uint64_t> swapchain_size = 0u;
 // Resource last blitted to the display buffer. Identifies the Scene Buffer when size alone is ambiguous.
 std::atomic<uint64_t> scene_buffer_handle = 0u;
+// Samplers and pipelines keep the state they are created with. DllMain copies both settings here once, before the
+// device exists, so changing a setting cannot mix old and new state in one session.
+float active_anisotropic_filtering = 0.f;
+float active_text_glow_fix = 0.f;
 
 // Must be the callback of every shader that reads custom_scene_text_mode, so no draw sees a stale value.
 bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
@@ -68,7 +74,7 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   for (const auto& subobject : pipeline_info->details.subobjects) {
     if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
     const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
-    // OnCreatePipeline switches the additive scene text pipeline to MAX.
+    // OnCreatePipeline switches the additive scene text pipeline to MAX when Text Glow Fix is on.
     if (blend_desc->blend_enable[0] && blend_desc->color_blend_op[0] == reshade::api::blend_op::max) {
       shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_MAX;
     }
@@ -192,6 +198,31 @@ auto* tone_map_ui_nits_setting = new renodx::utils::settings::Setting{
     .min = 48.f,
     .max = 500.f,
     .is_enabled = []() { return output_mode_setting->GetValue() != 0.f; },
+};
+
+auto* anisotropic_filtering_setting = new renodx::utils::settings::Setting{
+    .key = "AnisotropicFiltering",
+    .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+    .default_value = 3.f,
+    .label = "Anisotropic Filtering",
+    .section = "Graphics",
+    .tooltip = "Keeps distant and angled textures sharp. Higher levels are sharper.\n"
+               "Off uses the game's own texture filtering.\n"
+               "Restart the game to apply.",
+    .labels = {"Off", "4x", "8x", "16x"},
+    .is_global = true,
+};
+
+auto* text_glow_fix_setting = new renodx::utils::settings::Setting{
+    .key = "TextGlowFix",
+    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+    .default_value = 1.f,
+    .label = "Text Glow Fix",
+    .section = "Graphics",
+    .tooltip = "Stops interface text and damage numbers from glowing over bright areas.\n"
+               "Off uses the game's original blending.\n"
+               "Restart the game to apply.",
+    .is_global = true,
 };
 
 renodx::utils::settings::Settings settings = {
@@ -411,6 +442,19 @@ renodx::utils::settings::Settings settings = {
         .is_enabled = []() { return shader_injection.tone_map_type == 3.f; },
         .parse = [](float value) { return value * 0.02f; },
     },
+    anisotropic_filtering_setting,
+    text_glow_fix_setting,
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::LABEL,
+        .can_reset = false,
+        .label = "Restart Required",
+        .section = "Graphics",
+        .labels = {"Restart the game to apply your changes."},
+        .is_visible = []() {
+          return anisotropic_filtering_setting->GetValue() != active_anisotropic_filtering
+                 || text_glow_fix_setting->GetValue() != active_text_glow_fix;
+        },
+    },
 };
 
 void OnPresetOff() {
@@ -465,17 +509,19 @@ void OnPresent(reshade::api::command_queue* queue,
 }
 
 bool OnCreateSampler(reshade::api::device* device, reshade::api::sampler_desc& desc) {
-  // With dgVoodoo2 Filtering=appdriven, upgrade mipmapped 3D samplers (max_lod > 0: 0x1, 0x5,
-  // 0x15) and bilinear samplers (0x14, including the 4096x4096 -> 3840x2160 scene downsample
-  // blit) to 16x anisotropic filtering, while leaving all MAG=POINT UI samplers (0x0, 0x10:
-  // map, slider brackets, logo, text) untouched.
-  // Samplers are immutable after creation, so this also applies with Preset Off.
+  if (active_anisotropic_filtering == 0.f) return false;
+
+  // With dgVoodoo2 Filtering=appdriven, two groups of samplers become anisotropic:
+  // - Every mipmapped sampler (max_lod > 0), including 0x1, which is MAG=POINT in the original.
+  // - Every bilinear sampler (0x14), including the 4096x4096 -> 3840x2160 scene downsample blit and
+  //   any UI draw that uses one.
+  // Point samplers without mips (0x0, 0x10: map, slider brackets, logo, text) are untouched.
   const bool is_mipmapped = (desc.max_lod > 0.f);
   const bool is_bilinear = (desc.filter == reshade::api::filter_mode::min_mag_linear_mip_point);
   if (!is_mipmapped && !is_bilinear) return false;
 
   desc.filter = reshade::api::filter_mode::anisotropic;
-  desc.max_anisotropy = 16.f;
+  desc.max_anisotropy = ANISOTROPY_LEVELS[static_cast<uint32_t>(active_anisotropic_filtering)];
   return true;
 }
 
@@ -483,6 +529,8 @@ bool OnCreatePipeline(reshade::api::device* device,
                       reshade::api::pipeline_layout layout,
                       uint32_t subobject_count,
                       const reshade::api::pipeline_subobject* subobjects) {
+  if (active_text_glow_fix == 0.f) return false;
+
   uint32_t vertex_shader_hash = 0u;
   uint32_t pixel_shader_hash = 0u;
   reshade::api::blend_desc* blend_desc = nullptr;
@@ -619,6 +667,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
+    active_anisotropic_filtering = anisotropic_filtering_setting->GetValue();
+    active_text_glow_fix = text_glow_fix_setting->GetValue();
+
     // settings::Use loads the config and registers the shared overlay. Show the FFXI overlay in its place.
     const char* overlay_title = renodx::utils::settings::overlay_title.c_str();
     reshade::unregister_overlay(overlay_title, renodx::utils::settings::OnRegisterOverlay);

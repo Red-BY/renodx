@@ -28,7 +28,7 @@
 namespace ffxi_ui {
 
 // A section that does not match a category name is shown in the first category.
-constexpr const char* CATEGORIES[] = {"General", "Color Grading"};
+constexpr const char* CATEGORIES[] = {"HDR", "Graphics"};
 
 constexpr float SIDEBAR_MIN_WIDTH = 130.f;
 constexpr float SIDEBAR_MAX_WIDTH = 200.f;
@@ -78,8 +78,8 @@ static size_t active_category = 0u;
 
 static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
   const auto is_active_row = [](const renodx::utils::settings::Setting* setting) {
-    // Settings Mode is the only global setting and is drawn in the header.
-    if (setting->is_global) return false;
+    // Settings Mode is drawn in the header.
+    if (setting->key == "SettingsMode") return false;
     if (setting->is_visible != nullptr && !setting->is_visible()) return false;
 
     size_t setting_category = 0u;
@@ -151,7 +151,9 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
       renodx::utils::settings::LoadSettings(renodx::utils::settings::GetCurrentPresetName());
     }
   }
-  ImGui::SetItemTooltip("Selects the settings preset. Off applies the vanilla look and locks all settings.");
+  ImGui::SetItemTooltip(
+      "Selects the settings preset. Off applies the vanilla look and locks all settings.\n"
+      "Graphics settings are shared by all presets and stay in effect.");
 
   const bool is_preset_off = renodx::utils::settings::IsPresetOff();
   ImGui::BeginDisabled(is_preset_off);
@@ -172,7 +174,7 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
   }
   ImGui::SetItemTooltip(
       "Reset this preset to its default values, including hidden settings.\n"
-      "Output Mode and Peak Brightness are kept.");
+      "Output Mode, Peak Brightness and Graphics settings are kept.");
   ImGui::EndDisabled();
   ImGui::Separator();
 
@@ -296,8 +298,27 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
           case renodx::utils::settings::SettingValueType::INTEGER:
             changed = draw_label_combo("##Value", &setting->value_as_int, setting->labels);
             break;
+          case renodx::utils::settings::SettingValueType::BOOLEAN: {
+            const bool is_on = (setting->value_as_int != 0);
+            ImGui::PushStyleColor(ImGuiCol_Button, is_on ? THEME_ACCENT : THEME_FRAME);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, is_on ? THEME_ACCENT_BRIGHT : THEME_FRAME_HOVER);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, is_on ? THEME_ACCENT_DIM : THEME_FRAME_ACTIVE);
+            // The ### suffix keeps the same ID when the text changes.
+            if (ImGui::Button(is_on ? "On###Value" : "Off###Value", ImVec2(ImGui::GetFrameHeight() * 2.4f, 0.f))) {
+              setting->value_as_int = (is_on ? 0 : 1);
+              changed = true;
+            }
+            ImGui::PopStyleColor(3);
+            break;
+          }
+          case renodx::utils::settings::SettingValueType::LABEL:
+            ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, THEME_ACCENT_BRIGHT);
+            ImGui::TextWrapped("%s", setting->labels[0].c_str());
+            ImGui::PopStyleColor();
+            break;
           default:
-            // No-op: FFXI only has FLOAT settings and INTEGER settings with labels.
+            // No-op: FFXI has no other setting types.
             break;
         }
         if (!setting->tooltip.empty()) {
