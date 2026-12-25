@@ -1,0 +1,477 @@
+/*
+ * Copyright (C) 2026 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <d3d12.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <format>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+
+#include <include/reshade.hpp>
+
+#include "../../utils/data.hpp"
+#include "../../utils/log.hpp"
+#include "../../utils/state.hpp"
+
+// Splits dgVoodoo2's D3D12 command list at the final scene blit: submits what is recorded so far, reopens the same
+// list on an addon-owned allocator and restores its state.
+namespace ffxi_split {
+
+constexpr uint32_t ALLOCATOR_RING_SIZE = 8u;
+constexpr DWORD ALLOCATOR_WAIT_TIMEOUT_MS = 100u;
+constexpr uint32_t TIMING_LOG_INTERVAL_SPLITS = 120u;
+
+enum SkipReason : uint32_t {
+  SKIP_REASON_NO_QUEUE = 1u << 0u,
+  SKIP_REASON_NO_LIST = 1u << 1u,
+  SKIP_REASON_OPEN_QUERY = 1u << 2u,
+  SKIP_REASON_OPEN_RENDER_PASS = 1u << 3u,
+  SKIP_REASON_NO_SNAPSHOT = 1u << 4u,
+  SKIP_REASON_NO_LAYOUT = 1u << 5u,
+  SKIP_REASON_ALLOCATORS_BUSY = 1u << 6u,
+};
+
+struct ListTracking {
+  uint32_t open_query_count = 0u;
+  bool render_pass_open = false;
+  int32_t active_allocator_slot = -1;
+};
+
+struct AllocatorSlot {
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+  bool in_use_by_list = false;
+  uint64_t retire_fence_value = 0u;
+  bool has_timestamps = false;
+};
+
+struct SplitResources {
+  Microsoft::WRL::ComPtr<ID3D12Fence> retire_fence;
+  HANDLE fence_event = nullptr;
+  uint64_t last_fence_value = 0u;
+  std::array<AllocatorSlot, ALLOCATOR_RING_SIZE> slots;
+  uint32_t next_slot = 0u;
+  // Both are null when GPU timing is unavailable.
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> timestamp_heap;
+  Microsoft::WRL::ComPtr<ID3D12Resource> timestamp_readback;
+
+  SplitResources() = default;
+  SplitResources(const SplitResources&) = delete;
+  SplitResources& operator=(const SplitResources&) = delete;
+  ~SplitResources() {
+    if (fence_event != nullptr) {
+      CloseHandle(fence_event);
+    }
+  }
+};
+
+struct TimingWindow {
+  uint32_t splits = 0u;
+  uint32_t skips = 0u;
+  double cpu_total_ms = 0.;
+  double cpu_max_ms = 0.;
+  uint32_t gpu_gaps = 0u;
+  double gpu_gap_total_ms = 0.;
+  double gpu_gap_max_ms = 0.;
+};
+
+struct SplitState {
+  std::shared_mutex mutex;
+  bool disabled = false;
+  uint32_t logged_skip_reasons = 0u;
+  reshade::api::device* device = nullptr;
+  reshade::api::command_queue* queue = nullptr;
+  ID3D12CommandQueue* native_queue = nullptr;
+  uint64_t timestamp_frequency = 0u;
+  renodx::utils::data::ParallelFlatHashMap<reshade::api::command_list*, ListTracking> lists;
+  // A raw pointer, so that unloading the addon never releases D3D12 objects.
+  SplitResources* resources = nullptr;
+  TimingWindow timing;
+};
+
+static SplitState split_state;
+
+// The functions below that take SplitState expect its mutex to be held.
+
+static void DisableSession(SplitState* state, const char* operation, HRESULT result) {
+  if (state->disabled) return;
+  state->disabled = true;
+  renodx::utils::log::e(std::format("ffxi_split: {} failed, HRESULT={:#010x}. Split disabled for this session.",
+                                    operation, static_cast<uint32_t>(result)));
+}
+
+static bool WaitForFence(const SplitResources& resources, uint64_t value) {
+  if (resources.retire_fence->GetCompletedValue() >= value) return true;
+  if (FAILED(resources.retire_fence->SetEventOnCompletion(value, resources.fence_event))) return false;
+  WaitForSingleObject(resources.fence_event, ALLOCATOR_WAIT_TIMEOUT_MS);
+  // The event can also be set by an earlier wait that timed out.
+  return resources.retire_fence->GetCompletedValue() >= value;
+}
+
+// Call only after the list's work was submitted, or was dropped by the app.
+static void RetireActiveSlot(SplitState* state, ListTracking* list) {
+  if (list->active_allocator_slot < 0) return;
+  auto& slot = state->resources->slots[list->active_allocator_slot];
+  list->active_allocator_slot = -1;
+
+  const uint64_t fence_value = ++state->resources->last_fence_value;
+  const HRESULT result = state->native_queue->Signal(state->resources->retire_fence.Get(), fence_value);
+  if (FAILED(result)) {
+    // The slot stays in use, because nothing tells when the GPU is done with it.
+    DisableSession(state, "Fence signal", result);
+    return;
+  }
+  slot.retire_fence_value = fence_value;
+  slot.in_use_by_list = false;
+}
+
+static void ReleaseQueue(SplitState* state) {
+  if (state->resources != nullptr) {
+    const uint64_t fence_value = ++state->resources->last_fence_value;
+    if (SUCCEEDED(state->native_queue->Signal(state->resources->retire_fence.Get(), fence_value))
+        && WaitForFence(*state->resources, fence_value)) {
+      delete state->resources;
+    } else {
+      renodx::utils::log::w("ffxi_split: The GPU did not finish in time. Split objects were not released.");
+    }
+    state->resources = nullptr;
+  }
+  for (auto& [cmd_list, list] : state->lists) {
+    list.active_allocator_slot = -1;
+  }
+  state->device = nullptr;
+  state->queue = nullptr;
+  state->native_queue = nullptr;
+}
+
+static void OnInitCommandQueue(reshade::api::command_queue* queue) {
+  auto* device = queue->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d12) return;
+  auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native()));
+  if (native_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+
+  const std::unique_lock lock(split_state.mutex);
+  if (split_state.queue != nullptr) return;
+  split_state.device = device;
+  split_state.queue = queue;
+  split_state.native_queue = native_queue;
+  if (FAILED(native_queue->GetTimestampFrequency(&split_state.timestamp_frequency))) {
+    split_state.timestamp_frequency = 0u;
+  }
+}
+
+static void OnDestroyCommandQueue(reshade::api::command_queue* queue) {
+  const std::unique_lock lock(split_state.mutex);
+  if (split_state.queue != queue) return;
+  ReleaseQueue(&split_state);
+}
+
+static void OnDestroyDevice(reshade::api::device* device) {
+  const std::unique_lock lock(split_state.mutex);
+  if (split_state.device != device) return;
+  ReleaseQueue(&split_state);
+}
+
+static void OnInitCommandList(reshade::api::command_list* cmd_list) {
+  if (cmd_list->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+  const std::unique_lock lock(split_state.mutex);
+  split_state.lists[cmd_list] = {};
+}
+
+static void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  RetireActiveSlot(&split_state, &found->second);
+  split_state.lists.erase(found);
+}
+
+static void OnResetCommandList(reshade::api::command_list* cmd_list) {
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  // The app can only reset a list after submitting it, so this signal follows the work that uses the allocator.
+  RetireActiveSlot(&split_state, &found->second);
+  found->second = {};
+}
+
+static bool OnBeginQuery(reshade::api::command_list* cmd_list,
+                         reshade::api::query_heap heap,
+                         reshade::api::query_type type,
+                         uint32_t index) {
+  if (type == reshade::api::query_type::timestamp) return false;
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return false;
+  ++found->second.open_query_count;
+  return false;
+}
+
+static bool OnEndQuery(reshade::api::command_list* cmd_list,
+                       reshade::api::query_heap heap,
+                       reshade::api::query_type type,
+                       uint32_t index) {
+  // Timestamps have no begin, so counting them would hide an open occlusion query.
+  if (type == reshade::api::query_type::timestamp) return false;
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end() || found->second.open_query_count == 0u) return false;
+  --found->second.open_query_count;
+  return false;
+}
+
+static void OnBeginRenderPass(reshade::api::command_list* cmd_list,
+                              uint32_t count,
+                              const reshade::api::render_pass_render_target_desc* rts,
+                              const reshade::api::render_pass_depth_stencil_desc* ds) {
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  found->second.render_pass_open = true;
+}
+
+static void OnEndRenderPass(reshade::api::command_list* cmd_list) {
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  found->second.render_pass_open = false;
+}
+
+// Call before the blit draw. Returns true when the list was split and its state restored.
+static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list) {
+  auto* device = cmd_list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d12) return false;
+
+  std::unique_lock lock(split_state.mutex);
+  if (split_state.disabled) return false;
+
+  const auto skip_frame = [](SkipReason reason, const char* message) {
+    ++split_state.timing.skips;
+    if ((split_state.logged_skip_reasons & reason) == 0u) {
+      split_state.logged_skip_reasons |= reason;
+      renodx::utils::log::w("ffxi_split: Skipped: ", message);
+    }
+    return false;
+  };
+
+  if (split_state.queue == nullptr || split_state.device != device) {
+    return skip_frame(SKIP_REASON_NO_QUEUE, "no direct queue is known for this device.");
+  }
+  const auto found_list = split_state.lists.find(cmd_list);
+  if (found_list == split_state.lists.end()) {
+    return skip_frame(SKIP_REASON_NO_LIST, "the command list is not tracked.");
+  }
+  auto& list = found_list->second;
+  if (list.open_query_count != 0u) {
+    return skip_frame(SKIP_REASON_OPEN_QUERY, "a query is open at the scene blit.");
+  }
+  if (list.render_pass_open) {
+    return skip_frame(SKIP_REASON_OPEN_RENDER_PASS, "a render pass is open at the scene blit.");
+  }
+  const auto snapshot = renodx::utils::state::GetSnapshot(cmd_list);
+  if (!snapshot.has_value()) {
+    return skip_frame(SKIP_REASON_NO_SNAPSHOT,
+                      "state tracking is off. Restart the game with [Dev] Split Scene Command List on.");
+  }
+
+  const auto get_root_layout = [cmd_list](renodx::utils::state::PipelineBindPoint bind_point,
+                                          reshade::api::shader_stage stage) {
+    const auto tables = renodx::utils::state::CopyBoundDescriptorTables(cmd_list, bind_point);
+    if (tables.has_value() && tables->layout.handle != 0u) return tables->layout;
+    const auto push_state = renodx::utils::state::CopyShaderStagePushState(cmd_list, stage);
+    return (push_state.has_value() ? push_state->layout : reshade::api::pipeline_layout{0u});
+  };
+  const auto graphics_layout = get_root_layout(
+      renodx::utils::state::PipelineBindPoint::GRAPHICS, reshade::api::shader_stage::pixel);
+  const auto compute_layout = get_root_layout(
+      renodx::utils::state::PipelineBindPoint::COMPUTE, reshade::api::shader_stage::compute);
+  if (graphics_layout.handle == 0u) {
+    return skip_frame(SKIP_REASON_NO_LAYOUT, "no graphics root signature is known.");
+  }
+
+  if (split_state.resources == nullptr) {
+    auto* native_device = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(device->get_native()));
+    split_state.resources = new SplitResources();
+    auto& resources = *split_state.resources;
+
+    HRESULT result = native_device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&resources.retire_fence));
+    if (SUCCEEDED(result)) {
+      resources.fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (resources.fence_event == nullptr) {
+        result = HRESULT_FROM_WIN32(GetLastError());
+      }
+    }
+    for (auto& slot : resources.slots) {
+      if (FAILED(result)) break;
+      result = native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator));
+    }
+    if (FAILED(result)) {
+      delete split_state.resources;
+      split_state.resources = nullptr;
+      DisableSession(&split_state, "Object creation", result);
+      return false;
+    }
+
+    const D3D12_QUERY_HEAP_DESC query_heap_desc = {
+        .Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+        .Count = ALLOCATOR_RING_SIZE * 2u,
+    };
+    const D3D12_HEAP_PROPERTIES readback_heap = {.Type = D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC readback_desc = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+        .Width = query_heap_desc.Count * sizeof(uint64_t),
+        .Height = 1u,
+        .DepthOrArraySize = 1u,
+        .MipLevels = 1u,
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .SampleDesc = {.Count = 1u},
+        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    if (split_state.timestamp_frequency == 0u
+        || FAILED(native_device->CreateQueryHeap(&query_heap_desc, IID_PPV_ARGS(&resources.timestamp_heap)))
+        || FAILED(native_device->CreateCommittedResource(
+            &readback_heap, D3D12_HEAP_FLAG_NONE, &readback_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&resources.timestamp_readback)))) {
+      resources.timestamp_heap.Reset();
+      renodx::utils::log::w("ffxi_split: GPU timing is unavailable.");
+    }
+  }
+  auto& resources = *split_state.resources;
+
+  uint32_t slot_index = resources.next_slot;
+  for (uint32_t i = 0u; i < ALLOCATOR_RING_SIZE && resources.slots[slot_index].in_use_by_list; ++i) {
+    slot_index = (slot_index + 1u) % ALLOCATOR_RING_SIZE;
+  }
+  auto& slot = resources.slots[slot_index];
+  if (slot.in_use_by_list || !WaitForFence(resources, slot.retire_fence_value)) {
+    return skip_frame(SKIP_REASON_ALLOCATORS_BUSY, "no command allocator is free.");
+  }
+
+  const uint32_t first_timestamp = slot_index * 2u;
+  const uint64_t timestamp_offset = first_timestamp * sizeof(uint64_t);
+  if (slot.has_timestamps) {
+    slot.has_timestamps = false;
+    const D3D12_RANGE read_range = {
+        .Begin = static_cast<SIZE_T>(timestamp_offset),
+        .End = static_cast<SIZE_T>(timestamp_offset + (2u * sizeof(uint64_t))),
+    };
+    void* data = nullptr;
+    if (SUCCEEDED(resources.timestamp_readback->Map(0u, &read_range, &data))) {
+      const auto* timestamps = static_cast<const uint64_t*>(data) + first_timestamp;
+      if (timestamps[1] >= timestamps[0]) {
+        const double gap_ms = static_cast<double>(timestamps[1] - timestamps[0]) * 1000.
+                              / static_cast<double>(split_state.timestamp_frequency);
+        ++split_state.timing.gpu_gaps;
+        split_state.timing.gpu_gap_total_ms += gap_ms;
+        split_state.timing.gpu_gap_max_ms = std::max(split_state.timing.gpu_gap_max_ms, gap_ms);
+      }
+      const D3D12_RANGE written_range = {};
+      resources.timestamp_readback->Unmap(0u, &written_range);
+    }
+  }
+  HRESULT result = slot.allocator->Reset();
+  if (FAILED(result)) {
+    DisableSession(&split_state, "Command allocator reset", result);
+    return false;
+  }
+
+  const auto cpu_start = std::chrono::steady_clock::now();
+  auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
+  if (resources.timestamp_heap != nullptr) {
+    native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp);
+  }
+  result = native_list->Close();
+  if (FAILED(result)) {
+    DisableSession(&split_state, "Command list close", result);
+    return false;
+  }
+
+  // Keeps work that ReShade queued earlier ahead of the first half.
+  split_state.queue->flush_immediate_command_list();
+  ID3D12CommandList* const submitted_lists[] = {native_list};
+  split_state.native_queue->ExecuteCommandLists(1u, submitted_lists);
+  // A second split before a reset has just submitted the work recorded on the previous slot.
+  RetireActiveSlot(&split_state, &list);
+
+  result = native_list->Reset(slot.allocator.Get(), nullptr);
+  if (FAILED(result)) {
+    DisableSession(&split_state, "Command list reset", result);
+    return false;
+  }
+  slot.in_use_by_list = true;
+  list.active_allocator_slot = static_cast<int32_t>(slot_index);
+  resources.next_slot = (slot_index + 1u) % ALLOCATOR_RING_SIZE;
+
+  if (resources.timestamp_heap != nullptr) {
+    native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp + 1u);
+    native_list->ResolveQueryData(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp, 2u,
+                                  resources.timestamp_readback.Get(), timestamp_offset);
+    slot.has_timestamps = true;
+  }
+
+  // Binding restores state through ReShade, so do not hold the mutex that the event callbacks take.
+  lock.unlock();
+  // The native reset bypassed ReShade, which still caches the old heaps and root signatures. A zero count makes it
+  // set them again.
+  cmd_list->bind_descriptor_tables(reshade::api::shader_stage::all_graphics, graphics_layout, 0u, 0u, nullptr);
+  if (compute_layout.handle != 0u) {
+    cmd_list->bind_descriptor_tables(reshade::api::shader_stage::all_compute, compute_layout, 0u, 0u, nullptr);
+  }
+  snapshot->Apply();
+  const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_start).count();
+
+  lock.lock();
+  auto& timing = split_state.timing;
+  ++timing.splits;
+  timing.cpu_total_ms += cpu_ms;
+  timing.cpu_max_ms = std::max(timing.cpu_max_ms, cpu_ms);
+  if (timing.splits >= TIMING_LOG_INTERVAL_SPLITS) {
+    renodx::utils::log::i(std::format(
+        "ffxi_split: splits={} skips={} cpu_avg={:.3f}ms cpu_max={:.3f}ms gpu_gap_avg={:.3f}ms gpu_gap_max={:.3f}ms",
+        timing.splits, timing.skips, timing.cpu_total_ms / timing.splits, timing.cpu_max_ms,
+        timing.gpu_gap_total_ms / std::max(timing.gpu_gaps, 1u), timing.gpu_gap_max_ms));
+    timing = {};
+  }
+  return true;
+}
+
+static void Use(DWORD fdw_reason) {
+  switch (fdw_reason) {
+    case DLL_PROCESS_ATTACH:
+      reshade::register_event<reshade::addon_event::init_command_queue>(OnInitCommandQueue);
+      reshade::register_event<reshade::addon_event::destroy_command_queue>(OnDestroyCommandQueue);
+      reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_command_list>(OnInitCommandList);
+      reshade::register_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
+      reshade::register_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
+      reshade::register_event<reshade::addon_event::begin_query>(OnBeginQuery);
+      reshade::register_event<reshade::addon_event::end_query>(OnEndQuery);
+      reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
+      reshade::register_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
+      break;
+    case DLL_PROCESS_DETACH:
+      reshade::unregister_event<reshade::addon_event::init_command_queue>(OnInitCommandQueue);
+      reshade::unregister_event<reshade::addon_event::destroy_command_queue>(OnDestroyCommandQueue);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+      reshade::unregister_event<reshade::addon_event::init_command_list>(OnInitCommandList);
+      reshade::unregister_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
+      reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
+      reshade::unregister_event<reshade::addon_event::begin_query>(OnBeginQuery);
+      reshade::unregister_event<reshade::addon_event::end_query>(OnEndQuery);
+      reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
+      reshade::unregister_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
+      break;
+  }
+}
+
+}  // namespace ffxi_split

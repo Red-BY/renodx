@@ -26,6 +26,7 @@
 #include "../../utils/settings.hpp"
 #include "../../utils/state.hpp"
 #include "../../utils/swapchain.hpp"
+#include "./scene_split.hpp"
 #include "./settings_ui.hpp"
 #include "./shared.h"
 
@@ -85,6 +86,19 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   return true;
 }
 
+auto* split_scene_command_list_setting = new renodx::utils::settings::Setting{
+    .key = "DevSplitSceneCommandList",
+    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+    .default_value = 0.f,
+    .can_reset = false,
+    .label = "[Dev] Split Scene Command List",
+    .section = "Graphics",
+    .tooltip = "Developer test. Submits the 3D scene to the GPU before the interface is drawn. The image should not change.\n"
+               "If this was off when the game started, restart the game after turning it on.",
+    .is_global = true,
+    .is_visible = []() { return current_settings_mode >= 2.f; },
+};
+
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntryCallback(0x8C5BA69F, [](reshade::api::command_list* cmd_list) {
       shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_NONE;
@@ -128,6 +142,9 @@ renodx::mods::shader::CustomShaders custom_shaders = {
         // An unresolved descriptor falls back to size-only detection so the scene is still tone mapped.
         if (is_source_upgraded || !is_source_known) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_DISPLAY;
+          if (source.handle != 0u && split_scene_command_list_setting->GetValue() != 0.f) {
+            ffxi_split::TrySplitAtSceneBlit(cmd_list);
+          }
         } else if (!is_scene_buffer) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
         }
@@ -560,6 +577,7 @@ renodx::utils::settings::Settings settings = {
     },
     anisotropic_filtering_setting,
     text_glow_fix_setting,
+    split_scene_command_list_setting,
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::LABEL,
         .can_reset = false,
@@ -785,12 +803,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     active_anisotropic_filtering = anisotropic_filtering_setting->GetValue();
     active_text_glow_fix = text_glow_fix_setting->GetValue();
+    if (split_scene_command_list_setting->GetValue() != 0.f) {
+      renodx::utils::state::use_snapshot = true;
+    }
 
     // settings::Use loads the config and registers the shared overlay. Show the FFXI overlay in its place.
     const char* overlay_title = renodx::utils::settings::overlay_title.c_str();
     reshade::unregister_overlay(overlay_title, renodx::utils::settings::OnRegisterOverlay);
     reshade::register_overlay(overlay_title, ffxi_ui::OnRegisterOverlay);
   }
+  ffxi_split::Use(fdw_reason);
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 

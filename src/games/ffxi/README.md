@@ -124,3 +124,11 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 30. Click **Neutral** and confirm those three rows are `50`. Alternate between both looks and confirm the image changes at once and only the clicked button reacts.
 31. Apply **HDR Look** in `Preset #1` and **Neutral** in `Preset #2`. Switch between them, then restart the game, and confirm each preset keeps its look.
 32. Confirm both buttons sit side by side below the Color Grading rows at equal width, also in a narrow overlay. Confirm they work in `Simple` and are disabled with the `Off` preset. Confirm **Reset All** gives the same result as **Neutral**, and also resets **Exposure**.
+
+### Split Scene Command List (developer test)
+
+**[Dev] Split Scene Command List** (`Advanced` > **Graphics**, off by default) submits dgVoodoo2's D3D12 command list just before the scene is drawn to the display buffer, then reopens it with the same state. It changes no pixels.
+
+1. Leave the setting off, start the game, and confirm the image, HDR, Prism and the UI are unchanged and `ReShade.log` has no `ffxi_split` line.
+2. Turn it on and restart the game. Then switch it `Off` and `On` while playing, and confirm the image does not change in town, outdoors, in combat, while zoning, in menus, after a window resize or alt-tab, and with the `Off` preset.
+3. Confirm `ReShade.log` has `ffxi_split` timing lines with `skips=0` and no errors, and that frame pacing with `relimiter.addon32` is unchanged. A `Skipped` line gives the reason a frame was not split.
