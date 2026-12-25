@@ -396,8 +396,7 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list) {
     return false;
   }
 
-  // Keeps work that ReShade queued earlier ahead of the first half.
-  split_state.queue->flush_immediate_command_list();
+  // Do not flush ReShade's immediate list here: an addon cannot take the queue lock that protects it.
   ID3D12CommandList* const submitted_lists[] = {native_list};
   split_state.native_queue->ExecuteCommandLists(1u, submitted_lists);
   // A second split before a reset has just submitted the work recorded on the previous slot.
