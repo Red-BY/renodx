@@ -61,3 +61,6 @@ tmp/*
 
 # Local Claude Code permission settings (per-user)
 .claude/settings.local.json
+
+# Generated Graphify graphs
+graphify-out/
