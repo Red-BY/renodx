@@ -261,7 +261,7 @@ renodx::utils::settings::Settings settings = {
         .key = "ToneMapType",
         .binding = &shader_injection.tone_map_type,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 3.f,
+        .default_value = TONE_MAP_TYPE_PRISM,
         .can_reset = true,
         .label = "Tone Mapper",
         .section = "Tone Mapping",
@@ -290,7 +290,7 @@ renodx::utils::settings::Settings settings = {
         .key = "GammaCorrection",
         .binding = &shader_injection.gamma_correction,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
+        .default_value = 0.f,
         .label = "Gamma Correction",
         .section = "Tone Mapping",
         .tooltip = "Emulates a display EOTF.",
@@ -419,9 +419,9 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
         .can_reset = false,
-        .label = "Recommended",
+        .label = "HDR Look",
         .section = "Prism Looks",
-        .tooltip = "Applies the recommended Prism look, with more contrast and deeper shadows.\n"
+        .tooltip = "Applies the Prism author's recommended look, with more contrast and deeper shadows.\n"
                    "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
                    "Exposure and brightness settings are kept.",
         .on_click = []() {

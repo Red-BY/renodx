@@ -267,6 +267,26 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
     ImGui::Spacing();
 
     const float available_width = ImGui::GetContentRegionAvail().x;
+
+    // Buttons share one line above the rows, at equal widths.
+    std::vector<renodx::utils::settings::Setting*> buttons;
+    for (auto* setting : *renodx::utils::settings::settings) {
+      if (setting->value_type != renodx::utils::settings::SettingValueType::BUTTON) continue;
+      if (setting->section != section || !is_active_row(setting)) continue;
+      buttons.push_back(setting);
+    }
+    for (size_t i = 0u; i < buttons.size(); ++i) {
+      if (i != 0u) {
+        ImGui::SameLine();
+      }
+      const auto button_count = static_cast<float>(buttons.size());
+      const float button_width = (available_width - (style.ItemSpacing.x * (button_count - 1.f))) / button_count;
+      if (ImGui::Button(buttons[i]->label.c_str(), ImVec2(button_width, 0.f)) && buttons[i]->on_click()) {
+        any_change = true;
+      }
+      ImGui::SetItemTooltip("%s", buttons[i]->tooltip.c_str());
+    }
+
     const float reset_width = ImGui::GetFrameHeight() + 4.f;
     float label_width = std::clamp(available_width * 0.46f, 170.f, 360.f);
     if (available_width - label_width - reset_width < CONTROL_MIN_WIDTH) {
@@ -280,6 +300,7 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
 
       for (auto* setting : *renodx::utils::settings::settings) {
         if (setting->section != section || !is_active_row(setting)) continue;
+        if (setting->value_type == renodx::utils::settings::SettingValueType::BUTTON) continue;
 
         bool changed = false;
         ImGui::TableNextRow();
@@ -288,8 +309,7 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         ImGui::TextUnformatted(setting->label.c_str());
 
         ImGui::TableSetColumnIndex(1);
-        // Buttons have no key, so the pointer is the ID.
-        ImGui::PushID(setting);
+        ImGui::PushID(setting->key.c_str());
         ImGui::BeginDisabled(setting->is_enabled != nullptr && !setting->is_enabled());
         ImGui::SetNextItemWidth(-FLT_MIN);
         switch (setting->value_type) {
@@ -322,12 +342,6 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
             ImGui::PushStyleColor(ImGuiCol_Text, THEME_ACCENT_BRIGHT);
             ImGui::TextWrapped("%s", setting->labels[0].c_str());
             ImGui::PopStyleColor();
-            break;
-          case renodx::utils::settings::SettingValueType::BUTTON:
-            // Runs before the lock below, because the callback can lock global_mutex itself.
-            if (ImGui::Button("Apply")) {
-              changed = setting->on_click();
-            }
             break;
           default:
             // No-op: FFXI has no other setting types.
