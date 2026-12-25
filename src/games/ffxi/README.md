@@ -1,0 +1,49 @@
+# RenoDX for Final Fantasy XI
+
+RenoDX HDR and tone mapping mod for **Final Fantasy XI** (32-bit Direct3D 8) running under **Ashita 4** and **dgVoodoo2 v2.87 (`0x287`)** on Direct3D 12.
+
+See [GLOSSARY.md](./GLOSSARY.md) for project terminology and [docs/adr/0001-wrapper-and-float-rt-baseline.md](./docs/adr/0001-wrapper-and-float-rt-baseline.md) for the wrapper/render-target decision record.
+
+## Requirements & Baseline Config
+
+Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function state, shader hashes depend on the dgVoodoo2 version and backend:
+
+- **Launcher**: Ashita 4 in **Windowed / Borderless** mode (`pol.exe`, 32-bit `x86`).
+- **dgVoodoo2**: Version `0x287` (`v2.87`) with the following baseline settings in `dgVoodoo.conf`:
+  - `[General]` `OutputAPI = d3d12_fl12_0`, `FullScreenMode = false`
+  - `[GeneralExt]` `PresentationModel = flip_discard`, `ColorSpace = appdriven`
+  - `[DirectX]` `Filtering = appdriven` (the addon injects 3D-only 16× anisotropic filtering without affecting 2D UI)
+  - `[DirectXExt]` `Default3DRenderFormat = argb16161616`, `Dithering = disabled`
+- **ReShade**: 32-bit ReShade loaded as `dxgi.dll` in `...\SquareEnix\PlayOnlineViewer\`.
+- **Unsupported addons**: Disable **Display Commander** and **ReshadeEffectShaderToggler (REST)** alongside RenoDX (`relimiter.addon32` is fine).
+
+## How It Works
+
+1. `Default3DRenderFormat = argb16161616` allocates 64-bit `r16g16b16a16_typeless` render targets; `addon.cpp` upgrades full-size display and 3D scene targets (`min_dimensions = 1024×720`) from `r16g16b16a16_unorm` views to `r16g16b16a16_float`, leaving the `960×540` UI buffer native `UNORM` and tiny dynamic textures untouched.
+2. Thirteen dgVoodoo2-generated `ps_5_1` scene/sky/spell shaders unclamp RGB (`D3DTOP_MODULATE2X`, `MODULATE4X`, specular, cubemap reflections) while keeping alpha clamped to `[0, 1]`.
+3. `0x8C5BA69F.ps_5_1.hlsl` distinguishes three call sites via the bound render target size:
+   - **Scene → Display blit** (swapchain resolution): decodes sRGB, applies RenoDX `ToneMapPass` (`RenoDRT` with live `Neutwo`/`Reinhard` toggle, default `Neutwo`), and encodes via `RenderIntermediatePass`.
+   - **Scene → UI background blit** (smaller non-square UI target, e.g. `960×540`): clamps to SDR `[0, 1]` so semi-transparent UI panels (compass, chat box, party window) do not blow out over HDR highlights.
+   - **3D scene draws** (square scene buffer, e.g. `4096×4096`): outputs unclamped RGB.
+4. `OnCreatePipeline` switches FFXI's high-res text pass (`0x575CF9B6`) from `ONE + ONE` additive blending to `MAX` blending on the `RGBA16F` display buffer, preventing anti-aliased glyph edges from blooming over bright transparent chat backgrounds while preserving 3D HDR behind non-text pixels.
+5. `OnCreateSampler` upgrades mipmapped 3D samplers (`max_lod > 0`) and bilinear samplers (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit) to 16× anisotropic filtering while leaving `MAG=POINT` 2D UI samplers (`0x0`, `0x10`: map, slider brackets, logo, text) untouched.
+6. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime `Output Mode` toggle.
+
+## Build
+
+Configure and build the 32-bit (`x86`) target from a VS 2022 Developer Prompt with LLVM (`clang-cl.exe`) on `PATH`:
+
+```powershell
+cmake --preset clang-x86
+cmake --build --preset clang-x86-release --target ffxi
+```
+
+Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` when running alongside `renodx-devkit.addon32` so both addons share the same Debug CRT/ABI).
+
+## Manual Verification
+
+1. Copy `renodx-ffxi.addon32` into `...\SquareEnix\PlayOnlineViewer\` (with FFXI closed).
+2. Launch FFXI via Ashita 4 and confirm **RenoDX for Final Fantasy XI** loads in ReShade (`Home` → Add-ons) with `D3D12CreateDevice` and `r10g10b10a2_unorm` swapchain upgrade in `ReShade.log`.
+3. Verify HDR headroom (> `203` nits) on bright lanterns, sunlit terrain, and magic spells using Lilium's HDR Analysis while midtones remain neutral.
+4. Verify **Game Brightness** and **UI Brightness** scale the 3D scene and 2D HUD / Ashita overlays independently, and confirm transparent UI (compass, chat fade, party window) stays legible over bright highlights.
+5. Verify **RenoDRT Method** (`Neutwo` / `Reinhard`), **Tone Mapper → Vanilla / Off**, and **Output Mode** (`HDR10` / `SDR`) switch cleanly at runtime.
