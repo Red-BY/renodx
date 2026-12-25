@@ -417,32 +417,6 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .can_reset = false,
-        .label = "HDR Look",
-        .section = "Prism Looks",
-        .tooltip = "Applies the Prism author's recommended look, with more contrast and deeper shadows.\n"
-                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
-                   "Exposure and brightness settings are kept.",
-        .on_click = []() {
-          ApplyPrismLook(53.75f, 28.f, 36.f);
-          return true;
-        },
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .can_reset = false,
-        .label = "Neutral",
-        .section = "Prism Looks",
-        .tooltip = "Applies Prism without extra contrast or shadow changes.\n"
-                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
-                   "Exposure and brightness settings are kept.",
-        .on_click = []() {
-          ApplyPrismLook(50.f, 50.f, 50.f);
-          return true;
-        },
-    },
-    new renodx::utils::settings::Setting{
         .key = "ColorGradeExposure",
         .binding = &shader_injection.tone_map_exposure,
         .default_value = 1.f,
@@ -557,6 +531,32 @@ renodx::utils::settings::Settings settings = {
         .is_enabled = []() { return shader_injection.tone_map_type == 3.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .can_reset = false,
+        .label = "HDR Look",
+        .section = "Color Grading",
+        .tooltip = "Applies the Prism author's recommended look, with more contrast and deeper shadows.\n"
+                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
+                   "Exposure and brightness settings are kept.",
+        .on_click = []() {
+          ApplyPrismLook(53.75f, 28.f, 36.f);
+          return true;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .can_reset = false,
+        .label = "Neutral",
+        .section = "Color Grading",
+        .tooltip = "Applies Prism without extra contrast or shadow changes.\n"
+                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
+                   "Exposure and brightness settings are kept.",
+        .on_click = []() {
+          ApplyPrismLook(50.f, 50.f, 50.f);
+          return true;
+        },
     },
     anisotropic_filtering_setting,
     text_glow_fix_setting,

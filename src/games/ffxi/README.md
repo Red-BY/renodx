@@ -30,7 +30,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 6. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged.
 7. `OnCreateSampler` upgrades two groups of samplers to anisotropic filtering at the level set by **Anisotropic Filtering** (default 16×): every mipmapped sampler (`max_lod > 0`), and every bilinear sampler (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit). Mipmapped `MAG=POINT` samplers (`0x1`) are included, so those textures are also smoothed up close. Point samplers without mips (`0x0`, `0x10`: map, slider brackets, logo, text) are untouched.
 8. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime `Output Mode` toggle.
-9. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **HDR** holds the Display Output, Tone Mapping, Prism Looks and Color Grading sections, and **Graphics** holds the settings in item 10. A new section appears under **HDR** unless its name is added to `CATEGORIES`.
+9. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **HDR** holds the Display Output, Tone Mapping and Color Grading sections, and **Graphics** holds the settings in item 10. A new section appears under **HDR** unless its name is added to `CATEGORIES`.
 10. **Anisotropic Filtering** and **Text Glow Fix** change state that is fixed when a sampler or pipeline is created. `DllMain` reads them once at startup, so changes apply after a game restart, and the overlay shows a notice until then. They are global: presets, Preset Off and **Reset All** do not change them. **Off** leaves the game's own sampler or blend state unmodified.
 
 ## Known Limitations
@@ -58,7 +58,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 
 ### Prism looks
 
-The two **Prism Looks** buttons apply the web tool's curve presets to the current settings preset. **HDR Look** is the tool's "Prism Recommended". Both select `Prism`, turn **Gamma Correction** off, and set **Attenuation** and every Color Grading row that Prism uses, except **Exposure**. Brightness, **Output Mode** and gamut settings are kept.
+The **HDR Look** and **Neutral** buttons below the Color Grading rows apply the web tool's curve presets to the current settings preset. **HDR Look** is the tool's "Prism Recommended". Both select `Prism`, turn **Gamma Correction** off, and set **Attenuation** and every Color Grading row that Prism uses, except **Exposure**. Brightness, **Output Mode** and gamut settings are kept.
 
 | Look | Contrast | Shadow Softness | Shadows | Other rows |
 |---|---|---|---|---|
@@ -105,7 +105,7 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 11. Stand near several characters with **UI Brightness** at `100` and then `300`, and confirm their names follow the slider. Repeat over a bright sky and over a dark background, with names partly hidden behind scenery, and confirm the glyph edges and occlusion look the same as before.
 12. With names on screen, confirm that nearby world geometry and effects do not change with **UI Brightness**. Note any other in-world text or marker that does.
 13. Repeat step 11 with the `Vanilla` tone mapper, where names stay at Game Brightness, and in `SDR` output mode.
-14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics** and **Discord**. Confirm **HDR** shows the Display Output, Tone Mapping, Prism Looks and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
+14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics** and **Discord**. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
 15. Change a value in `Preset #1`, switch to `Preset #2`, set a different value, and switch back. Confirm each preset keeps its own value. Restart the game and confirm `Preset #1` and **Settings Mode** are restored.
 16. Select the `Off` preset. Confirm tone mapping and grading go to the vanilla look, and that every row, reset button and **Settings Mode** is locked while the preset control still works. Return to `Preset #1` and confirm its values are unchanged.
 17. Confirm a row reset, **Reset Category** and **Reset All** restore defaults, that **Reset Category** leaves hidden rows alone, that **Output Mode** and **Peak Brightness** are never reset, and that **Reset All** keeps the **Graphics** settings.
@@ -120,7 +120,7 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 26. With `Prism`, switch **Output Mode** to `SDR`. Confirm **Output Gamut** is disabled and the image looks correct.
 27. In `Advanced`, select `RenoDRT` and change **Blowout**. Select `Prism`, change **Attenuation**, and use **Reset Category**. Confirm **Tone Mapper** stays on `Prism` and **Attenuation** is `50`. Select `RenoDRT` and confirm **Blowout** kept its changed value. Use **Reset Category** again and confirm **Tone Mapper** returns to `Prism`.
 28. With `Prism`, repeat step 8, then select the `Off` preset and confirm the vanilla look returns.
-29. In `Advanced`, select `RenoDRT` and change **Exposure**. Under **Prism Looks**, click **HDR Look**. Confirm **Tone Mapper** is `Prism`, **Gamma Correction** is `Off`, **Contrast** is `54`, **Shadow Softness** is `28` and **Shadows** is `36`. Confirm **Exposure**, brightness, **Output Mode** and gamut settings are unchanged.
+29. In `Advanced`, select `RenoDRT` and change **Exposure**. Below the Color Grading rows, click **HDR Look**. Confirm **Tone Mapper** is `Prism`, **Gamma Correction** is `Off`, **Contrast** is `54`, **Shadow Softness** is `28` and **Shadows** is `36`. Confirm **Exposure**, brightness, **Output Mode** and gamut settings are unchanged.
 30. Click **Neutral** and confirm those three rows are `50`. Alternate between both looks and confirm the image changes at once and only the clicked button reacts.
 31. Apply **HDR Look** in `Preset #1` and **Neutral** in `Preset #2`. Switch between them, then restart the game, and confirm each preset keeps its look.
-32. Confirm both buttons sit side by side at equal width, also in a narrow overlay. Confirm they work in `Simple` and are disabled with the `Off` preset. Confirm **Reset All** gives the same result as **Neutral**, and also resets **Exposure**.
+32. Confirm both buttons sit side by side below the Color Grading rows at equal width, also in a narrow overlay. Confirm they work in `Simple` and are disabled with the `Off` preset. Confirm **Reset All** gives the same result as **Neutral**, and also resets **Exposure**.
