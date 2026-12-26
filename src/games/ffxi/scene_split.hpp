@@ -21,6 +21,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <utility>
+#include <vector>
 
 #include <include/reshade.hpp>
 
@@ -53,6 +54,7 @@ constexpr uint32_t PROJECTION_FIRST_ROW = 35u;
 constexpr uint32_t ROW_SIZE = 16u;
 constexpr uint32_t MAX_VIEWPORTS = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
 constexpr uint32_t JITTER_PHASE_COUNT = 16u;
+constexpr size_t MAX_LOGGED_LATE_DRAWS = 64u;
 
 // Halton(2, 3) offsets in pixels, between -0.5 and 0.5.
 constexpr auto JITTER_PATTERN = [] {
@@ -93,7 +95,6 @@ enum SkipReason : uint32_t {
   WARNING_DLAA_UNAVAILABLE = 1u << 13u,
   // Skips only the split before scene text. The blit split still runs.
   SKIP_REASON_SCENE_TEXT_SPLIT = 1u << 14u,
-  WARNING_LATE_SCENE_DRAW = 1u << 15u,
 };
 
 enum class SplitPoint : uint8_t {
@@ -174,6 +175,8 @@ struct SplitState {
   std::shared_mutex mutex;
   bool disabled = false;
   uint32_t logged_skip_reasons = 0u;
+  // Vertex shader hash in the high half, pixel shader hash in the low half.
+  std::vector<uint64_t> logged_late_draws;
   reshade::api::device* device = nullptr;
   reshade::api::command_queue* queue = nullptr;
   ID3D12CommandQueue* native_queue = nullptr;
@@ -611,8 +614,9 @@ static void CaptureCamera(reshade::api::command_list* cmd_list) {
   split_state.frame_inputs.projection = projection;
 }
 
-// After a text split, warns about draws into the Scene Buffer that are not scene text, because they miss DLAA.
-static void CheckLateSceneDraw(reshade::api::command_list* cmd_list) {
+// After a text split, warns about draws into the Scene Buffer that are not scene text, because they miss DLAA. Logs the
+// first draw of each shader pair.
+static void CheckLateSceneDraw(reshade::api::command_list* cmd_list, uint32_t vertex_or_index_count, bool is_indexed) {
   if (split_state.text_split_status.load(std::memory_order_relaxed) != TextSplitStatus::DONE) return;
   const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
       cmd_list, reshade::api::pipeline_stage::vertex_shader);
@@ -627,12 +631,16 @@ static void CheckLateSceneDraw(reshade::api::command_list* cmd_list) {
   if (target.handle == 0u || target.handle != split_state.scene_buffer_handle.load(std::memory_order_relaxed)) return;
 
   const std::unique_lock lock(split_state.mutex);
-  // Avoids building the message for every later draw.
-  if ((split_state.logged_skip_reasons & WARNING_LATE_SCENE_DRAW) != 0u) return;
-  const auto message = std::format(
-      "A draw after the scene text misses DLAA. Vertex shader {:#010x}, pixel shader {:#010x}.",
-      vertex_shader_hash, pixel_shader_hash);
-  LogOnce(&split_state, WARNING_LATE_SCENE_DRAW, "", message.c_str());
+  auto& logged_draws = split_state.logged_late_draws;
+  const uint64_t shader_pair = (static_cast<uint64_t>(vertex_shader_hash) << 32u) | pixel_shader_hash;
+  if (logged_draws.size() >= MAX_LOGGED_LATE_DRAWS
+      || std::ranges::find(logged_draws, shader_pair) != logged_draws.end()) {
+    return;
+  }
+  logged_draws.push_back(shader_pair);
+  renodx::utils::log::w(std::format(
+      "ffxi_split: A draw after the scene text misses DLAA. Vertex shader {:#010x}, pixel shader {:#010x}, {} {}.",
+      vertex_shader_hash, pixel_shader_hash, vertex_or_index_count, (is_indexed ? "indices" : "vertices")));
 }
 
 static bool OnDraw(reshade::api::command_list* cmd_list,
@@ -641,7 +649,7 @@ static bool OnDraw(reshade::api::command_list* cmd_list,
                    uint32_t first_vertex,
                    uint32_t first_instance) {
   CaptureCamera(cmd_list);
-  CheckLateSceneDraw(cmd_list);
+  CheckLateSceneDraw(cmd_list, vertex_count, false);
   return false;
 }
 
@@ -652,7 +660,7 @@ static bool OnDrawIndexed(reshade::api::command_list* cmd_list,
                           int32_t vertex_offset,
                           uint32_t first_instance) {
   CaptureCamera(cmd_list);
-  CheckLateSceneDraw(cmd_list);
+  CheckLateSceneDraw(cmd_list, index_count, true);
   return false;
 }
 
@@ -665,7 +673,8 @@ static void UpdateHelperRoundTrip(bool is_enabled) {
         ~(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER | SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE
           | SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER | SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE
           | WARNING_DEPTH_BUFFER_REUSED | WARNING_DEPTH_BUFFER_CLEARED_AGAIN | WARNING_DLAA_UNAVAILABLE
-          | SKIP_REASON_SCENE_TEXT_SPLIT | WARNING_LATE_SCENE_DRAW);
+          | SKIP_REASON_SCENE_TEXT_SPLIT);
+    split_state.logged_late_draws.clear();
     ffxi_helper_bridge::Stop(ffxi_helper_bridge::SessionStatus::STOPPED);
   }
   ResetFrameInputs(&split_state);

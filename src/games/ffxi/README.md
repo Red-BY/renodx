@@ -52,7 +52,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 - **Prism and in-world text**: Prism compresses highlights earlier than `RenoDRT` Neutwo, so damage numbers and name plates end up further below UI Brightness.
 - **Prism Output Gamut**: With `Display P3` or `BT2020`, colors outside BT.709 are stored as negative values. While **Text Glow Fix** is on, the `MAX` blend clips them to BT.709 inside text areas, so very saturated colors can look slightly different there.
 - **Names behind scenery in DLAA**: Names are drawn without jitter but are tested against the jittered scene depth. Names partly behind scenery can shimmer slightly at the edge that hides them.
-- **Draws after scene text in DLAA**: Anything drawn into the Scene Buffer after the first name plate or damage number is not anti-aliased. `ReShade.log` has one `misses DLAA` line with the shader hashes if this happens.
+- **Draws after scene text in DLAA**: Anything drawn into the Scene Buffer after the first name plate or damage number is not anti-aliased. `ReShade.log` has one `misses DLAA` line for each different shader pair if this happens. Effect particles (`0x0705E76E` with `0xA468F74B`) are known to do this in combat.
 
 ## Prism
 
@@ -184,7 +184,7 @@ The addon reads the view and projection matrices from the first scene draw that 
 11. End `renodx-ffxi-helper.exe` in Task Manager in `DLAA`. Confirm the original scene returns without shaking.
 12. Move `nvngx_dlss.dll` away, restart the game and select `DLAA`. Confirm the original scene, one `DLAA is unavailable` line in `ReShade.log`, and that the other modes still work.
 13. Stand near several characters and switch between `Copy` and `DLAA`. Confirm names are equally sharp and bright, do not shake, and scenery is still anti-aliased. Repeat with names partly behind scenery. Slight shimmer at the hiding edge is expected.
-14. In `DLAA`, fight and confirm damage numbers are sharp and scenery stays anti-aliased while they show. Confirm `ReShade.log` has no `misses DLAA` line. If it has one, note the shader hashes.
+14. In `DLAA`, fight and confirm damage numbers are sharp and scenery stays anti-aliased while they show. Check the `misses DLAA` lines in `ReShade.log`, and note any shader pair other than the effect particles in **Known Limitations**.
 15. In `DLAA`, turn the camera so that names appear and disappear, and confirm no flash, shake or old picture. Confirm the `ffxi_split` timing lines still have `skips=0` and there is no `Scene text goes through DLAA` line.
 16. With names on screen in `DLAA`, repeat steps 10 to 12.
 17. In `DLAA`, turn **[Dev] Draw Nameplates After DLAA** off and on. Confirm names get softer and then sharp again, with no flash or shake. Confirm the setting is locked in the other modes.
