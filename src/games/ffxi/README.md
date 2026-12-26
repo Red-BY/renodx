@@ -26,8 +26,8 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
    - **SDR draws** (ordinary textures drawn to the display buffer, or any draw to a non-square target narrower than the window that is not the Scene Buffer, such as the `960×540` UI background): clamps to SDR `[0, 1]` so UI panels do not blow out over HDR highlights.
    - **3D scene draws** (everything else, such as a `4096×4096` Scene Buffer): outputs unclamped RGB.
 4. `OnCreatePipeline` switches FFXI's high-res text pass (`0x575CF9B6`) from `ONE + ONE` additive blending to `MAX` blending on the `RGBA16F` display buffer, preventing anti-aliased glyph edges from blooming over bright transparent chat backgrounds while preserving 3D HDR behind non-text pixels. The blend is fixed when the pipeline is created, so it stays on with Preset Off, where the display buffer is still float16. The **Text Glow Fix** setting controls this override and the one in item 5.
-5. Battle damage numbers are drawn into the Scene Buffer before tone mapping, with `0xA468F74B` and vertex shader `0x150A0E4C`. World particles use the same pixel shader with a different vertex shader and stay unclamped. For the numbers, `addon.cpp` sets a per-draw flag, and the shader clamps them to SDR and rescales them so the display blit puts them at **UI Brightness**. `OnCreatePipeline` also switches their `SRC_ALPHA + ONE` blend to `MAX`, so they cannot add up with the scene into an HDR highlight.
-6. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged.
+5. Battle damage numbers are drawn into the Scene Buffer before tone mapping, with `0xA468F74B` and vertex shader `0x150A0E4C`. World particles use the same pixel shader with a different vertex shader and stay unclamped. For the numbers, `addon.cpp` sets a per-draw flag, and the shader clamps them to SDR and rescales them so the display blit puts them at **UI Brightness**. `OnCreatePipeline` also switches their `SRC_ALPHA + ONE` blend to `MAX`, so they cannot add up with the scene into an HDR highlight. In the `DLAA` helper mode they are drawn after DLAA, so they stay sharp.
+6. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged. In the `DLAA` helper mode they are also drawn after DLAA.
 7. `OnCreateSampler` upgrades two groups of samplers to anisotropic filtering at the level set by **Anisotropic Filtering** (default 16×): every mipmapped sampler (`max_lod > 0`), and every bilinear sampler (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit). Mipmapped `MAG=POINT` samplers (`0x1`) are included, so those textures are also smoothed up close. Point samplers without mips (`0x0`, `0x10`: map, slider brackets, logo, text) are untouched.
 8. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime `Output Mode` toggle.
 9. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **HDR** holds the Display Output, Tone Mapping and Color Grading sections, and **Graphics** holds the settings in item 10. A new section appears under **HDR** unless its name is added to `CATEGORIES`.
@@ -51,6 +51,8 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 - **Text Glow Fix on**: `MAX` keeps the brighter of text and background instead of adding them, so text can look slightly dimmer than the original over mid-tones.
 - **Prism and in-world text**: Prism compresses highlights earlier than `RenoDRT` Neutwo, so damage numbers and name plates end up further below UI Brightness.
 - **Prism Output Gamut**: With `Display P3` or `BT2020`, colors outside BT.709 are stored as negative values. While **Text Glow Fix** is on, the `MAX` blend clips them to BT.709 inside text areas, so very saturated colors can look slightly different there.
+- **Names behind scenery in DLAA**: Names are drawn without jitter but are tested against the jittered scene depth. Names partly behind scenery can shimmer slightly at the edge that hides them.
+- **Draws after scene text in DLAA**: Anything drawn into the Scene Buffer after the first name plate or damage number is not anti-aliased. `ReShade.log` has one `misses DLAA` line with the shader hashes if this happens.
 
 ## Prism
 
@@ -140,7 +142,7 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 
 ### Split Scene Command List (developer test)
 
-**[Dev] Split Scene Command List** (`Advanced` > **Graphics**, off by default) submits dgVoodoo2's D3D12 command list just before the scene is drawn to the display buffer, then reopens it with the same state. It changes no pixels.
+**[Dev] Split Scene Command List** (`Advanced` > **Graphics**, off by default) submits dgVoodoo2's D3D12 command list just before the scene is drawn to the display buffer, then reopens it with the same state. It changes no pixels. In the `DLAA` helper mode it splits before the first name plate or damage number instead, when there is one.
 
 1. Leave the setting off, start the game, and confirm the image, HDR, Prism and the UI are unchanged and `ReShade.log` has no `ffxi_split` line.
 2. Turn it on and restart the game. Then switch it `Off` and `On` while playing, and confirm the image does not change in town, outdoors, in combat, while zoning, in menus, after a window resize or alt-tab, and with the `Off` preset.
@@ -165,7 +167,7 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 - **Copy**: the scene, unchanged.
 - **Depth Debug**: the scene depth. The far plane is magenta. Other surfaces go from black at 1 world unit from the camera to white at 1000.
 - **Motion Debug**: camera motion since the last frame. Dark gray is no motion. The color is the direction, and it is brighter and more saturated at higher speeds, up to 64 pixels per frame. White marks an invalid value. Only camera motion is included, so moving characters look like the ground behind them.
-- **DLAA**: the scene, anti-aliased by NVIDIA DLAA (Preset K). While it runs, the addon moves the viewport of Scene Buffer draws by less than half a pixel, differently in each frame. Moving characters can smear, because only camera motion is included. Without DLAA, the scene is unchanged and there is no movement.
+- **DLAA**: the scene, anti-aliased by NVIDIA DLAA (Preset K). While it runs, the addon moves the viewport of Scene Buffer draws by less than half a pixel, differently in each frame. Moving characters can smear, because only camera motion is included. Without DLAA, the scene is unchanged and there is no movement. Name plates and damage numbers are drawn on top of the result, without the movement.
 
 The addon reads the view and projection matrices from the first scene draw that has a complete camera, and copies the scene depth buffer to a texture shared with the helper. A frame without a camera or without depth is shown unchanged. This is expected on the first frames.
 
@@ -181,3 +183,7 @@ The addon reads the view and projection matrices from the first scene draw that 
 10. In `DLAA`, zone or teleport, fight, open menus, select the `Off` preset, resize the window and alt-tab. Confirm no old picture stays on screen.
 11. End `renodx-ffxi-helper.exe` in Task Manager in `DLAA`. Confirm the original scene returns without shaking.
 12. Move `nvngx_dlss.dll` away, restart the game and select `DLAA`. Confirm the original scene, one `DLAA is unavailable` line in `ReShade.log`, and that the other modes still work.
+13. Stand near several characters and switch between `Copy` and `DLAA`. Confirm names are equally sharp and bright, do not shake, and scenery is still anti-aliased. Repeat with names partly behind scenery. Slight shimmer at the hiding edge is expected.
+14. In `DLAA`, fight and confirm damage numbers are sharp and scenery stays anti-aliased while they show. Confirm `ReShade.log` has no `misses DLAA` line. If it has one, note the shader hashes.
+15. In `DLAA`, turn the camera so that names appear and disappear, and confirm no flash, shake or old picture. Confirm the `ffxi_split` timing lines still have `skips=0` and there is no `Scene text goes through DLAA` line.
+16. With names on screen in `DLAA`, repeat steps 10 to 12.

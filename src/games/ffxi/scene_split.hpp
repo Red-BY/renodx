@@ -33,7 +33,8 @@
 // Splits dgVoodoo2's D3D12 command list at the final scene blit: submits what is recorded so far, reopens the same
 // list on an addon-owned allocator and restores its state. The Scene Buffer can make a round trip through the 64-bit
 // helper between the two halves, together with the frame's camera and depth. For DLAA, the viewport of Scene Buffer
-// draws also moves by a sub-pixel jitter.
+// draws also moves by a sub-pixel jitter. In DLAA mode the split moves to just before the first scene text draw, so that
+// the text is drawn on top of the result.
 namespace ffxi_split {
 
 constexpr uint32_t ALLOCATOR_RING_SIZE = ffxi_helper_bridge::INPUT_SLOT_COUNT;
@@ -42,6 +43,10 @@ constexpr uint32_t TIMING_LOG_INTERVAL_SPLITS = 120u;
 // dgVoodoo2 vertex shaders of 3D scene draws.
 constexpr uint32_t SCENE_VS_HASH_A = 0x89A3DD61u;
 constexpr uint32_t SCENE_VS_HASH_B = 0x4CE3AA3Bu;
+// Shared by scene text, the final blit and other screen-space draws.
+constexpr uint32_t SCREEN_SPACE_VS_HASH = 0x150A0E4Cu;
+constexpr uint32_t NAME_PLATE_PS_HASH = 0x020AB888u;
+constexpr uint32_t DAMAGE_NUMBER_PS_HASH = 0xA468F74Bu;
 // Rows of 16 bytes in b0 of those shaders.
 constexpr uint32_t VIEW_FIRST_ROW = 23u;
 constexpr uint32_t PROJECTION_FIRST_ROW = 35u;
@@ -86,6 +91,22 @@ enum SkipReason : uint32_t {
   WARNING_DEPTH_BUFFER_REUSED = 1u << 11u,
   WARNING_DEPTH_BUFFER_CLEARED_AGAIN = 1u << 12u,
   WARNING_DLAA_UNAVAILABLE = 1u << 13u,
+  // Skips only the split before scene text. The blit split still runs.
+  SKIP_REASON_SCENE_TEXT_SPLIT = 1u << 14u,
+  WARNING_LATE_SCENE_DRAW = 1u << 15u,
+};
+
+enum class SplitPoint : uint8_t {
+  SCENE_TEXT,
+  SCENE_BLIT,
+};
+
+enum class TextSplitStatus : uint8_t {
+  WAITING,
+  // No text split until the next present.
+  CLOSED,
+  // The scene was split before its text, and the blit has not been reached.
+  DONE,
 };
 
 struct ListTracking {
@@ -179,10 +200,14 @@ struct SplitState {
   bool has_submitted_since_present = false;
   bool has_submitted_before_present = false;
 
-  // How far the scene moves in pixels until the next blit. Zero unless the last frame went through DLAA.
+  // How far the scene moves in pixels until the next split. Zero unless the last frame went through DLAA.
   std::array<float, 2u> jitter = {};
   uint32_t next_jitter_phase = 0u;
-  // Size of the Scene Buffer while there is jitter.
+  // Whether the last helper frame allows jitter in the next game frame.
+  bool can_jitter_next_frame = false;
+  // Changed only with the mutex held. Atomic so that draws cost one load unless a text split is done.
+  std::atomic<TextSplitStatus> text_split_status = TextSplitStatus::WAITING;
+  // Size of the Scene Buffer in the last frame that allowed jitter.
   uint32_t scene_width = 0u;
   uint32_t scene_height = 0u;
   // True while any list can have jittered viewports. Atomic so that render target changes cost one load without them.
@@ -294,6 +319,7 @@ static void ReleaseQueue(SplitState* state) {
     list.is_scene_buffer_bound = false;
   }
   state->jitter = {};
+  state->text_split_status.store(TextSplitStatus::CLOSED, std::memory_order_relaxed);
   state->scene_buffer_handle = 0u;
   ResetFrameInputs(state);
   state->device = nullptr;
@@ -585,12 +611,37 @@ static void CaptureCamera(reshade::api::command_list* cmd_list) {
   split_state.frame_inputs.projection = projection;
 }
 
+// After a text split, warns about draws into the Scene Buffer that are not scene text, because they miss DLAA.
+static void CheckLateSceneDraw(reshade::api::command_list* cmd_list) {
+  if (split_state.text_split_status.load(std::memory_order_relaxed) != TextSplitStatus::DONE) return;
+  const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
+      cmd_list, reshade::api::pipeline_stage::vertex_shader);
+  const uint32_t pixel_shader_hash = renodx::utils::state::GetCurrentShaderHash(
+      cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  if (vertex_shader_hash == SCREEN_SPACE_VS_HASH
+      && (pixel_shader_hash == NAME_PLATE_PS_HASH || pixel_shader_hash == DAMAGE_NUMBER_PS_HASH)) {
+    return;
+  }
+  const auto target = renodx::utils::resource::GetResourceFromView(
+      cmd_list->get_device(), renodx::utils::state::GetRenderTarget(cmd_list, 0u));
+  if (target.handle == 0u || target.handle != split_state.scene_buffer_handle.load(std::memory_order_relaxed)) return;
+
+  const std::unique_lock lock(split_state.mutex);
+  // Avoids building the message for every later draw.
+  if ((split_state.logged_skip_reasons & WARNING_LATE_SCENE_DRAW) != 0u) return;
+  const auto message = std::format(
+      "A draw after the scene text misses DLAA. Vertex shader {:#010x}, pixel shader {:#010x}.",
+      vertex_shader_hash, pixel_shader_hash);
+  LogOnce(&split_state, WARNING_LATE_SCENE_DRAW, "", message.c_str());
+}
+
 static bool OnDraw(reshade::api::command_list* cmd_list,
                    uint32_t vertex_count,
                    uint32_t instance_count,
                    uint32_t first_vertex,
                    uint32_t first_instance) {
   CaptureCamera(cmd_list);
+  CheckLateSceneDraw(cmd_list);
   return false;
 }
 
@@ -601,6 +652,7 @@ static bool OnDrawIndexed(reshade::api::command_list* cmd_list,
                           int32_t vertex_offset,
                           uint32_t first_instance) {
   CaptureCamera(cmd_list);
+  CheckLateSceneDraw(cmd_list);
   return false;
 }
 
@@ -612,10 +664,12 @@ static void UpdateHelperRoundTrip(bool is_enabled) {
     split_state.logged_skip_reasons &=
         ~(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER | SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE
           | SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER | SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE
-          | WARNING_DEPTH_BUFFER_REUSED | WARNING_DEPTH_BUFFER_CLEARED_AGAIN | WARNING_DLAA_UNAVAILABLE);
+          | WARNING_DEPTH_BUFFER_REUSED | WARNING_DEPTH_BUFFER_CLEARED_AGAIN | WARNING_DLAA_UNAVAILABLE
+          | SKIP_REASON_SCENE_TEXT_SPLIT | WARNING_LATE_SCENE_DRAW);
     ffxi_helper_bridge::Stop(ffxi_helper_bridge::SessionStatus::STOPPED);
   }
   ResetFrameInputs(&split_state);
+  split_state.text_split_status.store(TextSplitStatus::WAITING, std::memory_order_relaxed);
   if (!is_enabled || !split_state.has_submitted_since_present) {
     split_state.jitter = {};
   }
@@ -645,24 +699,68 @@ static void UpdateHelperRoundTrip(bool is_enabled) {
   }
 }
 
-// Call before the blit draw. Returns true when the list was split and its state restored.
-// scene_buffer is null when the helper round trip is off.
-static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
-                                reshade::api::resource scene_buffer,
-                                ffxi_helper::HelperMode mode) {
+// Call before the final blit draw, and in DLAA mode before each scene text draw. Only the first text draw of a frame can
+// split. Returns true when the list was split and its state restored. scene_buffer is the bound render target at scene
+// text. At the blit it is the blit's source, or null when the helper round trip is off.
+static bool TrySplit(reshade::api::command_list* cmd_list,
+                     SplitPoint point,
+                     reshade::api::resource scene_buffer,
+                     ffxi_helper::HelperMode mode) {
   auto* device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d12) return false;
 
   std::unique_lock lock(split_state.mutex);
-  // Any return before the end of the split leaves the next frame without jitter.
-  const auto [jitter_x, jitter_y] = std::exchange(split_state.jitter, {});
+  const bool is_text_split = (point == SplitPoint::SCENE_TEXT);
+  const auto text_split_status = split_state.text_split_status.load(std::memory_order_relaxed);
+  const bool is_tracked_scene_buffer =
+      scene_buffer.handle != 0u
+      && scene_buffer.handle == split_state.scene_buffer_handle.load(std::memory_order_relaxed);
+  if (is_text_split && (text_split_status != TextSplitStatus::WAITING || !is_tracked_scene_buffer)) return false;
+  split_state.text_split_status.store(TextSplitStatus::CLOSED, std::memory_order_relaxed);
+
+  const auto [jitter_x, jitter_y] = split_state.jitter;
+  // Any return before the end of a blit split leaves the next frame without jitter. A text split that does not happen
+  // must leave the jitter to the blit split.
+  if (!is_text_split) {
+    split_state.jitter = {};
+  }
   if (split_state.disabled) return false;
 
-  const auto skip_frame = [](SkipReason reason, const char* message) {
+  const auto start_next_jitter = [] {
+    if (!split_state.can_jitter_next_frame) return;
+    split_state.jitter = JITTER_PATTERN[split_state.next_jitter_phase];
+    split_state.next_jitter_phase = (split_state.next_jitter_phase + 1u) % JITTER_PHASE_COUNT;
+  };
+  if (!is_text_split && text_split_status == TextSplitStatus::DONE && is_tracked_scene_buffer) {
+    // The scene already went through the helper. Only the next frame has to be prepared.
+    ResetFrameInputs(&split_state);
+    if (mode == ffxi_helper::HelperMode::DLAA) {
+      start_next_jitter();
+    }
+    return false;
+  }
+
+  const auto skip_frame = [is_text_split](SkipReason reason, const char* message) {
+    if (is_text_split) {
+      LogOnce(&split_state, SKIP_REASON_SCENE_TEXT_SPLIT, "Scene text goes through DLAA: ", message);
+      return false;
+    }
     ++split_state.timing.skips;
     LogOnce(&split_state, reason, "Skipped: ", message);
     return false;
   };
+
+  if (is_text_split) {
+    const auto& bridge = ffxi_helper_bridge::bridge_state;
+    // The blit split starts the helper and reports why it is not ready.
+    if (bridge.status != ffxi_helper_bridge::SessionStatus::READY || bridge.session == nullptr
+        || !bridge.session->has_dlaa) {
+      return false;
+    }
+    if (split_state.scene_buffer_usage != reshade::api::resource_usage::render_target) {
+      return skip_frame(SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE, "the Scene Buffer state is unknown.");
+    }
+  }
 
   if (split_state.queue == nullptr || split_state.device != device) {
     return skip_frame(SKIP_REASON_NO_QUEUE, "no direct queue is known for this device.");
@@ -673,10 +771,10 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
   }
   auto& list = found_list->second;
   if (list.open_query_count != 0u) {
-    return skip_frame(SKIP_REASON_OPEN_QUERY, "a query is open at the scene blit.");
+    return skip_frame(SKIP_REASON_OPEN_QUERY, "a query is open.");
   }
   if (list.render_pass_open) {
-    return skip_frame(SKIP_REASON_OPEN_RENDER_PASS, "a render pass is open at the scene blit.");
+    return skip_frame(SKIP_REASON_OPEN_RENDER_PASS, "a render pass is open.");
   }
   const auto snapshot = renodx::utils::state::GetSnapshot(cmd_list);
   if (!snapshot.has_value()) {
@@ -799,16 +897,19 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
       // Its state is known from its next barrier on.
       split_state.scene_buffer_usage = reshade::api::resource_usage::undefined;
       split_state.scene_buffer_handle.store(scene_buffer.handle, std::memory_order_relaxed);
-    } else if ((split_state.scene_buffer_usage & reshade::api::resource_usage::shader_resource_pixel) == 0u) {
+    } else if (!is_text_split
+               && (split_state.scene_buffer_usage & reshade::api::resource_usage::shader_resource_pixel) == 0u) {
       // The blit is about to sample the Scene Buffer, so any other state means that the tracking missed something.
       LogOnce(&split_state, SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE, "Helper round trip skipped: ",
               "the Scene Buffer state is unknown.");
     } else {
-      // ReShade usages that include shader_resource_pixel have the same values as the D3D12 states.
+      // ReShade usages that include shader_resource_pixel, and render_target, have the same values as the D3D12
+      // states.
       scene_buffer_state = static_cast<D3D12_RESOURCE_STATES>(split_state.scene_buffer_usage);
       use_helper = ffxi_helper_bridge::PrepareFrame(native_device, static_cast<uint32_t>(desc.Width), desc.Height);
     }
   }
+  if (is_text_split && !use_helper) return false;
 
   ffxi_helper::FrameMessage frame = {
       .mode = static_cast<uint32_t>(mode),
@@ -863,7 +964,12 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
       }
     }
   }
-  ResetFrameInputs(&split_state);
+  // The split is certain from here on. The rest of this frame has no jitter.
+  split_state.jitter = {};
+  // More draws go into the Scene Buffer after a text split, so its blit resets the inputs.
+  if (!is_text_split) {
+    ResetFrameInputs(&split_state);
+  }
 
   const auto cpu_start = std::chrono::steady_clock::now();
   auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
@@ -902,12 +1008,16 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
     list.uses_helper_objects = true;
     ffxi_helper_bridge::RecordOutput(native_list, native_scene_buffer, scene_buffer_state, is_frame_submitted);
     constexpr uint32_t REQUIRED_FLAGS = ffxi_helper::FRAME_FLAG_HAS_CAMERA | ffxi_helper::FRAME_FLAG_HAS_DEPTH;
-    if (is_frame_submitted && mode == ffxi_helper::HelperMode::DLAA
-        && ffxi_helper_bridge::bridge_state.session->has_dlaa && (frame.flags & REQUIRED_FLAGS) == REQUIRED_FLAGS) {
-      split_state.jitter = JITTER_PATTERN[split_state.next_jitter_phase];
-      split_state.next_jitter_phase = (split_state.next_jitter_phase + 1u) % JITTER_PHASE_COUNT;
+    split_state.can_jitter_next_frame =
+        is_frame_submitted && mode == ffxi_helper::HelperMode::DLAA
+        && ffxi_helper_bridge::bridge_state.session->has_dlaa && (frame.flags & REQUIRED_FLAGS) == REQUIRED_FLAGS;
+    if (split_state.can_jitter_next_frame) {
       split_state.scene_width = ffxi_helper_bridge::bridge_state.session->width;
       split_state.scene_height = ffxi_helper_bridge::bridge_state.session->height;
+    }
+    // After a text split, more draws of this frame go into the Scene Buffer, so its blit starts the next jitter.
+    if (!is_text_split) {
+      start_next_jitter();
     }
   }
   if (resources.timestamp_heap != nullptr) {
@@ -919,6 +1029,9 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
 
   // The restored viewports are the game's own.
   list.has_jittered_viewports = false;
+  if (is_text_split) {
+    split_state.text_split_status.store(TextSplitStatus::DONE, std::memory_order_relaxed);
+  }
   // Binding restores state through ReShade, so do not hold the mutex that the event callbacks take.
   lock.unlock();
   // The native reset bypassed ReShade, which still caches the old heaps and root signatures. A zero count makes it

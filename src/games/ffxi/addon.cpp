@@ -44,8 +44,6 @@ constexpr float SCENE_TEXT_MODE_NONE = 0.f;
 constexpr float SCENE_TEXT_MODE_ALPHA = 1.f;
 constexpr float SCENE_TEXT_MODE_MAX = 2.f;
 constexpr uint32_t ADDITIVE_UI_TEXT_PS_HASH = 0x575CF9B6u;
-constexpr uint32_t ADDITIVE_SCENE_TEXT_PS_HASH = 0xA468F74Bu;
-constexpr uint32_t SCREEN_SPACE_VS_HASH = 0x150A0E4Cu;
 // Indexed by the Anisotropic Filtering setting. The first entry is Off.
 constexpr float ANISOTROPY_LEVELS[] = {0.f, 4.f, 8.f, 16.f};
 
@@ -59,32 +57,6 @@ std::atomic<uint64_t> scene_buffer_handle = 0u;
 // device exists, so changing a setting cannot mix old and new state in one session.
 float active_anisotropic_filtering = 0.f;
 float active_text_glow_fix = 0.f;
-
-// Must be the callback of every shader that reads custom_scene_text_mode, so no draw sees a stale value.
-bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
-  shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_NONE;
-
-  // World draws can share these pixel shaders but use a different vertex shader.
-  const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
-      cmd_list, reshade::api::pipeline_stage::vertex_shader);
-  if (vertex_shader_hash != SCREEN_SPACE_VS_HASH) return true;
-
-  shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_ALPHA;
-
-  const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
-      cmd_list, reshade::api::pipeline_stage::pixel_shader);
-  if (pipeline_info == nullptr) return true;
-
-  for (const auto& subobject : pipeline_info->details.subobjects) {
-    if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
-    const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
-    // OnCreatePipeline switches the additive scene text pipeline to MAX when Text Glow Fix is on.
-    if (blend_desc->blend_enable[0] && blend_desc->color_blend_op[0] == reshade::api::blend_op::max) {
-      shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_MAX;
-    }
-  }
-  return true;
-}
 
 auto* split_scene_command_list_setting = new renodx::utils::settings::Setting{
     .key = "DevSplitSceneCommandList",
@@ -134,6 +106,38 @@ auto* helper_mode_setting = new renodx::utils::settings::Setting{
     .is_visible = []() { return current_settings_mode >= 2.f; },
 };
 
+// Must be the callback of every shader that reads custom_scene_text_mode, so no draw sees a stale value.
+bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
+  shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_NONE;
+
+  // World draws can share these pixel shaders but use a different vertex shader.
+  const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
+      cmd_list, reshade::api::pipeline_stage::vertex_shader);
+  if (vertex_shader_hash != ffxi_split::SCREEN_SPACE_VS_HASH) return true;
+
+  shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_ALPHA;
+  if (split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f
+      && helper_mode_setting->GetValue() == static_cast<float>(ffxi_helper::HelperMode::DLAA)) {
+    const auto target = renodx::utils::resource::GetResourceFromView(
+        cmd_list->get_device(), renodx::utils::state::GetRenderTarget(cmd_list, 0u));
+    ffxi_split::TrySplit(cmd_list, ffxi_split::SplitPoint::SCENE_TEXT, target, ffxi_helper::HelperMode::DLAA);
+  }
+
+  const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
+      cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  if (pipeline_info == nullptr) return true;
+
+  for (const auto& subobject : pipeline_info->details.subobjects) {
+    if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
+    const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
+    // OnCreatePipeline switches the additive scene text pipeline to MAX when Text Glow Fix is on.
+    if (blend_desc->blend_enable[0] && blend_desc->color_blend_op[0] == reshade::api::blend_op::max) {
+      shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_MAX;
+    }
+  }
+  return true;
+}
+
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntryCallback(0x8C5BA69F, [](reshade::api::command_list* cmd_list) {
       shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_NONE;
@@ -175,7 +179,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
         // Only the blit is drawn in screen space.
         const bool is_screen_space = renodx::utils::state::GetCurrentShaderHash(
                                          cmd_list, reshade::api::pipeline_stage::vertex_shader)
-                                     == SCREEN_SPACE_VS_HASH;
+                                     == ffxi_split::SCREEN_SPACE_VS_HASH;
         if (is_screen_space && is_source_upgraded) {
           scene_buffer_handle.store(source.handle, std::memory_order_relaxed);
         }
@@ -187,7 +191,8 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             const bool use_helper = is_source_upgraded && helper_round_trip_setting->GetValue() != 0.f;
             const auto helper_mode = static_cast<ffxi_helper::HelperMode>(
                 static_cast<uint32_t>(helper_mode_setting->GetValue()));
-            ffxi_split::TrySplitAtSceneBlit(cmd_list, (use_helper ? source : reshade::api::resource{0u}), helper_mode);
+            ffxi_split::TrySplit(cmd_list, ffxi_split::SplitPoint::SCENE_BLIT,
+                                 (use_helper ? source : reshade::api::resource{0u}), helper_mode);
           }
         } else if (!is_scene_buffer && !is_source_upgraded) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
@@ -760,8 +765,8 @@ bool OnCreatePipeline(reshade::api::device* device,
 
   // Damage numbers add SRC_ALPHA+ONE onto the float16 Scene Buffer, so the sum with the scene passes
   // 1.0 and becomes an HDR highlight. MAX ignores blend factors, so 0xA468F74B multiplies by alpha.
-  if (pixel_shader_hash == ADDITIVE_SCENE_TEXT_PS_HASH
-      && vertex_shader_hash == SCREEN_SPACE_VS_HASH
+  if (pixel_shader_hash == ffxi_split::DAMAGE_NUMBER_PS_HASH
+      && vertex_shader_hash == ffxi_split::SCREEN_SPACE_VS_HASH
       && blend_desc->source_color_blend_factor[0] == reshade::api::blend_factor::source_alpha) {
     blend_desc->color_blend_op[0] = reshade::api::blend_op::max;
     reshade::log::message(reshade::log::level::info,
