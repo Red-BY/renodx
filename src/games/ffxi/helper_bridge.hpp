@@ -40,6 +40,8 @@ constexpr uint32_t MAX_TERMINATE_WAITS = 8u;
 // Longer than a stopping watchdog can take: EXIT_TIMEOUT_MS + (MAX_TERMINATE_WAITS * WATCHDOG_INTERVAL_MS).
 constexpr DWORD WATCHDOG_JOIN_TIMEOUT_MS = 5000u;
 constexpr DWORD PIPE_SIZE = 4096u;
+// Far below what the pipe holds, so that writing a frame value never blocks while Session::mutex is held.
+constexpr uint64_t MAX_PENDING_FRAMES = 64u;
 
 enum class SessionStatus : uint8_t {
   STOPPED,
@@ -132,6 +134,9 @@ static DWORD WINAPI WatchSession(void* parameter) {
       pending_value = 0u;
     } else if (pending_value == 0u || completed_value >= pending_value) {
       pending_value = submitted_value;
+      pending_since = now;
+    } else if (session->input_fence->GetCompletedValue() < pending_value) {
+      // The game's own GPU work is late, so the helper cannot start yet.
       pending_since = now;
     } else if (now - pending_since >= FRAME_TIMEOUT) {
       failure = "stopped responding";
@@ -394,8 +399,10 @@ static bool SubmitFrame(ID3D12CommandQueue* queue) {
   // Held until the wait is queued: either this sees that the helper died, or the watchdog's signal comes later and
   // releases the wait.
   const std::unique_lock lock(session->mutex);
-  if (session->dead || session->output_fence->GetCompletedValue() == UINT64_MAX) return false;
+  const uint64_t completed_value = session->output_fence->GetCompletedValue();
+  if (session->dead || completed_value == UINT64_MAX) return false;
   const uint64_t frame_value = session->last_frame_value + 1u;
+  if (frame_value - completed_value > MAX_PENDING_FRAMES) return false;
   if (FAILED(queue->Signal(session->input_fence.Get(), frame_value))) return false;
   DWORD written_size = 0u;
   if (WriteFile(session->pipe.Get(), &frame_value, sizeof(frame_value), &written_size, nullptr) == 0) {
