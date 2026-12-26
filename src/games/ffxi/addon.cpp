@@ -150,18 +150,23 @@ renodx::mods::shader::CustomShaders custom_shaders = {
           });
         }
 
-        if (is_source_upgraded) {
+        // With a window-sized Scene Buffer, 3D draws can sample another scene target into it like the display blit does.
+        // Only the blit is drawn in screen space.
+        const bool is_screen_space = renodx::utils::state::GetCurrentShaderHash(
+                                         cmd_list, reshade::api::pipeline_stage::vertex_shader)
+                                     == SCREEN_SPACE_VS_HASH;
+        if (is_screen_space && is_source_upgraded) {
           scene_buffer_handle.store(source.handle, std::memory_order_relaxed);
         }
         // An unresolved descriptor falls back to size-only detection so the scene is still tone mapped.
-        if (is_source_upgraded || !is_source_known) {
+        if (is_screen_space && (is_source_upgraded || !is_source_known)) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_DISPLAY;
           if (source.handle != 0u && split_scene_command_list_setting->GetValue() != 0.f) {
             // An unknown source may no longer exist, so only a known one is passed on.
             const bool use_helper = is_source_upgraded && helper_round_trip_setting->GetValue() != 0.f;
             ffxi_split::TrySplitAtSceneBlit(cmd_list, (use_helper ? source : reshade::api::resource{0u}));
           }
-        } else if (!is_scene_buffer) {
+        } else if (!is_scene_buffer && !is_source_upgraded) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
         }
       } else if (!is_scene_buffer && target_width != target_height && target_width < swapchain_width) {
