@@ -99,6 +99,20 @@ auto* split_scene_command_list_setting = new renodx::utils::settings::Setting{
     .is_visible = []() { return current_settings_mode >= 2.f; },
 };
 
+auto* helper_round_trip_setting = new renodx::utils::settings::Setting{
+    .key = "DevHelperRoundTrip",
+    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+    .default_value = 0.f,
+    .can_reset = false,
+    .label = "[Dev] Helper Round Trip",
+    .section = "Graphics",
+    .tooltip = "Developer test. Sends the 3D scene through renodx-ffxi-helper.exe and back. The image should not change.\n"
+               "Needs [Dev] Split Scene Command List. If the helper stopped, turn this off and on to try again.",
+    .is_enabled = []() { return split_scene_command_list_setting->GetValue() != 0.f; },
+    .is_global = true,
+    .is_visible = []() { return current_settings_mode >= 2.f; },
+};
+
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntryCallback(0x8C5BA69F, [](reshade::api::command_list* cmd_list) {
       shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_NONE;
@@ -143,7 +157,9 @@ renodx::mods::shader::CustomShaders custom_shaders = {
         if (is_source_upgraded || !is_source_known) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_DISPLAY;
           if (source.handle != 0u && split_scene_command_list_setting->GetValue() != 0.f) {
-            ffxi_split::TrySplitAtSceneBlit(cmd_list);
+            // An unknown source may no longer exist, so only a known one is passed on.
+            const bool use_helper = is_source_upgraded && helper_round_trip_setting->GetValue() != 0.f;
+            ffxi_split::TrySplitAtSceneBlit(cmd_list, (use_helper ? source : reshade::api::resource{0u}));
           }
         } else if (!is_scene_buffer) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
@@ -578,6 +594,7 @@ renodx::utils::settings::Settings settings = {
     anisotropic_filtering_setting,
     text_glow_fix_setting,
     split_scene_command_list_setting,
+    helper_round_trip_setting,
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::LABEL,
         .can_reset = false,
@@ -613,6 +630,9 @@ void OnPresent(reshade::api::command_queue* queue,
                const reshade::api::rect* dest_rect,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
+  ffxi_split::UpdateHelperRoundTrip(split_scene_command_list_setting->GetValue() != 0.f
+                                    && helper_round_trip_setting->GetValue() != 0.f);
+
   if (swapchain == nullptr || !renodx::mods::swapchain::IsUpgraded(swapchain)) return;
 
   const auto back_buffer_desc = swapchain->get_device()->get_resource_desc(swapchain->get_current_back_buffer());

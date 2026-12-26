@@ -90,6 +90,17 @@ cmake --build --preset clang-x86-release --target ffxi
 
 Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` when running alongside `renodx-devkit.addon32` so both addons share the same Debug CRT/ABI).
 
+### Helper (developer test)
+
+`renodx-ffxi-helper.exe` is a separate 64-bit program, needed only for **[Dev] Helper Round Trip**. Build it from an **x64** VS 2022 Developer Prompt with LLVM on `PATH`:
+
+```powershell
+cmake -S src/games/ffxi/helper -B build/ffxi-helper -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl.exe
+cmake --build build/ffxi-helper
+```
+
+Output artifact: `build/ffxi-helper/renodx-ffxi-helper.exe`. Copy it next to `renodx-ffxi.addon32`, and always use an addon and helper from the same build.
+
 ## Manual Verification
 
 1. Copy `renodx-ffxi.addon32` into `...\SquareEnix\PlayOnlineViewer\` (with FFXI closed).
@@ -132,3 +143,15 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 1. Leave the setting off, start the game, and confirm the image, HDR, Prism and the UI are unchanged and `ReShade.log` has no `ffxi_split` line.
 2. Turn it on and restart the game. Then switch it `Off` and `On` while playing, and confirm the image does not change in town, outdoors, in combat, while zoning, in menus, after a window resize or alt-tab, and with the `Off` preset.
 3. Confirm `ReShade.log` has `ffxi_split` timing lines with `skips=0` and no errors, and that frame pacing with `relimiter.addon32` is unchanged. A `Skipped` line gives the reason a frame was not split.
+
+### Helper Round Trip (developer test)
+
+**[Dev] Helper Round Trip** (`Advanced` > **Graphics**, off by default) needs **[Dev] Split Scene Command List**. Between the two halves of the frame it copies the Scene Buffer to `renodx-ffxi-helper.exe`, which copies it back before the scene is drawn to the display buffer. It changes no pixels.
+
+1. Start the game with both settings on. Confirm `ReShade.log` has one `ffxi_helper: Ready` line. Without it, the round trip is not running. Look for an `ffxi_helper` error or a `Helper round trip skipped` line, and in `renodx-ffxi-helper.log` next to the helper.
+2. Confirm the image is identical and panning the camera has no added lag, in the same situations as the split test above.
+3. End `renodx-ffxi-helper.exe` in Task Manager while playing. Confirm the game continues with the original scene and `ReShade.log` has one line about it. Up to a few frames that were in flight can show an older scene.
+4. Turn the setting `Off` and `On`, and confirm a new `ffxi_helper: Ready` line.
+5. Exit the game and confirm the helper is gone from Task Manager.
+6. Compare the `ffxi_split` timing lines with the setting off and on. With it on, `gpu_gap` covers the helper's copy, both waits and the copy back to the Scene Buffer, but not the copy to the helper.
+7. Move `renodx-ffxi-helper.exe` away, start the game with both settings on, and confirm the original scene and one error line.

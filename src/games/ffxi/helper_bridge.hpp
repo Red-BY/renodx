@@ -1,0 +1,433 @@
+/*
+ * Copyright (C) 2026 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <d3d12.h>
+#include <windows.h>
+#include <wrl/client.h>
+#include <wrl/wrappers/corewrappers.h>
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <format>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include "../../utils/log.hpp"
+#include "./helper/protocol.h"
+
+// Sends the Scene Buffer to a 64-bit helper process and back on the GPU timeline.
+// Callers must serialize every call (scene_split.hpp holds split_state.mutex). Session::mutex is always taken after
+// that lock, and is the only lock that the watchdog takes.
+namespace ffxi_helper_bridge {
+
+using UniqueHandle = Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::HandleTraits::HANDLENullTraits>;
+
+constexpr std::chrono::milliseconds START_TIMEOUT(10000);
+constexpr std::chrono::milliseconds FRAME_TIMEOUT(2000);
+constexpr DWORD WATCHDOG_INTERVAL_MS = 250u;
+constexpr DWORD EXIT_TIMEOUT_MS = 1500u;
+constexpr uint32_t MAX_TERMINATE_WAITS = 8u;
+// Longer than a stopping watchdog can take: EXIT_TIMEOUT_MS + (MAX_TERMINATE_WAITS * WATCHDOG_INTERVAL_MS).
+constexpr DWORD WATCHDOG_JOIN_TIMEOUT_MS = 5000u;
+constexpr DWORD PIPE_SIZE = 4096u;
+
+enum class SessionStatus : uint8_t {
+  STOPPED,
+  STARTING,
+  READY,
+  FAILED,
+};
+
+struct Session {
+  std::shared_mutex mutex;
+  bool dead = false;
+  uint64_t last_frame_value = ffxi_helper::FIRST_FRAME_FENCE_VALUE - 1u;
+
+  // Not changed while the watchdog runs.
+  uint32_t width = 0u;
+  uint32_t height = 0u;
+  Microsoft::WRL::ComPtr<ID3D12Resource> input_texture;
+  Microsoft::WRL::ComPtr<ID3D12Resource> output_texture;
+  Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
+  Microsoft::WRL::ComPtr<ID3D12Fence> output_fence;
+  UniqueHandle process;
+  UniqueHandle job;
+  UniqueHandle stop_event;
+  // Keeps the addon loaded while the watchdog runs.
+  HMODULE addon_module = nullptr;
+
+  // Not used by the watchdog.
+  UniqueHandle watchdog;
+  UniqueHandle pipe;
+  std::chrono::steady_clock::time_point start_time;
+  bool stopping = false;
+  std::optional<uint64_t> release_fence_value;
+
+  Session() = default;
+  Session(const Session&) = delete;
+  Session& operator=(const Session&) = delete;
+  ~Session() {
+    if (addon_module != nullptr) {
+      FreeLibrary(addon_module);
+    }
+  }
+};
+
+struct BridgeState {
+  SessionStatus status = SessionStatus::STOPPED;
+  // A raw pointer, so that unloading the addon never releases D3D12 objects. A stopping session stays here until the
+  // GPU is done with it.
+  Session* session = nullptr;
+};
+
+static BridgeState bridge_state;
+
+// Thread entry point. Releases the game's queue when the helper exits or stops responding, even while the game is
+// blocked behind that queue.
+static DWORD WINAPI WatchSession(void* parameter) {
+  auto* session = static_cast<Session*>(parameter);
+  const std::array<HANDLE, 2u> handles = {session->stop_event.Get(), session->process.Get()};
+  uint64_t pending_value = 0u;
+  std::chrono::steady_clock::time_point pending_since;
+  std::string failure;
+
+  while (true) {
+    const DWORD wait_result = WaitForMultipleObjects(
+        static_cast<DWORD>(handles.size()), handles.data(), FALSE, WATCHDOG_INTERVAL_MS);
+    if (wait_result == WAIT_OBJECT_0) {
+      // The pipe is closed, so the helper finishes the frames it was given and exits.
+      WaitForSingleObject(session->process.Get(), EXIT_TIMEOUT_MS);
+      break;
+    }
+    if (wait_result == WAIT_OBJECT_0 + 1u) {
+      DWORD exit_code = 0u;
+      GetExitCodeProcess(session->process.Get(), &exit_code);
+      failure = std::format("exited unexpectedly with code {}", exit_code);
+      break;
+    }
+    if (wait_result == WAIT_FAILED) {
+      failure = std::format("cannot be watched, error {}", GetLastError());
+      break;
+    }
+
+    uint64_t submitted_value = 0u;
+    {
+      const std::shared_lock lock(session->mutex);
+      submitted_value = session->last_frame_value;
+    }
+    const uint64_t completed_value = session->output_fence->GetCompletedValue();
+    const auto now = std::chrono::steady_clock::now();
+    // PrepareFrame limits how long the helper may take to become ready.
+    if (submitted_value < ffxi_helper::FIRST_FRAME_FENCE_VALUE || completed_value >= submitted_value) {
+      pending_value = 0u;
+    } else if (pending_value == 0u || completed_value >= pending_value) {
+      pending_value = submitted_value;
+      pending_since = now;
+    } else if (now - pending_since >= FRAME_TIMEOUT) {
+      failure = "stopped responding";
+      break;
+    }
+  }
+
+  TerminateProcess(session->process.Get(), 1u);
+  if (!failure.empty()) {
+    renodx::utils::log::e("ffxi_helper: The helper ", failure,
+                          ". Showing the original scene. Turn [Dev] Helper Round Trip off and on to try again.");
+  }
+  // Repeats until the process is gone, because its own signals can lower the fence value until then.
+  for (uint32_t i = 0u; i < MAX_TERMINATE_WAITS; ++i) {
+    const bool has_exited = (WaitForSingleObject(session->process.Get(), WATCHDOG_INTERVAL_MS) == WAIT_OBJECT_0);
+    const std::unique_lock lock(session->mutex);
+    session->dead = true;
+    session->output_fence->Signal(UINT64_MAX);
+    if (has_exited) break;
+  }
+  return 0u;
+}
+
+// Does not wait. The session stays allocated until the caller deletes it.
+static void Stop(SessionStatus status) {
+  bridge_state.status = status;
+  auto* session = bridge_state.session;
+  if (session == nullptr || session->stopping) return;
+  session->stopping = true;
+  // Before closing the pipe, so that the watchdog does not report the exit as a failure.
+  SetEvent(session->stop_event.Get());
+  session->pipe.Close();
+}
+
+// Returns true when no watchdog is running. Call after Stop, and before deleting the session.
+static bool JoinWatchdog(DWORD timeout_ms) {
+  const auto* session = bridge_state.session;
+  return session == nullptr || WaitForSingleObject(session->watchdog.Get(), timeout_ms) == WAIT_OBJECT_0;
+}
+
+// Starts the helper when needed, without waiting for it. Returns true when it can take a frame of this size.
+static bool PrepareFrame(ID3D12Device* device, uint32_t width, uint32_t height) {
+  if (bridge_state.status == SessionStatus::FAILED) return false;
+
+  if (auto* session = bridge_state.session; session != nullptr) {
+    if (session->stopping) return false;
+    bool is_dead = false;
+    {
+      const std::shared_lock lock(session->mutex);
+      is_dead = session->dead;
+    }
+    if (is_dead) {
+      Stop(SessionStatus::FAILED);
+      return false;
+    }
+    if (session->width != width || session->height != height) {
+      Stop(SessionStatus::STOPPED);
+      return false;
+    }
+    if (bridge_state.status == SessionStatus::READY) return true;
+
+    const auto elapsed = std::chrono::steady_clock::now() - session->start_time;
+    if (session->output_fence->GetCompletedValue() == ffxi_helper::READY_FENCE_VALUE) {
+      bridge_state.status = SessionStatus::READY;
+      renodx::utils::log::i(std::format("ffxi_helper: Ready after {:.0f}ms, {}x{}.",
+                                        std::chrono::duration<double, std::milli>(elapsed).count(), width, height));
+      return true;
+    }
+    if (elapsed >= START_TIMEOUT) {
+      renodx::utils::log::e("ffxi_helper: The helper was not ready in time. Showing the original scene.");
+      Stop(SessionStatus::FAILED);
+    }
+    return false;
+  }
+
+  auto* session = new Session();
+  const auto fail = [session](const char* operation, HRESULT result) {
+    renodx::utils::log::e(std::format("ffxi_helper: {} failed, HRESULT={:#010x}. Showing the original scene.",
+                                      operation, static_cast<uint32_t>(result)));
+    if (session->process.IsValid()) {
+      TerminateProcess(session->process.Get(), 1u);
+    }
+    delete session;
+    bridge_state.status = SessionStatus::FAILED;
+    return false;
+  };
+  const auto fail_win32 = [&fail](const char* operation) {
+    return fail(operation, HRESULT_FROM_WIN32(GetLastError()));
+  };
+  session->width = width;
+  session->height = height;
+  session->start_time = std::chrono::steady_clock::now();
+
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&bridge_state),
+                         &session->addon_module)
+      == 0) {
+    return fail_win32("Addon lookup");
+  }
+  std::wstring addon_path(32768u, L'\0');
+  addon_path.resize(
+      GetModuleFileNameW(session->addon_module, addon_path.data(), static_cast<DWORD>(addon_path.size())));
+  const auto executable_path = std::filesystem::path(addon_path).replace_filename(ffxi_helper::EXECUTABLE_NAME);
+  if (std::error_code error; !std::filesystem::is_regular_file(executable_path, error)) {
+    return fail("Finding renodx-ffxi-helper.exe beside the addon", HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+  }
+
+  const D3D12_HEAP_PROPERTIES default_heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+  D3D12_RESOURCE_DESC texture_desc = {
+      .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+      .Width = width,
+      .Height = height,
+      .DepthOrArraySize = 1u,
+      .MipLevels = 1u,
+      .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+      .SampleDesc = {.Count = 1u},
+  };
+  HRESULT result = device->CreateCommittedResource(
+      &default_heap, D3D12_HEAP_FLAG_SHARED, &texture_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+      IID_PPV_ARGS(&session->input_texture));
+  if (SUCCEEDED(result)) {
+    texture_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    result = device->CreateCommittedResource(
+        &default_heap, D3D12_HEAP_FLAG_SHARED, &texture_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(&session->output_texture));
+  }
+  if (FAILED(result)) return fail("Shared texture creation", result);
+  result = device->CreateFence(0u, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&session->input_fence));
+  if (SUCCEEDED(result)) {
+    result = device->CreateFence(0u, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&session->output_fence));
+  }
+  if (FAILED(result)) return fail("Shared fence creation", result);
+
+  session->stop_event.Attach(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (!session->stop_event.IsValid()) return fail_win32("Event creation");
+  session->job.Attach(CreateJobObjectW(nullptr, nullptr));
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limits = {};
+  job_limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!session->job.IsValid()
+      || SetInformationJobObject(session->job.Get(), JobObjectExtendedLimitInformation, &job_limits,
+                                 sizeof(job_limits))
+             == 0) {
+    return fail_win32("Job creation");
+  }
+  UniqueHandle pipe_read;
+  if (CreatePipe(pipe_read.GetAddressOf(), session->pipe.GetAddressOf(), nullptr, PIPE_SIZE) == 0
+      || SetHandleInformation(pipe_read.Get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0) {
+    return fail_win32("Pipe creation");
+  }
+
+  // Limits inheritance to the pipe, whatever other inheritable handles the game has.
+  SIZE_T attribute_list_size = 0u;
+  InitializeProcThreadAttributeList(nullptr, 1u, 0u, &attribute_list_size);
+  std::vector<uint8_t> attribute_list_storage(attribute_list_size);
+  auto* attribute_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attribute_list_storage.data());
+  if (InitializeProcThreadAttributeList(attribute_list, 1u, 0u, &attribute_list_size) == 0) {
+    return fail_win32("Process attribute creation");
+  }
+  HANDLE inherited_handle = pipe_read.Get();
+  STARTUPINFOEXW startup_info = {};
+  startup_info.StartupInfo.cb = sizeof(startup_info);
+  startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup_info.StartupInfo.hStdInput = inherited_handle;
+  startup_info.lpAttributeList = attribute_list;
+  PROCESS_INFORMATION process_info = {};
+  const bool is_created =
+      UpdateProcThreadAttribute(attribute_list, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited_handle,
+                                sizeof(inherited_handle), nullptr, nullptr)
+          != 0
+      && CreateProcessW(executable_path.c_str(), nullptr, nullptr, nullptr, TRUE,
+                        CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                        executable_path.parent_path().c_str(), &startup_info.StartupInfo, &process_info)
+             != 0;
+  const DWORD create_error = GetLastError();
+  DeleteProcThreadAttributeList(attribute_list);
+  if (!is_created) return fail("Starting the helper", HRESULT_FROM_WIN32(create_error));
+  session->process.Attach(process_info.hProcess);
+  const UniqueHandle main_thread(process_info.hThread);
+  // Only the helper may keep the read end, so that writing fails once it has exited.
+  pipe_read.Close();
+  if (AssignProcessToJobObject(session->job.Get(), session->process.Get()) == 0) return fail_win32("Job assignment");
+
+  const auto share_with_helper = [device, session](ID3D12DeviceChild* object, uint64_t* handle_value) -> HRESULT {
+    UniqueHandle local_handle;
+    const HRESULT share_result =
+        device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, local_handle.GetAddressOf());
+    if (FAILED(share_result)) return share_result;
+    HANDLE helper_handle = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), local_handle.Get(), session->process.Get(), &helper_handle, 0u, FALSE,
+                        DUPLICATE_SAME_ACCESS)
+        == 0) {
+      return HRESULT_FROM_WIN32(GetLastError());
+    }
+    *handle_value = reinterpret_cast<uintptr_t>(helper_handle);
+    return S_OK;
+  };
+  const LUID adapter_luid = device->GetAdapterLuid();
+  ffxi_helper::InitMessage init = {
+      .version = ffxi_helper::PROTOCOL_VERSION,
+      .adapter_luid_low = adapter_luid.LowPart,
+      .adapter_luid_high = adapter_luid.HighPart,
+  };
+  result = share_with_helper(session->input_texture.Get(), &init.input_texture);
+  if (SUCCEEDED(result)) {
+    result = share_with_helper(session->output_texture.Get(), &init.output_texture);
+  }
+  if (SUCCEEDED(result)) {
+    result = share_with_helper(session->input_fence.Get(), &init.input_fence);
+  }
+  if (SUCCEEDED(result)) {
+    result = share_with_helper(session->output_fence.Get(), &init.output_fence);
+  }
+  if (FAILED(result)) return fail("Sharing objects with the helper", result);
+
+  // The pipe has room for the message, so this does not wait for the helper.
+  DWORD written_size = 0u;
+  if (WriteFile(session->pipe.Get(), &init, sizeof(init), &written_size, nullptr) == 0) {
+    return fail_win32("Sending the init message");
+  }
+  if (ResumeThread(main_thread.Get()) == static_cast<DWORD>(-1)) return fail_win32("Resuming the helper");
+  // Last, because a running watchdog uses the session.
+  session->watchdog.Attach(CreateThread(nullptr, 0u, WatchSession, session, 0u, nullptr));
+  if (!session->watchdog.IsValid()) return fail_win32("Watchdog creation");
+
+  bridge_state.session = session;
+  bridge_state.status = SessionStatus::STARTING;
+  return false;
+}
+
+static D3D12_RESOURCE_BARRIER MakeTransition(ID3D12Resource* resource,
+                                             D3D12_RESOURCE_STATES before,
+                                             D3D12_RESOURCE_STATES after) {
+  return {
+      .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+      .Transition = {
+          .pResource = resource,
+          .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+          .StateBefore = before,
+          .StateAfter = after,
+      },
+  };
+}
+
+// Leaves the Scene Buffer in COPY_SOURCE until RecordOutput.
+static void RecordInput(ID3D12GraphicsCommandList* list, ID3D12Resource* scene_buffer, D3D12_RESOURCE_STATES state) {
+  auto* input_texture = bridge_state.session->input_texture.Get();
+  const std::array<D3D12_RESOURCE_BARRIER, 2u> barriers = {
+      MakeTransition(input_texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+      MakeTransition(scene_buffer, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+  };
+  list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+  list->CopyResource(input_texture, scene_buffer);
+  const auto input_barrier =
+      MakeTransition(input_texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  list->ResourceBarrier(1u, &input_barrier);
+}
+
+// Call after submitting the list with the input copy. Returns false when the output must not be used.
+static bool SubmitFrame(ID3D12CommandQueue* queue) {
+  auto* session = bridge_state.session;
+  // Held until the wait is queued: either this sees that the helper died, or the watchdog's signal comes later and
+  // releases the wait.
+  const std::unique_lock lock(session->mutex);
+  if (session->dead || session->output_fence->GetCompletedValue() == UINT64_MAX) return false;
+  const uint64_t frame_value = session->last_frame_value + 1u;
+  if (FAILED(queue->Signal(session->input_fence.Get(), frame_value))) return false;
+  DWORD written_size = 0u;
+  if (WriteFile(session->pipe.Get(), &frame_value, sizeof(frame_value), &written_size, nullptr) == 0) {
+    // Makes the watchdog report the failure if the process still exists.
+    TerminateProcess(session->process.Get(), 1u);
+    return false;
+  }
+  session->last_frame_value = frame_value;
+  return SUCCEEDED(queue->Wait(session->output_fence.Get(), frame_value));
+}
+
+// Returns the Scene Buffer to its original state, first replacing its content when the frame was submitted.
+static void RecordOutput(ID3D12GraphicsCommandList* list,
+                         ID3D12Resource* scene_buffer,
+                         D3D12_RESOURCE_STATES state,
+                         bool is_submitted) {
+  auto scene_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  if (is_submitted) {
+    auto* output_texture = bridge_state.session->output_texture.Get();
+    const std::array<D3D12_RESOURCE_BARRIER, 2u> barriers = {
+        MakeTransition(output_texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        MakeTransition(scene_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+    };
+    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    list->CopyResource(scene_buffer, output_texture);
+    const auto output_barrier =
+        MakeTransition(output_texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    list->ResourceBarrier(1u, &output_barrier);
+    scene_state = D3D12_RESOURCE_STATE_COPY_DEST;
+  }
+  const auto scene_barrier = MakeTransition(scene_buffer, scene_state, state);
+  list->ResourceBarrier(1u, &scene_barrier);
+}
+
+}  // namespace ffxi_helper_bridge

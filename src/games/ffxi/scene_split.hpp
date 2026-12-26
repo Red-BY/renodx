@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <format>
@@ -23,9 +24,11 @@
 #include "../../utils/data.hpp"
 #include "../../utils/log.hpp"
 #include "../../utils/state.hpp"
+#include "./helper_bridge.hpp"
 
 // Splits dgVoodoo2's D3D12 command list at the final scene blit: submits what is recorded so far, reopens the same
-// list on an addon-owned allocator and restores its state.
+// list on an addon-owned allocator and restores its state. The Scene Buffer can make a round trip through the 64-bit
+// helper between the two halves.
 namespace ffxi_split {
 
 constexpr uint32_t ALLOCATOR_RING_SIZE = 8u;
@@ -40,12 +43,17 @@ enum SkipReason : uint32_t {
   SKIP_REASON_NO_SNAPSHOT = 1u << 4u,
   SKIP_REASON_NO_LAYOUT = 1u << 5u,
   SKIP_REASON_ALLOCATORS_BUSY = 1u << 6u,
+  // These skip only the helper round trip.
+  SKIP_REASON_UNSUPPORTED_SCENE_BUFFER = 1u << 7u,
+  SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE = 1u << 8u,
 };
 
 struct ListTracking {
   uint32_t open_query_count = 0u;
   bool render_pass_open = false;
   int32_t active_allocator_slot = -1;
+  // True while submitted or recorded work uses the helper's shared objects and the active slot has not retired.
+  bool uses_helper_objects = false;
 };
 
 struct AllocatorSlot {
@@ -97,6 +105,10 @@ struct SplitState {
   // A raw pointer, so that unloading the addon never releases D3D12 objects.
   SplitResources* resources = nullptr;
   TimingWindow timing;
+  // The resource whose state is tracked, or 0 when the round trip is off. Atomic so that OnBarrier can ignore other
+  // resources without taking the mutex.
+  std::atomic<uint64_t> scene_buffer_handle = 0u;
+  reshade::api::resource_usage scene_buffer_usage = reshade::api::resource_usage::undefined;
 };
 
 static SplitState split_state;
@@ -123,6 +135,7 @@ static void RetireActiveSlot(SplitState* state, ListTracking* list) {
   if (list->active_allocator_slot < 0) return;
   auto& slot = state->resources->slots[list->active_allocator_slot];
   list->active_allocator_slot = -1;
+  list->uses_helper_objects = false;
 
   const uint64_t fence_value = ++state->resources->last_fence_value;
   const HRESULT result = state->native_queue->Signal(state->resources->retire_fence.Get(), fence_value);
@@ -137,18 +150,27 @@ static void RetireActiveSlot(SplitState* state, ListTracking* list) {
 
 static void ReleaseQueue(SplitState* state) {
   if (state->resources != nullptr) {
+    // The watchdog releases any queue wait on the helper before it exits, so join it before waiting for the GPU.
+    const bool has_failed = (ffxi_helper_bridge::bridge_state.status == ffxi_helper_bridge::SessionStatus::FAILED);
+    ffxi_helper_bridge::Stop(has_failed ? ffxi_helper_bridge::SessionStatus::FAILED
+                                        : ffxi_helper_bridge::SessionStatus::STOPPED);
+    const bool is_watchdog_done = ffxi_helper_bridge::JoinWatchdog(ffxi_helper_bridge::WATCHDOG_JOIN_TIMEOUT_MS);
     const uint64_t fence_value = ++state->resources->last_fence_value;
     if (SUCCEEDED(state->native_queue->Signal(state->resources->retire_fence.Get(), fence_value))
-        && WaitForFence(*state->resources, fence_value)) {
+        && WaitForFence(*state->resources, fence_value) && is_watchdog_done) {
+      delete ffxi_helper_bridge::bridge_state.session;
       delete state->resources;
     } else {
       renodx::utils::log::w("ffxi_split: The GPU did not finish in time. Split objects were not released.");
     }
+    ffxi_helper_bridge::bridge_state.session = nullptr;
     state->resources = nullptr;
   }
   for (auto& [cmd_list, list] : state->lists) {
     list.active_allocator_slot = -1;
+    list.uses_helper_objects = false;
   }
+  state->scene_buffer_handle = 0u;
   state->device = nullptr;
   state->queue = nullptr;
   state->native_queue = nullptr;
@@ -247,8 +269,54 @@ static void OnEndRenderPass(reshade::api::command_list* cmd_list) {
   found->second.render_pass_open = false;
 }
 
+static void OnBarrier(reshade::api::command_list* cmd_list,
+                      uint32_t count,
+                      const reshade::api::resource* resources,
+                      const reshade::api::resource_usage* old_states,
+                      const reshade::api::resource_usage* new_states) {
+  const uint64_t scene_buffer_handle = split_state.scene_buffer_handle.load(std::memory_order_relaxed);
+  if (scene_buffer_handle == 0u) return;
+  for (uint32_t i = 0u; i < count; ++i) {
+    // UAV barriers have equal states and change nothing.
+    if (resources[i].handle != scene_buffer_handle || old_states[i] == new_states[i]) continue;
+    const std::unique_lock lock(split_state.mutex);
+    if (split_state.scene_buffer_handle.load(std::memory_order_relaxed) != scene_buffer_handle) return;
+    // Aliasing barriers have no old state, and their new state is not a real one.
+    split_state.scene_buffer_usage = (old_states[i] == reshade::api::resource_usage::undefined
+                                          ? reshade::api::resource_usage::undefined
+                                          : new_states[i]);
+  }
+}
+
+// Call on every present. Stops the helper when the round trip is off, and releases its objects once the GPU is done.
+static void UpdateHelperRoundTrip(bool is_enabled) {
+  const std::unique_lock lock(split_state.mutex);
+  if (!is_enabled) {
+    split_state.scene_buffer_handle.store(0u, std::memory_order_relaxed);
+    split_state.logged_skip_reasons &=
+        ~(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER | SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE);
+    ffxi_helper_bridge::Stop(ffxi_helper_bridge::SessionStatus::STOPPED);
+  }
+
+  auto* session = ffxi_helper_bridge::bridge_state.session;
+  // After a split failure, only ReleaseQueue can tell when the GPU is done.
+  if (session == nullptr || !session->stopping || split_state.disabled) return;
+  if (!session->release_fence_value.has_value()) {
+    for (const auto& [cmd_list, list] : split_state.lists) {
+      if (list.uses_helper_objects) return;
+    }
+    session->release_fence_value = split_state.resources->last_fence_value;
+  }
+  if (split_state.resources->retire_fence->GetCompletedValue() >= *session->release_fence_value
+      && ffxi_helper_bridge::JoinWatchdog(0u)) {
+    delete session;
+    ffxi_helper_bridge::bridge_state.session = nullptr;
+  }
+}
+
 // Call before the blit draw. Returns true when the list was split and its state restored.
-static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list) {
+// scene_buffer is null when the helper round trip is off.
+static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list, reshade::api::resource scene_buffer) {
   auto* device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d12) return false;
 
@@ -385,8 +453,42 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list) {
     return false;
   }
 
+  auto* native_scene_buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(scene_buffer.handle));
+  auto scene_buffer_state = D3D12_RESOURCE_STATE_COMMON;
+  bool use_helper = false;
+  if (native_scene_buffer != nullptr) {
+    const auto skip_round_trip = [](SkipReason reason, const char* message) {
+      if ((split_state.logged_skip_reasons & reason) != 0u) return;
+      split_state.logged_skip_reasons |= reason;
+      renodx::utils::log::w("ffxi_split: Helper round trip skipped: ", message);
+    };
+    const D3D12_RESOURCE_DESC desc = native_scene_buffer->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1u || desc.MipLevels != 1u
+        || desc.SampleDesc.Count != 1u || desc.Format < DXGI_FORMAT_R16G16B16A16_TYPELESS
+        || desc.Format > DXGI_FORMAT_R16G16B16A16_SINT) {
+      skip_round_trip(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER,
+                      "the Scene Buffer is not a single-sample R16G16B16A16 texture with one mip.");
+    } else if (split_state.scene_buffer_handle.load(std::memory_order_relaxed) != scene_buffer.handle) {
+      // Its state is known from its next barrier on.
+      split_state.scene_buffer_usage = reshade::api::resource_usage::undefined;
+      split_state.scene_buffer_handle.store(scene_buffer.handle, std::memory_order_relaxed);
+    } else if ((split_state.scene_buffer_usage & reshade::api::resource_usage::shader_resource_pixel) == 0u) {
+      // The blit is about to sample the Scene Buffer, so any other state means that the tracking missed something.
+      skip_round_trip(SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE, "the Scene Buffer state is unknown.");
+    } else {
+      // ReShade usages that include shader_resource_pixel have the same values as the D3D12 states.
+      scene_buffer_state = static_cast<D3D12_RESOURCE_STATES>(split_state.scene_buffer_usage);
+      use_helper = ffxi_helper_bridge::PrepareFrame(
+          reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(device->get_native())),
+          static_cast<uint32_t>(desc.Width), desc.Height);
+    }
+  }
+
   const auto cpu_start = std::chrono::steady_clock::now();
   auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
+  if (use_helper) {
+    ffxi_helper_bridge::RecordInput(native_list, native_scene_buffer, scene_buffer_state);
+  }
   if (resources.timestamp_heap != nullptr) {
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp);
   }
@@ -401,6 +503,7 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list) {
   split_state.native_queue->ExecuteCommandLists(1u, submitted_lists);
   // A second split before a reset has just submitted the work recorded on the previous slot.
   RetireActiveSlot(&split_state, &list);
+  const bool is_frame_submitted = use_helper && ffxi_helper_bridge::SubmitFrame(split_state.native_queue);
 
   result = native_list->Reset(slot.allocator.Get(), nullptr);
   if (FAILED(result)) {
@@ -411,6 +514,10 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list) {
   list.active_allocator_slot = static_cast<int32_t>(slot_index);
   resources.next_slot = (slot_index + 1u) % ALLOCATOR_RING_SIZE;
 
+  if (use_helper) {
+    list.uses_helper_objects = true;
+    ffxi_helper_bridge::RecordOutput(native_list, native_scene_buffer, scene_buffer_state, is_frame_submitted);
+  }
   if (resources.timestamp_heap != nullptr) {
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp + 1u);
     native_list->ResolveQueryData(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp, 2u,
@@ -457,6 +564,7 @@ static void Use(DWORD fdw_reason) {
       reshade::register_event<reshade::addon_event::end_query>(OnEndQuery);
       reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
       reshade::register_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
+      reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_command_queue>(OnInitCommandQueue);
@@ -469,6 +577,7 @@ static void Use(DWORD fdw_reason) {
       reshade::unregister_event<reshade::addon_event::end_query>(OnEndQuery);
       reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
       reshade::unregister_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
+      reshade::unregister_event<reshade::addon_event::barrier>(OnBarrier);
       break;
   }
 }
