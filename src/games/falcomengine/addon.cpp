@@ -120,6 +120,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     UpgradeRTVReplaceShader(0x16371E61), // neon
     UpgradeRTVReplaceShader(0xB38A8D5E), // proxy
     CustomShaderEntry(0x21990235), // hud
+    CustomShaderEntry(0x4B81A0AC), // hud2
 
     // Kai
 

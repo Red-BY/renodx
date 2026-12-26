@@ -201,7 +201,11 @@ void main(
 
   r0.yzw = renodx::color::srgb::DecodeSafe(r0.yzw);
 
-  o0.xyz = ui_brightness * r0.yzw;
+  o0.xyz = r0.yzw;
+  // CUSTOM: The addon's UI Brightness replaces the game's slider
+  if (RENODX_TONE_MAP_TYPE == 0.f) {
+    o0.xyz = ui_brightness * r0.yzw;
+  }
 
   if (RENODX_SCENE_ALREADY_TONEMAPPED == 0.f)
     o0.rgb = processUI(o0.rgb, false);
