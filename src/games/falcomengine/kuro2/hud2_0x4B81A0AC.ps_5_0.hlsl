@@ -212,6 +212,12 @@ void main(
     o0.xyz = ui_brightness * r0.xyz;
   }
 
+  // CUSTOM: Clamp like the original 8-bit target, before UI Brightness
+  if (RENODX_TONE_MAP_TYPE > 0.f) {
+    o0.xyz = saturate(o0.xyz);
+    r0.w = saturate(r0.w);
+  }
+
   if (RENODX_SCENE_ALREADY_TONEMAPPED == 0.f)
     o0.rgb = processUI(o0.rgb, false);
 
