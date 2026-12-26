@@ -14,6 +14,14 @@ endif()
 add_executable(renodx-ffxi-helper WIN32 main.cpp)
 target_compile_definitions(renodx-ffxi-helper PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(renodx-ffxi-helper PRIVATE /W3 /utf-8 /EHsc)
-target_link_libraries(renodx-ffxi-helper PRIVATE d3d12 d3dcompiler dxgi)
+set(DLSS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../external/DLSS")
+target_include_directories(renodx-ffxi-helper SYSTEM PRIVATE "${DLSS_DIR}/include")
+target_link_libraries(renodx-ffxi-helper PRIVATE
+  d3d12
+  d3dcompiler
+  dxgi
+  shell32
+  "${DLSS_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_s$<$<CONFIG:Debug>:_dbg>.lib"
+)
 # The game folder holds a 32-bit dxgi.dll (ReShade), so load imported DLLs from System32 only.
 target_link_options(renodx-ffxi-helper PRIVATE /DEPENDENTLOADFLAG:0x800)

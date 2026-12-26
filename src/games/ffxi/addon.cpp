@@ -124,8 +124,9 @@ auto* helper_mode_setting = new renodx::utils::settings::Setting{
                "Copy returns the 3D scene unchanged.\n"
                "Depth Debug shows the scene depth. The farthest depth is magenta.\n"
                "Motion Debug shows camera motion. The color is the direction and the brightness is the speed.\n"
+               "DLAA anti-aliases the 3D scene. It needs an NVIDIA RTX GPU and nvngx_dlss.dll beside the helper.\n"
                "Needs [Dev] Helper Round Trip.",
-    .labels = {"Copy", "Depth Debug", "Motion Debug"},
+    .labels = {"Copy", "Depth Debug", "Motion Debug", "DLAA"},
     .is_enabled = []() {
       return split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f;
     },

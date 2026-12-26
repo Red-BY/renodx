@@ -20,6 +20,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <utility>
 
 #include <include/reshade.hpp>
 
@@ -31,7 +32,8 @@
 
 // Splits dgVoodoo2's D3D12 command list at the final scene blit: submits what is recorded so far, reopens the same
 // list on an addon-owned allocator and restores its state. The Scene Buffer can make a round trip through the 64-bit
-// helper between the two halves, together with the frame's camera and depth.
+// helper between the two halves, together with the frame's camera and depth. For DLAA, the viewport of Scene Buffer
+// draws also moves by a sub-pixel jitter.
 namespace ffxi_split {
 
 constexpr uint32_t ALLOCATOR_RING_SIZE = ffxi_helper_bridge::INPUT_SLOT_COUNT;
@@ -44,6 +46,27 @@ constexpr uint32_t SCENE_VS_HASH_B = 0x4CE3AA3Bu;
 constexpr uint32_t VIEW_FIRST_ROW = 23u;
 constexpr uint32_t PROJECTION_FIRST_ROW = 35u;
 constexpr uint32_t ROW_SIZE = 16u;
+constexpr uint32_t MAX_VIEWPORTS = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+constexpr uint32_t JITTER_PHASE_COUNT = 16u;
+
+// Halton(2, 3) offsets in pixels, between -0.5 and 0.5.
+constexpr auto JITTER_PATTERN = [] {
+  const auto halton = [](uint32_t index, uint32_t base) {
+    float value = 0.f;
+    float fraction = 1.f;
+    while (index != 0u) {
+      fraction /= static_cast<float>(base);
+      value += fraction * static_cast<float>(index % base);
+      index /= base;
+    }
+    return value;
+  };
+  std::array<std::array<float, 2u>, JITTER_PHASE_COUNT> pattern = {};
+  for (uint32_t i = 0u; i < JITTER_PHASE_COUNT; ++i) {
+    pattern[i] = {halton(i + 1u, 2u) - 0.5f, halton(i + 1u, 3u) - 0.5f};
+  }
+  return pattern;
+}();
 
 enum SkipReason : uint32_t {
   SKIP_REASON_NO_QUEUE = 1u << 0u,
@@ -62,6 +85,7 @@ enum SkipReason : uint32_t {
   // These skip nothing. They warn that the depth buffer may not hold the whole scene.
   WARNING_DEPTH_BUFFER_REUSED = 1u << 11u,
   WARNING_DEPTH_BUFFER_CLEARED_AGAIN = 1u << 12u,
+  WARNING_DLAA_UNAVAILABLE = 1u << 13u,
 };
 
 struct ListTracking {
@@ -70,6 +94,13 @@ struct ListTracking {
   int32_t active_allocator_slot = -1;
   // True while submitted or recorded work uses the helper's shared objects and the active slot has not retired.
   bool uses_helper_objects = false;
+
+  bool is_scene_buffer_bound = false;
+  // As set by the game, without jitter.
+  uint32_t viewport_count = 0u;
+  std::array<reshade::api::viewport, MAX_VIEWPORTS> viewports = {};
+  // True while the list's real viewports differ from the ones above.
+  bool has_jittered_viewports = false;
 };
 
 struct AllocatorSlot {
@@ -147,6 +178,15 @@ struct SplitState {
   ffxi_helper::HelperMode helper_mode = ffxi_helper::HelperMode::COPY;
   bool has_submitted_since_present = false;
   bool has_submitted_before_present = false;
+
+  // How far the scene moves in pixels until the next blit. Zero unless the last frame went through DLAA.
+  std::array<float, 2u> jitter = {};
+  uint32_t next_jitter_phase = 0u;
+  // Size of the Scene Buffer while there is jitter.
+  uint32_t scene_width = 0u;
+  uint32_t scene_height = 0u;
+  // True while any list can have jittered viewports. Atomic so that render target changes cost one load without them.
+  std::atomic<bool> may_have_jittered_viewports = false;
 };
 
 static SplitState split_state;
@@ -171,6 +211,37 @@ static void ResetFrameInputs(SplitState* state) {
   // Scene draws can be recognized only once the Scene Buffer is known.
   state->is_camera_wanted.store(state->scene_buffer_handle.load(std::memory_order_relaxed) != 0u,
                                 std::memory_order_relaxed);
+}
+
+// Call after the game changed the list's viewports or render targets. Unlocks the mutex before calling ReShade.
+// These calls raise no addon events, so utils::state only sees the game's viewports.
+static void UpdateViewportJitter(reshade::api::command_list* cmd_list,
+                                 ListTracking* list,
+                                 std::unique_lock<std::shared_mutex>* lock) {
+  const auto [jitter_x, jitter_y] = split_state.jitter;
+  const bool use_jitter = list->is_scene_buffer_bound && (jitter_x != 0.f || jitter_y != 0.f);
+  if (!use_jitter && !list->has_jittered_viewports) return;
+
+  auto viewports = list->viewports;
+  const uint32_t viewport_count = list->viewport_count;
+  const bool had_jittered_viewports = std::exchange(list->has_jittered_viewports, false);
+  for (uint32_t i = 0u; use_jitter && i < viewport_count; ++i) {
+    auto& viewport = viewports[i];
+    // Smaller viewports are not the 3D scene.
+    if (std::abs(viewport.width - static_cast<float>(split_state.scene_width)) >= 1.f
+        || std::abs(viewport.height - static_cast<float>(split_state.scene_height)) >= 1.f) {
+      continue;
+    }
+    viewport.x += jitter_x;
+    viewport.y += jitter_y;
+    list->has_jittered_viewports = true;
+  }
+  if (!list->has_jittered_viewports && !had_jittered_viewports) return;
+  if (list->has_jittered_viewports) {
+    split_state.may_have_jittered_viewports.store(true, std::memory_order_relaxed);
+  }
+  lock->unlock();
+  cmd_list->bind_viewports(0u, viewport_count, viewports.data());
 }
 
 static bool WaitForFence(const SplitResources& resources, uint64_t value) {
@@ -220,7 +291,9 @@ static void ReleaseQueue(SplitState* state) {
   for (auto& [cmd_list, list] : state->lists) {
     list.active_allocator_slot = -1;
     list.uses_helper_objects = false;
+    list.is_scene_buffer_bound = false;
   }
+  state->jitter = {};
   state->scene_buffer_handle = 0u;
   ResetFrameInputs(state);
   state->device = nullptr;
@@ -385,14 +458,20 @@ static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
                                                const reshade::api::resource_view* rtvs,
                                                reshade::api::resource_view dsv) {
   const uint64_t scene_buffer_handle = split_state.scene_buffer_handle.load(std::memory_order_relaxed);
-  if (scene_buffer_handle == 0u || count == 0u || rtvs[0].handle == 0u || dsv.handle == 0u) return;
+  if (scene_buffer_handle == 0u && !split_state.may_have_jittered_viewports.load(std::memory_order_relaxed)) return;
   auto* device = cmd_list->get_device();
-  const auto depth_buffer = renodx::utils::resource::GetResourceFromView(device, dsv);
-  if (depth_buffer.handle == 0u) return;
-  const auto target = renodx::utils::resource::GetResourceFromView(device, rtvs[0]);
+  reshade::api::resource target = {0u};
+  reshade::api::resource depth_buffer = {0u};
+  if (scene_buffer_handle != 0u && count != 0u && rtvs[0].handle != 0u) {
+    target = renodx::utils::resource::GetResourceFromView(device, rtvs[0]);
+    if (dsv.handle != 0u) {
+      depth_buffer = renodx::utils::resource::GetResourceFromView(device, dsv);
+    }
+  }
+  const bool is_scene_buffer = (target.handle != 0u && target.handle == scene_buffer_handle);
 
-  const std::unique_lock lock(split_state.mutex);
-  if (target.handle == scene_buffer_handle) {
+  std::unique_lock lock(split_state.mutex);
+  if (depth_buffer.handle != 0u && is_scene_buffer) {
     split_state.frame_inputs.depth_buffer_handle = depth_buffer.handle;
     if (split_state.depth_buffer_handle != depth_buffer.handle) {
       split_state.depth_buffer_handle = depth_buffer.handle;
@@ -400,10 +479,30 @@ static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
       split_state.depth_buffer_usages.try_emplace(depth_buffer.handle, reshade::api::resource_usage::undefined);
       split_state.is_tracking_depth.store(true, std::memory_order_relaxed);
     }
-  } else if (split_state.depth_buffer_handle == depth_buffer.handle) {
+  } else if (depth_buffer.handle != 0u && split_state.depth_buffer_handle == depth_buffer.handle) {
     LogOnce(&split_state, WARNING_DEPTH_BUFFER_REUSED, "",
             "The scene depth buffer is also used with another render target.");
   }
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  found->second.is_scene_buffer_bound = is_scene_buffer;
+  UpdateViewportJitter(cmd_list, &found->second, &lock);
+}
+
+static void OnBindViewports(reshade::api::command_list* cmd_list,
+                            uint32_t first,
+                            uint32_t count,
+                            const reshade::api::viewport* viewports) {
+  std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  // Recorded even without jitter, because a render target change can need them later. In D3D12, first is always 0 and
+  // each call replaces all viewports.
+  auto& list = found->second;
+  list.viewport_count = std::min(count, MAX_VIEWPORTS);
+  std::copy_n(viewports, list.viewport_count, list.viewports.begin());
+  list.has_jittered_viewports = false;
+  UpdateViewportJitter(cmd_list, &list, &lock);
 }
 
 static bool OnClearDepthStencilView(reshade::api::command_list* cmd_list,
@@ -513,10 +612,20 @@ static void UpdateHelperRoundTrip(bool is_enabled) {
     split_state.logged_skip_reasons &=
         ~(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER | SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE
           | SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER | SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE
-          | WARNING_DEPTH_BUFFER_REUSED | WARNING_DEPTH_BUFFER_CLEARED_AGAIN);
+          | WARNING_DEPTH_BUFFER_REUSED | WARNING_DEPTH_BUFFER_CLEARED_AGAIN | WARNING_DLAA_UNAVAILABLE);
     ffxi_helper_bridge::Stop(ffxi_helper_bridge::SessionStatus::STOPPED);
   }
   ResetFrameInputs(&split_state);
+  if (!is_enabled || !split_state.has_submitted_since_present) {
+    split_state.jitter = {};
+  }
+  bool has_jittered_viewports = false;
+  for (auto& [cmd_list, list] : split_state.lists) {
+    has_jittered_viewports |= list.has_jittered_viewports;
+    // Render target changes are no longer tracked without a Scene Buffer.
+    list.is_scene_buffer_bound &= is_enabled;
+  }
+  split_state.may_have_jittered_viewports.store(has_jittered_viewports, std::memory_order_relaxed);
   split_state.has_submitted_before_present = split_state.has_submitted_since_present;
   split_state.has_submitted_since_present = false;
 
@@ -545,6 +654,8 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
   if (device->get_api() != reshade::api::device_api::d3d12) return false;
 
   std::unique_lock lock(split_state.mutex);
+  // Any return before the end of the split leaves the next frame without jitter.
+  const auto [jitter_x, jitter_y] = std::exchange(split_state.jitter, {});
   if (split_state.disabled) return false;
 
   const auto skip_frame = [](SkipReason reason, const char* message) {
@@ -699,12 +810,20 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
     }
   }
 
-  ffxi_helper::FrameMessage frame = {.mode = static_cast<uint32_t>(mode)};
+  ffxi_helper::FrameMessage frame = {
+      .mode = static_cast<uint32_t>(mode),
+      .jitter_x = jitter_x,
+      .jitter_y = jitter_y,
+  };
   ID3D12Resource* native_depth_buffer = nullptr;
   auto depth_buffer_state = D3D12_RESOURCE_STATE_COMMON;
   if (use_helper) {
     if (!split_state.has_submitted_before_present || split_state.helper_mode != mode) {
       frame.flags |= ffxi_helper::FRAME_FLAG_RESET_HISTORY;
+    }
+    if (mode == ffxi_helper::HelperMode::DLAA && !ffxi_helper_bridge::bridge_state.session->has_dlaa) {
+      LogOnce(&split_state, WARNING_DLAA_UNAVAILABLE, "",
+              "DLAA is unavailable, so the scene is unchanged. renodx-ffxi-helper.log has the reason.");
     }
     const auto& inputs = split_state.frame_inputs;
     if (inputs.has_camera) {
@@ -782,6 +901,14 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
   if (use_helper) {
     list.uses_helper_objects = true;
     ffxi_helper_bridge::RecordOutput(native_list, native_scene_buffer, scene_buffer_state, is_frame_submitted);
+    constexpr uint32_t REQUIRED_FLAGS = ffxi_helper::FRAME_FLAG_HAS_CAMERA | ffxi_helper::FRAME_FLAG_HAS_DEPTH;
+    if (is_frame_submitted && mode == ffxi_helper::HelperMode::DLAA
+        && ffxi_helper_bridge::bridge_state.session->has_dlaa && (frame.flags & REQUIRED_FLAGS) == REQUIRED_FLAGS) {
+      split_state.jitter = JITTER_PATTERN[split_state.next_jitter_phase];
+      split_state.next_jitter_phase = (split_state.next_jitter_phase + 1u) % JITTER_PHASE_COUNT;
+      split_state.scene_width = ffxi_helper_bridge::bridge_state.session->width;
+      split_state.scene_height = ffxi_helper_bridge::bridge_state.session->height;
+    }
   }
   if (resources.timestamp_heap != nullptr) {
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp + 1u);
@@ -790,6 +917,8 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
     slot.has_timestamps = true;
   }
 
+  // The restored viewports are the game's own.
+  list.has_jittered_viewports = false;
   // Binding restores state through ReShade, so do not hold the mutex that the event callbacks take.
   lock.unlock();
   // The native reset bypassed ReShade, which still caches the old heaps and root signatures. A zero count makes it
@@ -836,6 +965,7 @@ static void Use(DWORD fdw_reason) {
         reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
             OnBindRenderTargetsAndDepthStencil);
+        reshade::register_event<reshade::addon_event::bind_viewports>(OnBindViewports);
         reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
         reshade::register_event<reshade::addon_event::draw>(OnDraw);
         reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
@@ -858,6 +988,7 @@ static void Use(DWORD fdw_reason) {
         reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
         reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
             OnBindRenderTargetsAndDepthStencil);
+        reshade::unregister_event<reshade::addon_event::bind_viewports>(OnBindViewports);
         reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
         reshade::unregister_event<reshade::addon_event::draw>(OnDraw);
         reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);

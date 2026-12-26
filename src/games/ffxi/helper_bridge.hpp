@@ -82,6 +82,8 @@ struct Session {
   // A depth SRV and a shared depth UAV for each input slot.
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> depth_copy_heap;
   std::chrono::steady_clock::time_point start_time;
+  // Set when the helper becomes ready.
+  bool has_dlaa = false;
   bool stopping = false;
   std::optional<uint64_t> release_fence_value;
 
@@ -213,8 +215,10 @@ static bool PrepareFrame(ID3D12Device* device, uint32_t width, uint32_t height) 
     if (completed_value == ffxi_helper::READY_FENCE_VALUE
         || completed_value == ffxi_helper::READY_DLAA_FENCE_VALUE) {
       bridge_state.status = SessionStatus::READY;
-      renodx::utils::log::i(std::format("ffxi_helper: Ready after {:.0f}ms, {}x{}.",
-                                        std::chrono::duration<double, std::milli>(elapsed).count(), width, height));
+      session->has_dlaa = (completed_value == ffxi_helper::READY_DLAA_FENCE_VALUE);
+      renodx::utils::log::i(std::format("ffxi_helper: Ready after {:.0f}ms, {}x{}, DLAA {}.",
+                                        std::chrono::duration<double, std::milli>(elapsed).count(), width, height,
+                                        (session->has_dlaa ? "available" : "unavailable")));
       return true;
     }
     if (elapsed >= START_TIMEOUT) {

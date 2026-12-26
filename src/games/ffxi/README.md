@@ -101,6 +101,8 @@ cmake --build build/ffxi-helper
 
 Output artifact: `build/ffxi-helper/renodx-ffxi-helper.exe`. Copy it next to `renodx-ffxi.addon32`, and always use an addon and helper from the same build.
 
+The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to the helper. Copy it from `external/DLSS/lib/Windows_x86_64/rel/`. Never commit it or add it to a release. NGX writes its logs to `%LOCALAPPDATA%\renodx-ffxi-helper`.
+
 ## Manual Verification
 
 1. Copy `renodx-ffxi.addon32` into `...\SquareEnix\PlayOnlineViewer\` (with FFXI closed).
@@ -163,6 +165,7 @@ Output artifact: `build/ffxi-helper/renodx-ffxi-helper.exe`. Copy it next to `re
 - **Copy**: the scene, unchanged.
 - **Depth Debug**: the scene depth. The far plane is magenta. Other surfaces go from black at 1 world unit from the camera to white at 1000.
 - **Motion Debug**: camera motion since the last frame. Dark gray is no motion. The color is the direction, and it is brighter and more saturated at higher speeds, up to 64 pixels per frame. White marks an invalid value. Only camera motion is included, so moving characters look like the ground behind them.
+- **DLAA**: the scene, anti-aliased by NVIDIA DLAA (Preset K). While it runs, the addon moves the viewport of Scene Buffer draws by less than half a pixel, differently in each frame. Moving characters can smear, because only camera motion is included. Without DLAA, the scene is unchanged and there is no movement.
 
 The addon reads the view and projection matrices from the first scene draw that has a complete camera, and copies the scene depth buffer to a texture shared with the helper. A frame without a camera or without depth is shown unchanged. This is expected on the first frames.
 
@@ -171,4 +174,10 @@ The addon reads the view and projection matrices from the first scene draw that 
 3. Select `Motion Debug`. Stand still and confirm the screen is an even dark gray. Pan the camera in each direction and confirm the scenery and sky light up smoothly, with the opposite color for the opposite direction and no white pixels.
 4. Zone or teleport in `Motion Debug`. Confirm at most a brief return to dark gray, with no motion colors that stay.
 5. End `renodx-ffxi-helper.exe` in Task Manager in `Motion Debug`. Confirm the original scene returns, then turn **[Dev] Helper Round Trip** `Off` and `On` and confirm the debug view returns.
-6. Compare `gpu_gap_avg` in the `ffxi_split` timing lines between the three modes at `3840×2160`.
+6. Compare `gpu_gap_avg` in the `ffxi_split` timing lines between the modes at `3840×2160`.
+7. Copy `nvngx_dlss.dll` next to the helper, restart the game and select `DLAA`. Confirm `renodx-ffxi-helper.log` has `DLAA is available` and `ReShade.log` has `DLAA available`.
+8. Stand still and switch between `Copy` and `DLAA`. Confirm jagged scenery edges become smooth without shaking, blur or a shifted border, and that lanterns, spells and the sky keep their brightness. Confirm the interface does not move.
+9. Pan the camera in `DLAA`. Confirm scenery stays sharp and stable.
+10. In `DLAA`, zone or teleport, fight, open menus, select the `Off` preset, resize the window and alt-tab. Confirm no old picture stays on screen.
+11. End `renodx-ffxi-helper.exe` in Task Manager in `DLAA`. Confirm the original scene returns without shaking.
+12. Move `nvngx_dlss.dll` away, restart the game and select `DLAA`. Confirm the original scene, one `DLAA is unavailable` line in `ReShade.log`, and that the other modes still work.
