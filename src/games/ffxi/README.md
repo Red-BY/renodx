@@ -161,7 +161,7 @@ Output artifact: `build/ffxi-helper/renodx-ffxi-helper.exe`. Copy it next to `re
 **[Dev] Helper Mode** (`Advanced` > **Graphics**, `Copy` by default) needs both settings above. It selects what `renodx-ffxi-helper.exe` returns:
 
 - **Copy**: the scene, unchanged.
-- **Depth Debug**: the scene depth. The far plane is magenta. Surfaces up to 20 world units from the camera are black, and farther ones go from black to white.
+- **Depth Debug**: the scene depth. The far plane is magenta. Other surfaces go from black at 1 world unit from the camera to white at 1000.
 - **Motion Debug**: camera motion since the last frame. Dark gray is no motion. The color is the direction, and it is brighter and more saturated at higher speeds, up to 64 pixels per frame. White marks an invalid value. Only camera motion is included, so moving characters look like the ground behind them.
 
 The addon reads the view and projection matrices from the first scene draw that has a complete camera, and copies the scene depth buffer to a texture shared with the helper. A frame without a camera or without depth is shown unchanged. This is expected on the first frames.

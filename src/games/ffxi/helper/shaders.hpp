@@ -44,9 +44,13 @@ RWTexture2D<float4> output_texture : register(u0);
 void main(uint3 id : SV_DispatchThreadID) {
   const float depth = depth_texture.Load(int3(id.xy, 0));
   // Magenta marks the far plane.
-  output_texture[id.xy] = (depth >= 0.999999f
-                               ? float4(1.f, 0.f, 1.f, 1.f)
-                               : float4(saturate(1.f - (1.f - depth) * 200.f).xxx, 1.f));
+  if (depth >= 0.999999f) {
+    output_texture[id.xy] = float4(1.f, 0.f, 1.f, 1.f);
+    return;
+  }
+  // The game's depth is 1 - 0.1 / distance. Logarithmic, so that near and far surfaces are both visible.
+  const float distance = 0.1f / (1.f - depth);
+  output_texture[id.xy] = float4(saturate(log2(distance) / log2(1000.f)).xxx, 1.f);
 }
 )";
 
