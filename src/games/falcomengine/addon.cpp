@@ -16,6 +16,8 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/platform.hpp"
+#include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
 #include "./shared.h"
@@ -118,6 +120,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     UpgradeRTVReplaceShader(0x16371E61), // neon
     UpgradeRTVReplaceShader(0xB38A8D5E), // proxy
     CustomShaderEntry(0x21990235), // hud
+    CustomShaderEntry(0x4B81A0AC), // hud2
 
     // Kai
 
@@ -153,7 +156,32 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 
     // Sora2
     UpgradeRTVReplaceShader(0x9D91FAC3), // depth
-    UpgradeRTVReplaceShader(0xA22BF9AA), // copy
+    {0xA22BF9AA, // copy
+     {
+         .crc32 = 0xA22BF9AA,
+         .code = __0xA22BF9AA,
+         .on_draw = [](reshade::api::command_list* cmd_list) {
+           auto* device = cmd_list->get_device();
+           auto rtvs = renodx::utils::swapchain::GetRenderTargets(cmd_list);
+           bool changed = false;
+           for (auto rtv : rtvs) {
+             const auto desc = renodx::utils::resource::GetResourceDesc(
+                 device, renodx::utils::resource::GetResourceFromView(device, rtv));
+             // Kai reads its save icon back through an 8-bit staging texture, which cannot copy from the 16-bit clone.
+             if (desc.texture.width == 688u
+                 && desc.texture.height == 388u
+                 && desc.texture.format == reshade::api::format::r8g8b8a8_unorm) {
+               continue;
+             }
+             if (renodx::mods::swapchain::ActivateCloneHotSwap(device, rtv)) changed = true;
+           }
+           if (changed) {
+             renodx::mods::swapchain::FlushDescriptors(cmd_list);
+             renodx::mods::swapchain::RewriteRenderTargets(cmd_list, rtvs.size(), rtvs.data(), {0});
+           }
+           return true;
+         },
+     }},
     UpgradeRTVReplaceShader(0x44C12B1C), // flow
     UpgradeRTVReplaceShader(0xCE0B3FF0), // flow
     UpgradeRTVReplaceShader(0x637A62EB), // flow
@@ -283,7 +311,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the tone mapper type",
         // .labels = {"Vanilla", "Frostbite", "DICE", "Reinhard", "ExponentialRollOff", "Bezier"},
         // .labels = {"Vanilla", "Frostbite", "DICE", "Hermite", "Mass Effect", "Neutwo", "PsychoV"},
-        .labels = {"Vanilla", "PsychoV", "RenoDRT"},
+        .labels = {"Vanilla", "PsychoV", "RenoDRT", "Prism"},
         .is_visible = []() { return current_settings_mode >= 1; },
     },
     new renodx::utils::settings::Setting{
@@ -340,11 +368,18 @@ renodx::utils::settings::Settings settings = {
         .key = "GammaCorrection",
         .binding = &shader_injection.gamma_correction,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 3.f,
+        // These games output gamma 2.3; the others default to 2.2.
+        .default_value = []() {
+          const auto process_name = renodx::utils::platform::GetCurrentProcessPath().filename().string();
+          for (const char* name : {"kuro.exe", "kuro2.exe", "sora_1st.exe", "sora_2nd.exe", "ysx.exe"}) {
+            if (_stricmp(process_name.c_str(), name) == 0) return 3.f;
+          }
+          return 1.f;
+        }(),
         .label = "Gamma Correction",
         .section = "Tone Mapping",
         .tooltip = "Emulates a display EOTF.",
-        .labels = {"Off", "2.2", "BT.1886", "Falcom (2.3)"},
+        .labels = {"Off", "2.2", "BT.1886", "2.3"},
         .is_visible = []() { return current_settings_mode >= 1; },
     },
     

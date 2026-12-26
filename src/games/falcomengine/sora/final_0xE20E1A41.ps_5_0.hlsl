@@ -42,7 +42,7 @@ void main(
       r0.rgb = GammaCorrectHuePreserving(r0.rgb, 2.3f);
     }
 
-    r0.rgb = ToneMapLMS(r0.rgb);
+    r0.rgb = ToneMapLMS(r0.rgb, false);
 
     float3 color = r0.rgb;
     

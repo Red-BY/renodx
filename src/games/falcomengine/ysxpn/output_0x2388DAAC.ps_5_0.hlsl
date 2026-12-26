@@ -46,7 +46,7 @@ void main(
       } else if (RENODX_GAMMA_CORRECTION == 3.f) {
         // float gamma_value = gamma * 2.20000005;
         // r0.rgb = GammaCorrectHuePreserving(r0.rgb, gamma_value);
-        r0.rgb = renodx::color::correct::GammaSafe(r0.rgb, false, 2.2f);
+        r0.rgb = renodx::color::correct::GammaSafe(r0.rgb, false, 2.3f);
       }
 
       o0 = r0;
@@ -131,8 +131,7 @@ void main(
         r0.rgb = GammaCorrectHuePreserving(r0.rgb, 2.4f);
         // r0.rgb = renodx::color::correct::GammaSafe(r0.rgb, false, 2.4f);
       } else if (RENODX_GAMMA_CORRECTION == 3.f) {
-        float gamma_value = gamma * 2.20000005;
-        r0.rgb = GammaCorrectHuePreserving(r0.rgb, gamma_value);
+        r0.rgb = GammaCorrectHuePreserving(r0.rgb, 2.3f);
       }
 
       o0 = r0;

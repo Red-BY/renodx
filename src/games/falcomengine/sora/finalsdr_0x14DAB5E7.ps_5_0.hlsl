@@ -48,7 +48,7 @@ void main(
     r0.rgb = renodx::color::correct::GammaSafe(r0.rgb, false, gamma_value);
   }
 
-  r0.rgb = ToneMapLMS(r0.rgb);
+  r0.rgb = ToneMapLMS(r0.rgb, false);
 
   float3 color = r0.rgb;
 
