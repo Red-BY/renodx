@@ -16,6 +16,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
 #include "./shared.h"
@@ -153,7 +154,32 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 
     // Sora2
     UpgradeRTVReplaceShader(0x9D91FAC3), // depth
-    UpgradeRTVReplaceShader(0xA22BF9AA), // copy
+    {0xA22BF9AA, // copy
+     {
+         .crc32 = 0xA22BF9AA,
+         .code = __0xA22BF9AA,
+         .on_draw = [](reshade::api::command_list* cmd_list) {
+           auto* device = cmd_list->get_device();
+           auto rtvs = renodx::utils::swapchain::GetRenderTargets(cmd_list);
+           bool changed = false;
+           for (auto rtv : rtvs) {
+             const auto desc = renodx::utils::resource::GetResourceDesc(
+                 device, renodx::utils::resource::GetResourceFromView(device, rtv));
+             // Kai reads its save icon back through an 8-bit staging texture, which cannot copy from the 16-bit clone.
+             if (desc.texture.width == 688u
+                 && desc.texture.height == 388u
+                 && desc.texture.format == reshade::api::format::r8g8b8a8_unorm) {
+               continue;
+             }
+             if (renodx::mods::swapchain::ActivateCloneHotSwap(device, rtv)) changed = true;
+           }
+           if (changed) {
+             renodx::mods::swapchain::FlushDescriptors(cmd_list);
+             renodx::mods::swapchain::RewriteRenderTargets(cmd_list, rtvs.size(), rtvs.data(), {0});
+           }
+           return true;
+         },
+     }},
     UpgradeRTVReplaceShader(0x44C12B1C), // flow
     UpgradeRTVReplaceShader(0xCE0B3FF0), // flow
     UpgradeRTVReplaceShader(0x637A62EB), // flow
