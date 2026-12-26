@@ -370,7 +370,7 @@ float3 processUI(float3 color, bool decoding = true) {
 
   // This is RenderIntermediatePass, simply brightness scaling and srgb encoding
   // color *= RENODX_DIFFUSE_WHITE_NITS / RENODX_GRAPHICS_WHITE_NITS;
-  color *= RENODX_GRAPHICS_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
+  color *= RENODX_GRAPHICS_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS * shader_injection.ui_white_compensation;
    
   [branch]
   if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_2) {
