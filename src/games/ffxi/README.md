@@ -12,7 +12,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 - **dgVoodoo2**: Version `0x287` (`v2.87`) with the following baseline settings in `dgVoodoo.conf`:
   - `[General]` `OutputAPI = d3d12_fl12_0`, `FullScreenMode = false`
   - `[GeneralExt]` `PresentationModel = flip_discard`, `ColorSpace = appdriven`
-  - `[DirectX]` `Filtering = appdriven` (the addon injects 3D-only 16× anisotropic filtering without affecting 2D UI)
+  - `[DirectX]` `Filtering = appdriven` (the addon applies its own **Anisotropic Filtering** setting)
   - `[DirectXExt]` `Default3DRenderFormat = argb16161616`, `Dithering = disabled`
 - **ReShade**: 32-bit ReShade loaded as `dxgi.dll` in `...\SquareEnix\PlayOnlineViewer\`.
 - **Unsupported addons**: Disable **Display Commander** and **ReshadeEffectShaderToggler (REST)** alongside RenoDX (`relimiter.addon32` is fine).
@@ -22,14 +22,16 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 1. `Default3DRenderFormat = argb16161616` allocates 64-bit `r16g16b16a16_typeless` render targets; `addon.cpp` upgrades full-size display and 3D scene targets (`min_dimensions = 1024×720`) from `r16g16b16a16_unorm` views to `r16g16b16a16_float`, leaving the `960×540` UI buffer native `UNORM` and tiny dynamic textures untouched.
 2. Eighteen dgVoodoo2-generated `ps_5_1` shaders are replaced, with shared code in `common.hlsli`. They unclamp RGB (`D3DTOP_MODULATE2X`, `MODULATE4X`, specular, bump lighting, cubemap reflections) while keeping alpha clamped to `[0, 1]`. The Vanilla tone mapper keeps the original saturation points.
 3. `0x8C5BA69F.ps_5_1.hlsl` serves several kinds of draw. `addon.cpp` classifies each one from the bound render target, the texture bound to `t0`, and the resource last blitted to the display buffer (the Scene Buffer):
-   - **Scene → Display blit** (window-sized target, `t0` is an upgraded render target): decodes sRGB, applies RenoDX `ToneMapPass` (`RenoDRT` with live `Neutwo`/`Reinhard` toggle, default `Neutwo`), and encodes via `RenderIntermediatePass`.
+   - **Scene → Display blit** (window-sized target, `t0` is an upgraded render target): decodes sRGB, applies the selected tone mapper, and encodes via `RenderIntermediatePass`. `Prism` (default) calls `prism.hlsl` directly. The other tone mappers use RenoDX `ToneMapPass`, where `RenoDRT` has a live `Neutwo`/`Reinhard` toggle (default `Neutwo`).
    - **SDR draws** (ordinary textures drawn to the display buffer, or any draw to a non-square target narrower than the window that is not the Scene Buffer, such as the `960×540` UI background): clamps to SDR `[0, 1]` so UI panels do not blow out over HDR highlights.
    - **3D scene draws** (everything else, such as a `4096×4096` Scene Buffer): outputs unclamped RGB.
-4. `OnCreatePipeline` switches FFXI's high-res text pass (`0x575CF9B6`) from `ONE + ONE` additive blending to `MAX` blending on the `RGBA16F` display buffer, preventing anti-aliased glyph edges from blooming over bright transparent chat backgrounds while preserving 3D HDR behind non-text pixels. The blend is fixed when the pipeline is created, so it stays on with Preset Off, where the display buffer is still float16.
+4. `OnCreatePipeline` switches FFXI's high-res text pass (`0x575CF9B6`) from `ONE + ONE` additive blending to `MAX` blending on the `RGBA16F` display buffer, preventing anti-aliased glyph edges from blooming over bright transparent chat backgrounds while preserving 3D HDR behind non-text pixels. The blend is fixed when the pipeline is created, so it stays on with Preset Off, where the display buffer is still float16. The **Text Glow Fix** setting controls this override and the one in item 5.
 5. Battle damage numbers are drawn into the Scene Buffer before tone mapping, with `0xA468F74B` and vertex shader `0x150A0E4C`. World particles use the same pixel shader with a different vertex shader and stay unclamped. For the numbers, `addon.cpp` sets a per-draw flag, and the shader clamps them to SDR and rescales them so the display blit puts them at **UI Brightness**. `OnCreatePipeline` also switches their `SRC_ALPHA + ONE` blend to `MAX`, so they cannot add up with the scene into an HDR highlight.
 6. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged.
-7. `OnCreateSampler` upgrades mipmapped 3D samplers (`max_lod > 0`) and bilinear samplers (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit) to 16× anisotropic filtering while leaving `MAG=POINT` 2D UI samplers (`0x0`, `0x10`: map, slider brackets, logo, text) untouched. Samplers are fixed at creation, so this also stays on with Preset Off.
+7. `OnCreateSampler` upgrades two groups of samplers to anisotropic filtering at the level set by **Anisotropic Filtering** (default 16×): every mipmapped sampler (`max_lod > 0`), and every bilinear sampler (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit). Mipmapped `MAG=POINT` samplers (`0x1`) are included, so those textures are also smoothed up close. Point samplers without mips (`0x0`, `0x10`: map, slider brackets, logo, text) are untouched.
 8. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime `Output Mode` toggle.
+9. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **HDR** holds the Display Output, Tone Mapping and Color Grading sections, and **Graphics** holds the settings in item 10. A new section appears under **HDR** unless its name is added to `CATEGORIES`.
+10. **Anisotropic Filtering** and **Text Glow Fix** change state that is fixed when a sampler or pipeline is created. `DllMain` reads them once at startup, so changes apply after a game restart, and the overlay shows a notice until then. They are global: presets, Preset Off and **Reset All** do not change them. **Off** leaves the game's own sampler or blend state unmodified.
 
 ## Known Limitations
 
@@ -42,8 +44,40 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 - **Text blend override**: Any other `ONE + ONE` draw using `0x575CF9B6` also becomes `MAX`. No recorded pipeline state separates it from text.
 - **Still clamped at 1.0**: `0x607B2AA1`, `0xC20F73D9`, `0x5AA5078C`, `0x8E52541A`, `0x222C20ED`, `0x53DC6BA5` and `0xB765752A` are non-fogged `MODULATE2X` shaders that may draw UI. Each needs DevKit identification before it is replaced.
 - **Damage number and name plate brightness**: Both are still tone mapped and graded with the scene. They match UI Brightness exactly only with the `None` tone mapper and neutral grading. With `RenoDRT` Neutwo, a 1000-nit peak and default brightness, white is about 2% lower. Lower peaks and higher UI Brightness increase the difference.
-- **Damage numbers and name plates in Vanilla**: The Vanilla tone mapper keeps both at Game Brightness. The `MAX` blend for damage numbers is fixed when the pipeline is created, so it stays on in Vanilla and with Preset Off, where the additive layer can look slightly dimmer than the original.
+- **Damage numbers and name plates in Vanilla**: The Vanilla tone mapper keeps both at Game Brightness. The `MAX` blend for damage numbers is fixed when the pipeline is created, so while **Text Glow Fix** is on it also applies in Vanilla and with Preset Off, where the additive layer can look slightly dimmer than the original.
 - **Other scene text**: Melee and offensive spell damage numbers were confirmed in game to follow UI Brightness. Healing numbers were not tested. Other pop-up text may use other shaders and stay HDR. Any other draw that uses one of the two shader pairs is also limited to UI Brightness.
+- **Anisotropic Filtering reach**: UI draws that use a bilinear sampler are upgraded too. For the `4096×4096 → 3840×2160` scene blit, 4×, 8× and 16× should look the same, and only **Off** should differ.
+- **Text Glow Fix off**: This restores the original blend, not the unmodded image. The buffers are still float16, so text can pass `1.0` and glow, and damage numbers still use the replaced shader.
+- **Text Glow Fix on**: `MAX` keeps the brighter of text and background instead of adding them, so text can look slightly dimmer than the original over mid-tones.
+- **Prism and in-world text**: Prism compresses highlights earlier than `RenoDRT` Neutwo, so damage numbers and name plates end up further below UI Brightness.
+- **Prism Output Gamut**: With `Display P3` or `BT2020`, colors outside BT.709 are stored as negative values. While **Text Glow Fix** is on, the `MAX` blend clips them to BT.709 inside text areas, so very saturated colors can look slightly different there.
+
+## Prism
+
+`prism.hlsl` is an unmodified copy of [Prism](https://oopydoopy.github.io/Prism-Primary-Tool/) v1.1.1 by OopyDoopy (MIT). Do not edit it. The FFXI wiring is in `0x8C5BA69F.ps_5_1.hlsl`, `shared.h` and `addon.cpp`.
+
+### Prism looks
+
+The **HDR Look** and **Neutral** buttons below the Color Grading rows apply the web tool's curve presets to the current settings preset. **HDR Look** is the tool's "Prism Recommended". Both select `Prism`, turn **Gamma Correction** off, and set every Color Grading row that Prism uses, except **Exposure**. Brightness, **Output Mode** and gamut settings are kept.
+
+| Look | Contrast | Shadow Softness | Shadows | Other rows |
+|---|---|---|---|---|
+| HDR Look | 53.75 (shown as 54) | 28 | 36 | Neutral |
+| Neutral (default) | 50 | 50 | 50 | Neutral |
+
+- **HDR Look** and **Gamma Correction** both darken shadows, so using them together makes shadows darker than intended.
+- The web tool's recommended preset also lowers the output anchor from `0.18` to `0.175`. The addon keeps `0.18`, so mid-gray is about 3% brighter (0.04 stops).
+- **Tone Mapper** and **Gamma Correction** are hidden in `Simple`. To undo a look there, use **Reset All**, which resets the whole preset.
+
+### Tuning Prism primaries
+
+1. Install `EXRCapture.addon32` next to the game.
+2. Note your current settings, then set **Tone Mapper** to `None`, **Gamma Correction** to `Off`, **Output Mode** to `HDR10`, **Peak Brightness** to `4000` and **Game Brightness** to `80`. Set all Color Grading rows to their defaults.
+3. In the capture addon, select HDR10 PQ/BT.2020 as the source and set SDR reference white to `80`. A value of `1.0` in the EXR is then game white. Highlights are clipped at 50 times game white.
+4. Capture several scenes with bright and saturated colors. The capture includes the UI, so hide it if possible.
+5. Load the EXR files in the [web tool](https://oopydoopy.github.io/Prism-Primary-Tool/), tune the primaries, and select **Download RenoDX HLSL**.
+6. Replace `prism.hlsl` with the download and rebuild. If the new version changes `CreateResolved`, update its call in `0x8C5BA69F.ps_5_1.hlsl`. Update the version above.
+7. Restore your settings.
 
 ## Build
 
@@ -71,3 +105,22 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 11. Stand near several characters with **UI Brightness** at `100` and then `300`, and confirm their names follow the slider. Repeat over a bright sky and over a dark background, with names partly hidden behind scenery, and confirm the glyph edges and occlusion look the same as before.
 12. With names on screen, confirm that nearby world geometry and effects do not change with **UI Brightness**. Note any other in-world text or marker that does.
 13. Repeat step 11 with the `Vanilla` tone mapper, where names stay at Game Brightness, and in `SDR` output mode.
+14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics** and **Discord**. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
+15. Change a value in `Preset #1`, switch to `Preset #2`, set a different value, and switch back. Confirm each preset keeps its own value. Restart the game and confirm `Preset #1` and **Settings Mode** are restored.
+16. Select the `Off` preset. Confirm tone mapping and grading go to the vanilla look, and that every row, reset button and **Settings Mode** is locked while the preset control still works. Return to `Preset #1` and confirm its values are unchanged.
+17. Confirm a row reset, **Reset Category** and **Reset All** restore defaults, that **Reset Category** leaves hidden rows alone, that **Output Mode** and **Peak Brightness** are never reset, and that **Reset All** keeps the **Graphics** settings.
+18. Make the overlay narrow, then wide. Confirm the header controls move below the title instead of covering it, and that every row stays usable.
+19. With no saved **Graphics** values, confirm **Anisotropic Filtering** is `16x`, **Text Glow Fix** is `On`, no restart notice is shown, and the image matches the previous version.
+20. Change each **Graphics** setting. Confirm the image does not change, the restart notice appears, and it disappears when the original value is selected again. Switch presets and confirm both values stay the same.
+21. Restart with **Anisotropic Filtering** at `Off`, `4x`, `8x` and `16x`. Compare ground textures at a shallow angle, and confirm the value is kept and no notice is shown.
+22. Restart with **Text Glow Fix** at `Off`. Confirm `ReShade.log` has no `Overrode` line after interface text and damage numbers have been shown. Compare both over bright areas, and confirm damage numbers have no solid or dark boxes. Set it back to `On`, restart, and confirm both `Overrode` lines return.
+23. With no saved values, confirm **Tone Mapper** is `Prism`, **Gamma Correction** is `Off`, and applying the **Neutral** look does not change the image. Switch between `Prism` and every other tone mapper and confirm the image changes at once, with no black, flashing or wrongly colored pixels.
+24. In `Advanced`, select `Prism`. Confirm **Attenuation**, **Input Gamut**, **Output Gamut**, **Highlight Definition**, **Shadow Softness** and **Deep Shadow** appear. Confirm **RenoDRT Method**, **Scaling**, **Working Color Space**, **Hue Processor**, **Hue Correction**, **Hue Shift**, **Clamp Color Space**, **Clamp Peak**, **Blowout** and **Flare** disappear. Select `RenoDRT` and confirm the reverse.
+25. With `Prism`, move each visible Color Grading slider, including **Attenuation**, and confirm each affects the scene. Use Lilium's HDR Analysis to confirm the scene does not exceed **Peak Brightness** with each **Gamma Correction** option.
+26. With `Prism`, switch **Output Mode** to `SDR`. Confirm **Output Gamut** is disabled and the image looks correct.
+27. In `Advanced`, select `RenoDRT` and change **Blowout**. Select `Prism`, change **Attenuation**, and use **Reset Category**. Confirm **Tone Mapper** stays on `Prism` and **Attenuation** is `50`. Select `RenoDRT` and confirm **Blowout** kept its changed value. Use **Reset Category** again and confirm **Tone Mapper** returns to `Prism`.
+28. With `Prism`, repeat step 8, then select the `Off` preset and confirm the vanilla look returns.
+29. In `Advanced`, select `RenoDRT` and change **Exposure**. Below the Color Grading rows, click **HDR Look**. Confirm **Tone Mapper** is `Prism`, **Gamma Correction** is `Off`, **Contrast** is `54`, **Shadow Softness** is `28` and **Shadows** is `36`. Confirm **Exposure**, brightness, **Output Mode** and gamut settings are unchanged.
+30. Click **Neutral** and confirm those three rows are `50`. Alternate between both looks and confirm the image changes at once and only the clicked button reacts.
+31. Apply **HDR Look** in `Preset #1` and **Neutral** in `Preset #2`. Switch between them, then restart the game, and confirm each preset keeps its look.
+32. Confirm both buttons sit side by side below the Color Grading rows at equal width, also in a narrow overlay. Confirm they work in `Simple` and are disabled with the `Off` preset. Confirm **Reset All** gives the same result as **Neutral**, and also resets **Exposure**.

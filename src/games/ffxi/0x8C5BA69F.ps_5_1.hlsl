@@ -1,4 +1,5 @@
 #include "./common.hlsli"
+#include "./prism.hlsl"
 
 float4 main(
     float4 v0 : SV_POSITION,
@@ -26,7 +27,47 @@ float4 main(
     // Decode with sRGB here because RenderIntermediatePass applies RENODX_GAMMA_CORRECTION once.
     float3 input_gamma = (RENODX_TONE_MAP_TYPE == 0.f) ? saturate(r1.rgb) : max(0.f, r1.rgb);
     float3 linear_color = renodx::color::srgb::DecodeSafe(input_gamma);
-    float3 tonemapped = renodx::draw::ToneMapPass(linear_color);
+    float3 tonemapped;
+    [branch]
+    if (RENODX_TONE_MAP_TYPE == 4.f) {
+      // RenderIntermediatePass applies gamma correction after this, so correct the peak the other way first.
+      float peak = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
+      if (RENODX_GAMMA_CORRECTION != 0.f) {
+        peak = renodx::color::correct::Gamma(peak, true, (RENODX_GAMMA_CORRECTION == 1.f) ? 2.2f : 2.4f);
+      }
+
+      // Attenuation must be an argument, because CreateResolved builds the matrices from it.
+      // The arguments before the grading values repeat the defaults in prism.hlsl.
+      renodx::tonemap::prism::Config prism_config = renodx::tonemap::prism::config::CreateResolved(
+          peak,
+          0.18f,
+          0.18f,
+          PRISM_DEFAULT_INSET_LOW,
+          PRISM_DEFAULT_INSET_MID,
+          PRISM_DEFAULT_INSET_HIGH,
+          1.5f,
+          renodx::tonemap::prism::CONTRAST_FUNCTION_POW,
+          RENODX_TONE_MAP_HIGHLIGHTS,
+          RENODX_TONE_MAP_SHADOWS,
+          RENODX_TONE_MAP_CONTRAST,
+          RENODX_TONE_MAP_SATURATION,
+          RENODX_TONE_MAP_HIGHLIGHT_SATURATION,
+          RENODX_PRISM_ATTENUATION,
+          RENODX_PRISM_DEEP_SHADOW,
+          RENODX_PRISM_HIGHLIGHT_DEFINITION,
+          RENODX_PRISM_SHADOW_SOFTNESS);
+
+      // Both settings are 0 = BT709, 1 = Display P3, 2 = BT2020, in the same order as the Prism constants.
+      prism_config.input_gamut_mode = renodx::tonemap::prism::INPUT_GAMUT_BT709 + (int)RENODX_PRISM_INPUT_GAMUT;
+      prism_config.output_gamut_mode = renodx::tonemap::prism::GAMUT_TARGET_BT709;
+      if (RENODX_SWAP_CHAIN_OUTPUT_PRESET != renodx::draw::SWAP_CHAIN_OUTPUT_PRESET_SDR) {
+        prism_config.output_gamut_mode += (int)RENODX_PRISM_OUTPUT_GAMUT;
+      }
+
+      tonemapped = renodx::tonemap::prism::BT709(linear_color * RENODX_TONE_MAP_EXPOSURE, prism_config);
+    } else {
+      tonemapped = renodx::draw::ToneMapPass(linear_color);
+    }
     return float4(renodx::draw::RenderIntermediatePass(tonemapped), saturate(r1.a));
   }
 

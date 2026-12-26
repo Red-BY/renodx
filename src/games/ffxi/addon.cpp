@@ -7,7 +7,9 @@
 
 #define DEBUG_LEVEL_0
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 
 #include <deps/imgui/imgui.h>
@@ -24,6 +26,7 @@
 #include "../../utils/settings.hpp"
 #include "../../utils/state.hpp"
 #include "../../utils/swapchain.hpp"
+#include "./settings_ui.hpp"
 #include "./shared.h"
 
 namespace {
@@ -32,6 +35,7 @@ constexpr float SWAP_CHAIN_OUTPUT_PRESET_SDR = 0.f;
 constexpr float SWAP_CHAIN_OUTPUT_PRESET_HDR10 = 1.f;
 constexpr float RENO_DRT_METHOD_REINHARD = 1.f;
 constexpr float RENO_DRT_METHOD_NEUTWO = 3.f;
+constexpr float TONE_MAP_TYPE_PRISM = 4.f;
 constexpr float SCENE_BLIT_MODE_NONE = 0.f;
 constexpr float SCENE_BLIT_MODE_DISPLAY = 1.f;
 constexpr float SCENE_BLIT_MODE_SDR = 2.f;
@@ -41,6 +45,8 @@ constexpr float SCENE_TEXT_MODE_MAX = 2.f;
 constexpr uint32_t ADDITIVE_UI_TEXT_PS_HASH = 0x575CF9B6u;
 constexpr uint32_t ADDITIVE_SCENE_TEXT_PS_HASH = 0xA468F74Bu;
 constexpr uint32_t SCREEN_SPACE_VS_HASH = 0x150A0E4Cu;
+// Indexed by the Anisotropic Filtering setting. The first entry is Off.
+constexpr float ANISOTROPY_LEVELS[] = {0.f, 4.f, 8.f, 16.f};
 
 ShaderInjectData shader_injection;
 
@@ -48,6 +54,10 @@ float current_settings_mode = 0.f;
 std::atomic<uint64_t> swapchain_size = 0u;
 // Resource last blitted to the display buffer. Identifies the Scene Buffer when size alone is ambiguous.
 std::atomic<uint64_t> scene_buffer_handle = 0u;
+// Samplers and pipelines keep the state they are created with. DllMain copies both settings here once, before the
+// device exists, so changing a setting cannot mix old and new state in one session.
+float active_anisotropic_filtering = 0.f;
+float active_text_glow_fix = 0.f;
 
 // Must be the callback of every shader that reads custom_scene_text_mode, so no draw sees a stale value.
 bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
@@ -67,7 +77,7 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   for (const auto& subobject : pipeline_info->details.subobjects) {
     if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
     const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
-    // OnCreatePipeline switches the additive scene text pipeline to MAX.
+    // OnCreatePipeline switches the additive scene text pipeline to MAX when Text Glow Fix is on.
     if (blend_desc->blend_enable[0] && blend_desc->color_blend_op[0] == reshade::api::blend_op::max) {
       shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_MAX;
     }
@@ -193,6 +203,48 @@ auto* tone_map_ui_nits_setting = new renodx::utils::settings::Setting{
     .is_enabled = []() { return output_mode_setting->GetValue() != 0.f; },
 };
 
+auto* anisotropic_filtering_setting = new renodx::utils::settings::Setting{
+    .key = "AnisotropicFiltering",
+    .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+    .default_value = 3.f,
+    .label = "Anisotropic Filtering",
+    .section = "Graphics",
+    .tooltip = "Keeps distant and angled textures sharp. Higher levels are sharper.\n"
+               "Off uses the game's own texture filtering.\n"
+               "Restart the game to apply.",
+    .labels = {"Off", "4x", "8x", "16x"},
+    .is_global = true,
+};
+
+auto* text_glow_fix_setting = new renodx::utils::settings::Setting{
+    .key = "TextGlowFix",
+    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+    .default_value = 1.f,
+    .label = "Text Glow Fix",
+    .section = "Graphics",
+    .tooltip = "Stops interface text and damage numbers from glowing over bright areas.\n"
+               "Off uses the game's original blending.\n"
+               "Restart the game to apply.",
+    .is_global = true,
+};
+
+void ApplyPrismLook(float contrast, float shadow_softness, float shadows) {
+  renodx::utils::settings::UpdateSettings({
+      {"ToneMapType", TONE_MAP_TYPE_PRISM},
+      // The looks are made without gamma correction, which would darken the shadows a second time.
+      {"GammaCorrection", 0.f},
+      {"PrismAttenuation", 50.f},
+      {"ColorGradeHighlights", 50.f},
+      {"PrismHighlightDefinition", 50.f},
+      {"ColorGradeShadows", shadows},
+      {"PrismShadowSoftness", shadow_softness},
+      {"PrismDeepShadow", 0.f},
+      {"ColorGradeContrast", contrast},
+      {"ColorGradeSaturation", 50.f},
+      {"ColorGradeHighlightSaturation", 50.f},
+  });
+}
+
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "SettingsMode",
@@ -209,12 +261,12 @@ renodx::utils::settings::Settings settings = {
         .key = "ToneMapType",
         .binding = &shader_injection.tone_map_type,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 3.f,
+        .default_value = TONE_MAP_TYPE_PRISM,
         .can_reset = true,
         .label = "Tone Mapper",
         .section = "Tone Mapping",
         .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "None", "ACES", "RenoDRT"},
+        .labels = {"Vanilla", "None", "ACES", "RenoDRT", "Prism"},
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
@@ -229,6 +281,7 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Neutwo", "Reinhard"},
         .is_enabled = []() { return shader_injection.tone_map_type == 3.f; },
         .parse = [](float value) { return (value == 0.f ? RENO_DRT_METHOD_NEUTWO : RENO_DRT_METHOD_REINHARD); },
+        .is_visible = []() { return shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
     },
     tone_map_peak_nits_setting,
     tone_map_game_nits_setting,
@@ -237,7 +290,7 @@ renodx::utils::settings::Settings settings = {
         .key = "GammaCorrection",
         .binding = &shader_injection.gamma_correction,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 1.f,
+        .default_value = 0.f,
         .label = "Gamma Correction",
         .section = "Tone Mapping",
         .tooltip = "Emulates a display EOTF.",
@@ -254,7 +307,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Luminance scales colors consistently while per-channel saturates and blows out sooner",
         .labels = {"Luminance", "Per Channel"},
         .is_enabled = []() { return shader_injection.tone_map_type >= 1.f; },
-        .is_visible = []() { return current_settings_mode >= 2.f; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapWorkingColorSpace",
@@ -265,7 +318,7 @@ renodx::utils::settings::Settings settings = {
         .section = "Tone Mapping",
         .labels = {"BT709", "BT2020", "AP1"},
         .is_enabled = []() { return shader_injection.tone_map_type >= 1.f; },
-        .is_visible = []() { return current_settings_mode >= 2.f; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapHueProcessor",
@@ -277,7 +330,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Selects hue processor",
         .labels = {"OKLab", "ICtCp", "darkTable UCS"},
         .is_enabled = []() { return shader_injection.tone_map_type >= 1.f; },
-        .is_visible = []() { return current_settings_mode >= 2.f; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapHueCorrection",
@@ -290,7 +343,7 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = []() { return shader_injection.tone_map_type >= 1.f; },
         .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return current_settings_mode >= 2.f; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapHueShift",
@@ -303,7 +356,7 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = []() { return shader_injection.tone_map_type >= 1.f; },
         .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return current_settings_mode >= 1.f; },
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapClampColorSpace",
@@ -315,7 +368,7 @@ renodx::utils::settings::Settings settings = {
         .labels = {"None", "BT709", "BT2020", "AP1"},
         .is_enabled = []() { return shader_injection.tone_map_type >= 1.f; },
         .parse = [](float value) { return value - 1.f; },
-        .is_visible = []() { return current_settings_mode >= 2.f; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "ToneMapClampPeak",
@@ -327,7 +380,30 @@ renodx::utils::settings::Settings settings = {
         .labels = {"None", "BT709", "BT2020", "AP1"},
         .is_enabled = []() { return shader_injection.tone_map_type >= 1.f; },
         .parse = [](float value) { return value - 1.f; },
-        .is_visible = []() { return current_settings_mode >= 2.f; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PrismInputGamut",
+        .binding = &shader_injection.prism_input_gamut,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Input Gamut",
+        .section = "Tone Mapping",
+        .tooltip = "Limits the game's colors to this gamut before tone mapping.",
+        .labels = {"BT709", "Display P3", "BT2020"},
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PrismOutputGamut",
+        .binding = &shader_injection.prism_output_gamut,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .label = "Output Gamut",
+        .section = "Tone Mapping",
+        .tooltip = "Limits the tone mapped colors to this gamut. SDR output always uses BT709.",
+        .labels = {"BT709", "Display P3", "BT2020"},
+        .is_enabled = []() { return output_mode_setting->GetValue() != 0.f; },
+        .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeExposure",
@@ -350,6 +426,17 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "PrismHighlightDefinition",
+        .binding = &shader_injection.prism_highlight_definition,
+        .default_value = 50.f,
+        .label = "Highlight Definition",
+        .section = "Color Grading",
+        .tooltip = "Adjusts contrast within highlights.",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.02f; },
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "ColorGradeShadows",
         .binding = &shader_injection.tone_map_shadows,
         .default_value = 50.f,
@@ -358,6 +445,28 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PrismShadowSoftness",
+        .binding = &shader_injection.prism_shadow_softness,
+        .default_value = 50.f,
+        .label = "Shadow Softness",
+        .section = "Color Grading",
+        .tooltip = "Adjusts contrast within shadows. Higher values are softer.",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.02f; },
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PrismDeepShadow",
+        .binding = &shader_injection.prism_deep_shadow,
+        .default_value = 0.f,
+        .label = "Deep Shadow",
+        .section = "Color Grading",
+        .tooltip = "Darkens the deepest shadows.",
+        .max = 100.f,
+        .parse = [](float value) { return std::pow(std::clamp(value * 0.01f, 0.f, 1.f), 5.f); },
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeContrast",
@@ -390,6 +499,17 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "PrismAttenuation",
+        .binding = &shader_injection.prism_attenuation,
+        .default_value = 50.f,
+        .label = "Attenuation",
+        .section = "Color Grading",
+        .tooltip = "Controls how quickly bright colors lose saturation. Higher values fade to white sooner.",
+        .max = 100.f,
+        .parse = [](float value) { return value * 0.01f; },
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "ColorGradeBlowout",
         .binding = &shader_injection.tone_map_blowout,
         .default_value = 0.f,
@@ -398,6 +518,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Controls highlight desaturation due to overexposure.",
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
+        .is_visible = []() { return shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeFlare",
@@ -409,6 +530,46 @@ renodx::utils::settings::Settings settings = {
         .max = 100.f,
         .is_enabled = []() { return shader_injection.tone_map_type == 3.f; },
         .parse = [](float value) { return value * 0.02f; },
+        .is_visible = []() { return shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .can_reset = false,
+        .label = "HDR Look",
+        .section = "Color Grading",
+        .tooltip = "Applies the Prism author's recommended look, with more contrast and deeper shadows.\n"
+                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
+                   "Exposure and brightness settings are kept.",
+        .on_click = []() {
+          ApplyPrismLook(53.75f, 28.f, 36.f);
+          return true;
+        },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .can_reset = false,
+        .label = "Neutral",
+        .section = "Color Grading",
+        .tooltip = "Applies Prism without extra contrast or shadow changes.\n"
+                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
+                   "Exposure and brightness settings are kept.",
+        .on_click = []() {
+          ApplyPrismLook(50.f, 50.f, 50.f);
+          return true;
+        },
+    },
+    anisotropic_filtering_setting,
+    text_glow_fix_setting,
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::LABEL,
+        .can_reset = false,
+        .label = "Restart Required",
+        .section = "Graphics",
+        .labels = {"Restart the game to apply your changes."},
+        .is_visible = []() {
+          return anisotropic_filtering_setting->GetValue() != active_anisotropic_filtering
+                 || text_glow_fix_setting->GetValue() != active_text_glow_fix;
+        },
     },
 };
 
@@ -464,17 +625,19 @@ void OnPresent(reshade::api::command_queue* queue,
 }
 
 bool OnCreateSampler(reshade::api::device* device, reshade::api::sampler_desc& desc) {
-  // With dgVoodoo2 Filtering=appdriven, upgrade mipmapped 3D samplers (max_lod > 0: 0x1, 0x5,
-  // 0x15) and bilinear samplers (0x14, including the 4096x4096 -> 3840x2160 scene downsample
-  // blit) to 16x anisotropic filtering, while leaving all MAG=POINT UI samplers (0x0, 0x10:
-  // map, slider brackets, logo, text) untouched.
-  // Samplers are immutable after creation, so this also applies with Preset Off.
+  if (active_anisotropic_filtering == 0.f) return false;
+
+  // With dgVoodoo2 Filtering=appdriven, two groups of samplers become anisotropic:
+  // - Every mipmapped sampler (max_lod > 0), including 0x1, which is MAG=POINT in the original.
+  // - Every bilinear sampler (0x14), including the 4096x4096 -> 3840x2160 scene downsample blit and
+  //   any UI draw that uses one.
+  // Point samplers without mips (0x0, 0x10: map, slider brackets, logo, text) are untouched.
   const bool is_mipmapped = (desc.max_lod > 0.f);
   const bool is_bilinear = (desc.filter == reshade::api::filter_mode::min_mag_linear_mip_point);
   if (!is_mipmapped && !is_bilinear) return false;
 
   desc.filter = reshade::api::filter_mode::anisotropic;
-  desc.max_anisotropy = 16.f;
+  desc.max_anisotropy = ANISOTROPY_LEVELS[static_cast<uint32_t>(active_anisotropic_filtering)];
   return true;
 }
 
@@ -482,6 +645,8 @@ bool OnCreatePipeline(reshade::api::device* device,
                       reshade::api::pipeline_layout layout,
                       uint32_t subobject_count,
                       const reshade::api::pipeline_subobject* subobjects) {
+  if (active_text_glow_fix == 0.f) return false;
+
   uint32_t vertex_shader_hash = 0u;
   uint32_t pixel_shader_hash = 0u;
   reshade::api::blend_desc* blend_desc = nullptr;
@@ -608,6 +773,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
       break;
     case DLL_PROCESS_DETACH:
+      reshade::unregister_overlay(renodx::utils::settings::overlay_title.c_str(), ffxi_ui::OnRegisterOverlay);
       reshade::unregister_event<reshade::addon_event::create_sampler>(OnCreateSampler);
       reshade::unregister_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
@@ -616,6 +782,15 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
 
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    active_anisotropic_filtering = anisotropic_filtering_setting->GetValue();
+    active_text_glow_fix = text_glow_fix_setting->GetValue();
+
+    // settings::Use loads the config and registers the shared overlay. Show the FFXI overlay in its place.
+    const char* overlay_title = renodx::utils::settings::overlay_title.c_str();
+    reshade::unregister_overlay(overlay_title, renodx::utils::settings::OnRegisterOverlay);
+    reshade::register_overlay(overlay_title, ffxi_ui::OnRegisterOverlay);
+  }
   renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
