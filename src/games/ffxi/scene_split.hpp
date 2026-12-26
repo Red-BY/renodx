@@ -13,7 +13,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <mutex>
 #include <optional>
@@ -23,17 +25,25 @@
 
 #include "../../utils/data.hpp"
 #include "../../utils/log.hpp"
+#include "../../utils/resource.hpp"
 #include "../../utils/state.hpp"
 #include "./helper_bridge.hpp"
 
 // Splits dgVoodoo2's D3D12 command list at the final scene blit: submits what is recorded so far, reopens the same
 // list on an addon-owned allocator and restores its state. The Scene Buffer can make a round trip through the 64-bit
-// helper between the two halves.
+// helper between the two halves, together with the frame's camera and depth.
 namespace ffxi_split {
 
-constexpr uint32_t ALLOCATOR_RING_SIZE = 8u;
+constexpr uint32_t ALLOCATOR_RING_SIZE = ffxi_helper_bridge::INPUT_SLOT_COUNT;
 constexpr DWORD ALLOCATOR_WAIT_TIMEOUT_MS = 100u;
 constexpr uint32_t TIMING_LOG_INTERVAL_SPLITS = 120u;
+// dgVoodoo2 vertex shaders of 3D scene draws.
+constexpr uint32_t SCENE_VS_HASH_A = 0x89A3DD61u;
+constexpr uint32_t SCENE_VS_HASH_B = 0x4CE3AA3Bu;
+// Rows of 16 bytes in b0 of those shaders.
+constexpr uint32_t VIEW_FIRST_ROW = 23u;
+constexpr uint32_t PROJECTION_FIRST_ROW = 35u;
+constexpr uint32_t ROW_SIZE = 16u;
 
 enum SkipReason : uint32_t {
   SKIP_REASON_NO_QUEUE = 1u << 0u,
@@ -46,6 +56,12 @@ enum SkipReason : uint32_t {
   // These skip only the helper round trip.
   SKIP_REASON_UNSUPPORTED_SCENE_BUFFER = 1u << 7u,
   SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE = 1u << 8u,
+  // These skip only the depth copy.
+  SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER = 1u << 9u,
+  SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE = 1u << 10u,
+  // These skip nothing. They warn that the depth buffer may not hold the whole scene.
+  WARNING_DEPTH_BUFFER_REUSED = 1u << 11u,
+  WARNING_DEPTH_BUFFER_CLEARED_AGAIN = 1u << 12u,
 };
 
 struct ListTracking {
@@ -93,6 +109,15 @@ struct TimingWindow {
   double gpu_gap_max_ms = 0.;
 };
 
+// What the draws since the last blit or present showed.
+struct FrameInputs {
+  bool has_camera = false;
+  std::array<float, 16u> view = {};
+  std::array<float, 16u> projection = {};
+  uint64_t depth_buffer_handle = 0u;
+  uint32_t depth_clear_count = 0u;
+};
+
 struct SplitState {
   std::shared_mutex mutex;
   bool disabled = false;
@@ -109,6 +134,19 @@ struct SplitState {
   // resources without taking the mutex.
   std::atomic<uint64_t> scene_buffer_handle = 0u;
   reshade::api::resource_usage scene_buffer_usage = reshade::api::resource_usage::undefined;
+
+  FrameInputs frame_inputs;
+  // True until this frame's camera is found. Atomic so that all other draws cost one load.
+  std::atomic<bool> is_camera_wanted = false;
+  // The depth buffer last bound with the Scene Buffer. Kept between frames.
+  uint64_t depth_buffer_handle = 0u;
+  // States of all R24G8 depth buffers, or undefined when unknown. Has its own locks, taken after the mutex.
+  renodx::utils::data::ParallelFlatHashMap<uint64_t, reshade::api::resource_usage, std::shared_mutex>
+      depth_buffer_usages;
+  std::atomic<bool> is_tracking_depth = false;
+  ffxi_helper::HelperMode helper_mode = ffxi_helper::HelperMode::COPY;
+  bool has_submitted_since_present = false;
+  bool has_submitted_before_present = false;
 };
 
 static SplitState split_state;
@@ -120,6 +158,19 @@ static void DisableSession(SplitState* state, const char* operation, HRESULT res
   state->disabled = true;
   renodx::utils::log::e(std::format("ffxi_split: {} failed, HRESULT={:#010x}. Split disabled for this session.",
                                     operation, static_cast<uint32_t>(result)));
+}
+
+static void LogOnce(SplitState* state, SkipReason reason, const char* prefix, const char* message) {
+  if ((state->logged_skip_reasons & reason) != 0u) return;
+  state->logged_skip_reasons |= reason;
+  renodx::utils::log::w("ffxi_split: ", prefix, message);
+}
+
+static void ResetFrameInputs(SplitState* state) {
+  state->frame_inputs = {};
+  // Scene draws can be recognized only once the Scene Buffer is known.
+  state->is_camera_wanted.store(state->scene_buffer_handle.load(std::memory_order_relaxed) != 0u,
+                                std::memory_order_relaxed);
 }
 
 static bool WaitForFence(const SplitResources& resources, uint64_t value) {
@@ -171,6 +222,7 @@ static void ReleaseQueue(SplitState* state) {
     list.uses_helper_objects = false;
   }
   state->scene_buffer_handle = 0u;
+  ResetFrameInputs(state);
   state->device = nullptr;
   state->queue = nullptr;
   state->native_queue = nullptr;
@@ -275,10 +327,22 @@ static void OnBarrier(reshade::api::command_list* cmd_list,
                       const reshade::api::resource_usage* old_states,
                       const reshade::api::resource_usage* new_states) {
   const uint64_t scene_buffer_handle = split_state.scene_buffer_handle.load(std::memory_order_relaxed);
-  if (scene_buffer_handle == 0u) return;
+  const bool is_tracking_depth = split_state.is_tracking_depth.load(std::memory_order_relaxed);
+  if (scene_buffer_handle == 0u && !is_tracking_depth) return;
   for (uint32_t i = 0u; i < count; ++i) {
     // UAV barriers have equal states and change nothing.
-    if (resources[i].handle != scene_buffer_handle || old_states[i] == new_states[i]) continue;
+    if (resources[i].handle == 0u || old_states[i] == new_states[i]) continue;
+    if (is_tracking_depth) {
+      split_state.depth_buffer_usages.modify_if(resources[i].handle, [&](auto& entry) {
+        auto& usage = entry.second;
+        // ReShade does not tell which subresource changes. A different old state means that the planes differ.
+        const bool is_expected = (usage == reshade::api::resource_usage::undefined || usage == old_states[i]);
+        usage = (is_expected && old_states[i] != reshade::api::resource_usage::undefined
+                     ? new_states[i]
+                     : reshade::api::resource_usage::undefined);
+      });
+    }
+    if (resources[i].handle != scene_buffer_handle) continue;
     const std::unique_lock lock(split_state.mutex);
     if (split_state.scene_buffer_handle.load(std::memory_order_relaxed) != scene_buffer_handle) return;
     // Aliasing barriers have no old state, and their new state is not a real one.
@@ -288,15 +352,173 @@ static void OnBarrier(reshade::api::command_list* cmd_list,
   }
 }
 
+static void OnInitResource(reshade::api::device* device,
+                           const reshade::api::resource_desc& desc,
+                           const reshade::api::subresource_data* initial_data,
+                           reshade::api::resource_usage initial_state,
+                           reshade::api::resource resource) {
+  if (desc.type != reshade::api::resource_type::texture_2d
+      || desc.texture.format != reshade::api::format::r24_g8_typeless || desc.texture.samples != 1u
+      || device->get_api() != reshade::api::device_api::d3d12) {
+    return;
+  }
+  split_state.depth_buffer_usages.insert_or_assign(resource.handle, initial_state);
+  split_state.is_tracking_depth.store(true, std::memory_order_relaxed);
+}
+
+static void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
+  if (!split_state.is_tracking_depth.load(std::memory_order_relaxed)
+      || split_state.depth_buffer_usages.erase(resource.handle) == 0u) {
+    return;
+  }
+  const std::unique_lock lock(split_state.mutex);
+  if (split_state.depth_buffer_handle == resource.handle) {
+    split_state.depth_buffer_handle = 0u;
+  }
+  if (split_state.frame_inputs.depth_buffer_handle == resource.handle) {
+    split_state.frame_inputs.depth_buffer_handle = 0u;
+  }
+}
+
+static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_list,
+                                               uint32_t count,
+                                               const reshade::api::resource_view* rtvs,
+                                               reshade::api::resource_view dsv) {
+  const uint64_t scene_buffer_handle = split_state.scene_buffer_handle.load(std::memory_order_relaxed);
+  if (scene_buffer_handle == 0u || count == 0u || rtvs[0].handle == 0u || dsv.handle == 0u) return;
+  auto* device = cmd_list->get_device();
+  const auto depth_buffer = renodx::utils::resource::GetResourceFromView(device, dsv);
+  if (depth_buffer.handle == 0u) return;
+  const auto target = renodx::utils::resource::GetResourceFromView(device, rtvs[0]);
+
+  const std::unique_lock lock(split_state.mutex);
+  if (target.handle == scene_buffer_handle) {
+    split_state.frame_inputs.depth_buffer_handle = depth_buffer.handle;
+    if (split_state.depth_buffer_handle != depth_buffer.handle) {
+      split_state.depth_buffer_handle = depth_buffer.handle;
+      // A buffer that was created before tracking started is unknown until its next barrier.
+      split_state.depth_buffer_usages.try_emplace(depth_buffer.handle, reshade::api::resource_usage::undefined);
+      split_state.is_tracking_depth.store(true, std::memory_order_relaxed);
+    }
+  } else if (split_state.depth_buffer_handle == depth_buffer.handle) {
+    LogOnce(&split_state, WARNING_DEPTH_BUFFER_REUSED, "",
+            "The scene depth buffer is also used with another render target.");
+  }
+}
+
+static bool OnClearDepthStencilView(reshade::api::command_list* cmd_list,
+                                    reshade::api::resource_view dsv,
+                                    const float* depth,
+                                    const uint8_t* stencil,
+                                    uint32_t rect_count,
+                                    const reshade::api::rect* rects) {
+  if (split_state.scene_buffer_handle.load(std::memory_order_relaxed) == 0u || depth == nullptr) return false;
+  const auto depth_buffer = renodx::utils::resource::GetResourceFromView(cmd_list->get_device(), dsv);
+  const std::unique_lock lock(split_state.mutex);
+  if (depth_buffer.handle == 0u || split_state.depth_buffer_handle != depth_buffer.handle) return false;
+  ++split_state.frame_inputs.depth_clear_count;
+  if (split_state.frame_inputs.depth_clear_count > 1u) {
+    LogOnce(&split_state, WARNING_DEPTH_BUFFER_CLEARED_AGAIN, "",
+            "The scene depth buffer is cleared more than once per frame.");
+  }
+  return false;
+}
+
+// Reads the camera from the first scene draw that has a complete one.
+static void CaptureCamera(reshade::api::command_list* cmd_list) {
+  if (!split_state.is_camera_wanted.load(std::memory_order_relaxed)) return;
+  const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
+      cmd_list, reshade::api::pipeline_stage::vertex_shader);
+  if (vertex_shader_hash != SCENE_VS_HASH_A && vertex_shader_hash != SCENE_VS_HASH_B) return;
+  const auto target = renodx::utils::resource::GetResourceFromView(
+      cmd_list->get_device(), renodx::utils::state::GetRenderTarget(cmd_list, 0u));
+  if (target.handle == 0u || target.handle != split_state.scene_buffer_handle.load(std::memory_order_relaxed)) return;
+
+  const auto constants = renodx::utils::state::CopyBoundConstantBuffer(
+      cmd_list, reshade::api::shader_stage::vertex, 0u, 0u);
+  constexpr uint32_t MATRIX_SIZE = 4u * ROW_SIZE;
+  constexpr uint64_t VIEW_OFFSET = VIEW_FIRST_ROW * ROW_SIZE;
+  constexpr uint64_t PROJECTION_OFFSET = PROJECTION_FIRST_ROW * ROW_SIZE;
+  constexpr uint64_t CONSTANTS_END = PROJECTION_OFFSET + MATRIX_SIZE;
+  if (!constants.has_value() || constants->buffer.handle == 0u || constants->size < CONSTANTS_END) return;
+  auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(constants->buffer.handle));
+  const uint64_t buffer_size = buffer->GetDesc().Width;
+  if (constants->offset > buffer_size || buffer_size - constants->offset < CONSTANTS_END) return;
+  D3D12_HEAP_PROPERTIES heap = {};
+  if (FAILED(buffer->GetHeapProperties(&heap, nullptr))) return;
+  const bool is_cpu_visible = heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK
+                              || (heap.Type == D3D12_HEAP_TYPE_CUSTOM
+                                  && (heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+                                      || heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK));
+  if (!is_cpu_visible) return;
+
+  const D3D12_RANGE read_range = {
+      .Begin = static_cast<SIZE_T>(constants->offset + VIEW_OFFSET),
+      .End = static_cast<SIZE_T>(constants->offset + CONSTANTS_END),
+  };
+  void* data = nullptr;
+  if (FAILED(buffer->Map(0u, &read_range, &data))) return;
+  const auto* bytes = static_cast<const uint8_t*>(data) + constants->offset;
+  std::array<float, 16u> view = {};
+  std::array<float, 16u> projection = {};
+  std::memcpy(view.data(), bytes + VIEW_OFFSET, MATRIX_SIZE);
+  std::memcpy(projection.data(), bytes + PROJECTION_OFFSET, MATRIX_SIZE);
+  const D3D12_RANGE written_range = {};
+  buffer->Unmap(0u, &written_range);
+
+  const auto is_finite = [](float value) { return std::isfinite(value); };
+  const bool is_valid = std::ranges::all_of(view, is_finite) && std::ranges::all_of(projection, is_finite)
+                        && std::abs(projection[0]) > 1e-4f && std::abs(projection[5]) > 1e-4f
+                        && std::abs(projection[14] + 1.f) < 1e-3f && std::abs(projection[11] + 0.1f) < 1e-3f
+                        && std::abs(view[15] - 1.f) < 1e-3f
+                        && std::abs(view[12]) + std::abs(view[13]) + std::abs(view[14]) < 1e-3f;
+  // Many scene draws use a view without translation. Only the main camera's view can be used.
+  const bool has_translation = (view[3] * view[3]) + (view[7] * view[7]) + (view[11] * view[11]) > 1e-6f;
+  // A later draw can still have the camera.
+  if (!is_valid || !has_translation) return;
+
+  const std::unique_lock lock(split_state.mutex);
+  // Another list can have found it, or the round trip can have stopped.
+  if (!split_state.is_camera_wanted.load(std::memory_order_relaxed)) return;
+  split_state.is_camera_wanted.store(false, std::memory_order_relaxed);
+  split_state.frame_inputs.has_camera = true;
+  split_state.frame_inputs.view = view;
+  split_state.frame_inputs.projection = projection;
+}
+
+static bool OnDraw(reshade::api::command_list* cmd_list,
+                   uint32_t vertex_count,
+                   uint32_t instance_count,
+                   uint32_t first_vertex,
+                   uint32_t first_instance) {
+  CaptureCamera(cmd_list);
+  return false;
+}
+
+static bool OnDrawIndexed(reshade::api::command_list* cmd_list,
+                          uint32_t index_count,
+                          uint32_t instance_count,
+                          uint32_t first_index,
+                          int32_t vertex_offset,
+                          uint32_t first_instance) {
+  CaptureCamera(cmd_list);
+  return false;
+}
+
 // Call on every present. Stops the helper when the round trip is off, and releases its objects once the GPU is done.
 static void UpdateHelperRoundTrip(bool is_enabled) {
   const std::unique_lock lock(split_state.mutex);
   if (!is_enabled) {
     split_state.scene_buffer_handle.store(0u, std::memory_order_relaxed);
     split_state.logged_skip_reasons &=
-        ~(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER | SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE);
+        ~(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER | SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE
+          | SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER | SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE
+          | WARNING_DEPTH_BUFFER_REUSED | WARNING_DEPTH_BUFFER_CLEARED_AGAIN);
     ffxi_helper_bridge::Stop(ffxi_helper_bridge::SessionStatus::STOPPED);
   }
+  ResetFrameInputs(&split_state);
+  split_state.has_submitted_before_present = split_state.has_submitted_since_present;
+  split_state.has_submitted_since_present = false;
 
   auto* session = ffxi_helper_bridge::bridge_state.session;
   // After a split failure, only ReleaseQueue can tell when the GPU is done.
@@ -316,7 +538,9 @@ static void UpdateHelperRoundTrip(bool is_enabled) {
 
 // Call before the blit draw. Returns true when the list was split and its state restored.
 // scene_buffer is null when the helper round trip is off.
-static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list, reshade::api::resource scene_buffer) {
+static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
+                                reshade::api::resource scene_buffer,
+                                ffxi_helper::HelperMode mode) {
   auto* device = cmd_list->get_device();
   if (device->get_api() != reshade::api::device_api::d3d12) return false;
 
@@ -325,10 +549,7 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list, reshade::a
 
   const auto skip_frame = [](SkipReason reason, const char* message) {
     ++split_state.timing.skips;
-    if ((split_state.logged_skip_reasons & reason) == 0u) {
-      split_state.logged_skip_reasons |= reason;
-      renodx::utils::log::w("ffxi_split: Skipped: ", message);
-    }
+    LogOnce(&split_state, reason, "Skipped: ", message);
     return false;
   };
 
@@ -367,8 +588,8 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list, reshade::a
     return skip_frame(SKIP_REASON_NO_LAYOUT, "no graphics root signature is known.");
   }
 
+  auto* native_device = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(device->get_native()));
   if (split_state.resources == nullptr) {
-    auto* native_device = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(device->get_native()));
     split_state.resources = new SplitResources();
     auto& resources = *split_state.resources;
 
@@ -457,40 +678,79 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list, reshade::a
   auto scene_buffer_state = D3D12_RESOURCE_STATE_COMMON;
   bool use_helper = false;
   if (native_scene_buffer != nullptr) {
-    const auto skip_round_trip = [](SkipReason reason, const char* message) {
-      if ((split_state.logged_skip_reasons & reason) != 0u) return;
-      split_state.logged_skip_reasons |= reason;
-      renodx::utils::log::w("ffxi_split: Helper round trip skipped: ", message);
-    };
     const D3D12_RESOURCE_DESC desc = native_scene_buffer->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1u || desc.MipLevels != 1u
         || desc.SampleDesc.Count != 1u || desc.Format < DXGI_FORMAT_R16G16B16A16_TYPELESS
         || desc.Format > DXGI_FORMAT_R16G16B16A16_SINT) {
-      skip_round_trip(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER,
-                      "the Scene Buffer is not a single-sample R16G16B16A16 texture with one mip.");
+      LogOnce(&split_state, SKIP_REASON_UNSUPPORTED_SCENE_BUFFER, "Helper round trip skipped: ",
+              "the Scene Buffer is not a single-sample R16G16B16A16 texture with one mip.");
     } else if (split_state.scene_buffer_handle.load(std::memory_order_relaxed) != scene_buffer.handle) {
       // Its state is known from its next barrier on.
       split_state.scene_buffer_usage = reshade::api::resource_usage::undefined;
       split_state.scene_buffer_handle.store(scene_buffer.handle, std::memory_order_relaxed);
     } else if ((split_state.scene_buffer_usage & reshade::api::resource_usage::shader_resource_pixel) == 0u) {
       // The blit is about to sample the Scene Buffer, so any other state means that the tracking missed something.
-      skip_round_trip(SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE, "the Scene Buffer state is unknown.");
+      LogOnce(&split_state, SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE, "Helper round trip skipped: ",
+              "the Scene Buffer state is unknown.");
     } else {
       // ReShade usages that include shader_resource_pixel have the same values as the D3D12 states.
       scene_buffer_state = static_cast<D3D12_RESOURCE_STATES>(split_state.scene_buffer_usage);
-      use_helper = ffxi_helper_bridge::PrepareFrame(
-          reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(device->get_native())),
-          static_cast<uint32_t>(desc.Width), desc.Height);
+      use_helper = ffxi_helper_bridge::PrepareFrame(native_device, static_cast<uint32_t>(desc.Width), desc.Height);
     }
   }
 
+  ffxi_helper::FrameMessage frame = {.mode = static_cast<uint32_t>(mode)};
+  ID3D12Resource* native_depth_buffer = nullptr;
+  auto depth_buffer_state = D3D12_RESOURCE_STATE_COMMON;
+  if (use_helper) {
+    if (!split_state.has_submitted_before_present || split_state.helper_mode != mode) {
+      frame.flags |= ffxi_helper::FRAME_FLAG_RESET_HISTORY;
+    }
+    const auto& inputs = split_state.frame_inputs;
+    if (inputs.has_camera) {
+      frame.flags |= ffxi_helper::FRAME_FLAG_HAS_CAMERA;
+      std::ranges::copy(inputs.view, frame.view);
+      std::ranges::copy(inputs.projection, frame.projection);
+    }
+    if (inputs.depth_buffer_handle != 0u) {
+      auto* depth_buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(inputs.depth_buffer_handle));
+      const D3D12_RESOURCE_DESC scene_desc = native_scene_buffer->GetDesc();
+      const D3D12_RESOURCE_DESC desc = depth_buffer->GetDesc();
+      auto usage = reshade::api::resource_usage::undefined;
+      split_state.depth_buffer_usages.if_contains(inputs.depth_buffer_handle,
+                                                  [&usage](const auto& entry) { usage = entry.second; });
+      if (desc.Format != DXGI_FORMAT_R24G8_TYPELESS || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
+          || desc.SampleDesc.Count != 1u || desc.Width != scene_desc.Width || desc.Height != scene_desc.Height) {
+        LogOnce(&split_state, SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER, "Scene depth skipped: ",
+                "the depth buffer is not a readable single-sample R24G8 texture with the size of the Scene Buffer.");
+      } else if (usage == reshade::api::resource_usage::undefined) {
+        LogOnce(&split_state, SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE, "Scene depth skipped: ",
+                "the depth buffer state is unknown.");
+      } else {
+        // Same mapping as ReShade's convert_usage_to_resource_states. general has no D3D12 state bits.
+        auto state_bits = static_cast<uint32_t>(usage) & 0xFFFFFFFu;
+        if (usage == reshade::api::resource_usage::depth_stencil) {
+          state_bits = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        } else if ((usage & reshade::api::resource_usage::depth_stencil)
+                   == reshade::api::resource_usage::depth_stencil) {
+          state_bits &= ~static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        }
+        native_depth_buffer = depth_buffer;
+        depth_buffer_state = static_cast<D3D12_RESOURCE_STATES>(state_bits);
+        frame.flags |= ffxi_helper::FRAME_FLAG_HAS_DEPTH;
+      }
+    }
+  }
+  ResetFrameInputs(&split_state);
+
   const auto cpu_start = std::chrono::steady_clock::now();
   auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
-  if (use_helper) {
-    ffxi_helper_bridge::RecordInput(native_list, native_scene_buffer, scene_buffer_state);
-  }
   if (resources.timestamp_heap != nullptr) {
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp);
+  }
+  if (use_helper) {
+    ffxi_helper_bridge::RecordInput(native_device, native_list, native_scene_buffer, scene_buffer_state,
+                                    native_depth_buffer, depth_buffer_state, slot_index);
   }
   result = native_list->Close();
   if (FAILED(result)) {
@@ -503,7 +763,9 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list, reshade::a
   split_state.native_queue->ExecuteCommandLists(1u, submitted_lists);
   // A second split before a reset has just submitted the work recorded on the previous slot.
   RetireActiveSlot(&split_state, &list);
-  const bool is_frame_submitted = use_helper && ffxi_helper_bridge::SubmitFrame(split_state.native_queue);
+  const bool is_frame_submitted = use_helper && ffxi_helper_bridge::SubmitFrame(split_state.native_queue, frame);
+  split_state.has_submitted_since_present = is_frame_submitted;
+  split_state.helper_mode = mode;
 
   result = native_list->Reset(slot.allocator.Get(), nullptr);
   if (FAILED(result)) {
@@ -565,6 +827,16 @@ static void Use(DWORD fdw_reason) {
       reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
       reshade::register_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
       reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
+      // On only when the split setting was on at launch.
+      if (renodx::utils::state::use_snapshot) {
+        reshade::register_event<reshade::addon_event::init_resource>(OnInitResource);
+        reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+        reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+            OnBindRenderTargetsAndDepthStencil);
+        reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
+        reshade::register_event<reshade::addon_event::draw>(OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
+      }
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_command_queue>(OnInitCommandQueue);
@@ -578,6 +850,15 @@ static void Use(DWORD fdw_reason) {
       reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
       reshade::unregister_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
       reshade::unregister_event<reshade::addon_event::barrier>(OnBarrier);
+      if (renodx::utils::state::use_snapshot) {
+        reshade::unregister_event<reshade::addon_event::init_resource>(OnInitResource);
+        reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
+            OnBindRenderTargetsAndDepthStencil);
+        reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
+        reshade::unregister_event<reshade::addon_event::draw>(OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
+      }
       break;
   }
 }

@@ -113,6 +113,26 @@ auto* helper_round_trip_setting = new renodx::utils::settings::Setting{
     .is_visible = []() { return current_settings_mode >= 2.f; },
 };
 
+auto* helper_mode_setting = new renodx::utils::settings::Setting{
+    .key = "DevHelperMode",
+    .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+    .default_value = 0.f,
+    .can_reset = false,
+    .label = "[Dev] Helper Mode",
+    .section = "Graphics",
+    .tooltip = "Developer test. Selects what the helper returns.\n"
+               "Copy returns the 3D scene unchanged.\n"
+               "Depth Debug shows the scene depth. The farthest depth is magenta.\n"
+               "Motion Debug shows camera motion. The color is the direction and the brightness is the speed.\n"
+               "Needs [Dev] Helper Round Trip.",
+    .labels = {"Copy", "Depth Debug", "Motion Debug"},
+    .is_enabled = []() {
+      return split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f;
+    },
+    .is_global = true,
+    .is_visible = []() { return current_settings_mode >= 2.f; },
+};
+
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntryCallback(0x8C5BA69F, [](reshade::api::command_list* cmd_list) {
       shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_NONE;
@@ -164,7 +184,9 @@ renodx::mods::shader::CustomShaders custom_shaders = {
           if (source.handle != 0u && split_scene_command_list_setting->GetValue() != 0.f) {
             // An unknown source may no longer exist, so only a known one is passed on.
             const bool use_helper = is_source_upgraded && helper_round_trip_setting->GetValue() != 0.f;
-            ffxi_split::TrySplitAtSceneBlit(cmd_list, (use_helper ? source : reshade::api::resource{0u}));
+            const auto helper_mode = static_cast<ffxi_helper::HelperMode>(
+                static_cast<uint32_t>(helper_mode_setting->GetValue()));
+            ffxi_split::TrySplitAtSceneBlit(cmd_list, (use_helper ? source : reshade::api::resource{0u}), helper_mode);
           }
         } else if (!is_scene_buffer && !is_source_upgraded) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
@@ -600,6 +622,7 @@ renodx::utils::settings::Settings settings = {
     text_glow_fix_setting,
     split_scene_command_list_setting,
     helper_round_trip_setting,
+    helper_mode_setting,
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::LABEL,
         .can_reset = false,

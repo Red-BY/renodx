@@ -20,7 +20,10 @@
 #include <shared_mutex>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
+
+#include <embed/depth_copy.h>
 
 #include "../../utils/log.hpp"
 #include "./helper/protocol.h"
@@ -39,9 +42,11 @@ constexpr DWORD EXIT_TIMEOUT_MS = 1500u;
 constexpr uint32_t MAX_TERMINATE_WAITS = 8u;
 // Longer than a stopping watchdog can take: EXIT_TIMEOUT_MS + (MAX_TERMINATE_WAITS * WATCHDOG_INTERVAL_MS).
 constexpr DWORD WATCHDOG_JOIN_TIMEOUT_MS = 5000u;
-constexpr DWORD PIPE_SIZE = 4096u;
-// Far below what the pipe holds, so that writing a frame value never blocks while Session::mutex is held.
+constexpr DWORD PIPE_SIZE = 16384u;
+// Far below what the pipe holds, so that writing a frame message never blocks while Session::mutex is held.
 constexpr uint64_t MAX_PENDING_FRAMES = 64u;
+// The caller passes a slot to RecordInput only after the GPU finished the last frame that used it.
+constexpr uint32_t INPUT_SLOT_COUNT = 8u;
 
 enum class SessionStatus : uint8_t {
   STOPPED,
@@ -60,6 +65,7 @@ struct Session {
   uint32_t height = 0u;
   Microsoft::WRL::ComPtr<ID3D12Resource> input_texture;
   Microsoft::WRL::ComPtr<ID3D12Resource> output_texture;
+  Microsoft::WRL::ComPtr<ID3D12Resource> depth_texture;
   Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
   Microsoft::WRL::ComPtr<ID3D12Fence> output_fence;
   UniqueHandle process;
@@ -71,6 +77,10 @@ struct Session {
   // Not used by the watchdog.
   UniqueHandle watchdog;
   UniqueHandle pipe;
+  Microsoft::WRL::ComPtr<ID3D12RootSignature> depth_copy_root_signature;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> depth_copy_pipeline;
+  // A depth SRV and a shared depth UAV for each input slot.
+  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> depth_copy_heap;
   std::chrono::steady_clock::time_point start_time;
   bool stopping = false;
   std::optional<uint64_t> release_fence_value;
@@ -199,7 +209,9 @@ static bool PrepareFrame(ID3D12Device* device, uint32_t width, uint32_t height) 
     if (bridge_state.status == SessionStatus::READY) return true;
 
     const auto elapsed = std::chrono::steady_clock::now() - session->start_time;
-    if (session->output_fence->GetCompletedValue() == ffxi_helper::READY_FENCE_VALUE) {
+    const uint64_t completed_value = session->output_fence->GetCompletedValue();
+    if (completed_value == ffxi_helper::READY_FENCE_VALUE
+        || completed_value == ffxi_helper::READY_DLAA_FENCE_VALUE) {
       bridge_state.status = SessionStatus::READY;
       renodx::utils::log::i(std::format("ffxi_helper: Ready after {:.0f}ms, {}x{}.",
                                         std::chrono::duration<double, std::milli>(elapsed).count(), width, height));
@@ -262,12 +274,37 @@ static bool PrepareFrame(ID3D12Device* device, uint32_t width, uint32_t height) 
         &default_heap, D3D12_HEAP_FLAG_SHARED, &texture_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(&session->output_texture));
   }
+  if (SUCCEEDED(result)) {
+    texture_desc.Format = DXGI_FORMAT_R32_FLOAT;
+    result = device->CreateCommittedResource(
+        &default_heap, D3D12_HEAP_FLAG_SHARED, &texture_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(&session->depth_texture));
+  }
   if (FAILED(result)) return fail("Shared texture creation", result);
   result = device->CreateFence(0u, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&session->input_fence));
   if (SUCCEEDED(result)) {
     result = device->CreateFence(0u, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&session->output_fence));
   }
   if (FAILED(result)) return fail("Shared fence creation", result);
+
+  result = device->CreateRootSignature(0u, __depth_copy.data(), __depth_copy.size(),
+                                       IID_PPV_ARGS(&session->depth_copy_root_signature));
+  if (SUCCEEDED(result)) {
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {
+        .pRootSignature = session->depth_copy_root_signature.Get(),
+        .CS = {.pShaderBytecode = __depth_copy.data(), .BytecodeLength = __depth_copy.size()},
+    };
+    result = device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(&session->depth_copy_pipeline));
+  }
+  if (SUCCEEDED(result)) {
+    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {
+        .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        .NumDescriptors = INPUT_SLOT_COUNT * 2u,
+        .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    };
+    result = device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&session->depth_copy_heap));
+  }
+  if (FAILED(result)) return fail("Depth copy pipeline creation", result);
 
   session->stop_event.Attach(CreateEventW(nullptr, TRUE, FALSE, nullptr));
   if (!session->stop_event.IsValid()) return fail_win32("Event creation");
@@ -343,6 +380,9 @@ static bool PrepareFrame(ID3D12Device* device, uint32_t width, uint32_t height) 
     result = share_with_helper(session->output_texture.Get(), &init.output_texture);
   }
   if (SUCCEEDED(result)) {
+    result = share_with_helper(session->depth_texture.Get(), &init.depth_texture);
+  }
+  if (SUCCEEDED(result)) {
     result = share_with_helper(session->input_fence.Get(), &init.input_fence);
   }
   if (SUCCEEDED(result)) {
@@ -379,8 +419,15 @@ static D3D12_RESOURCE_BARRIER MakeTransition(ID3D12Resource* resource,
   };
 }
 
-// Leaves the Scene Buffer in COPY_SOURCE until RecordOutput.
-static void RecordInput(ID3D12GraphicsCommandList* list, ID3D12Resource* scene_buffer, D3D12_RESOURCE_STATES state) {
+// Leaves the Scene Buffer in COPY_SOURCE until RecordOutput. depth_buffer is null, or an R24G8_TYPELESS texture with the
+// size of the Scene Buffer whose depth plane is in depth_state. Changes the list's compute state and descriptor heaps.
+static void RecordInput(ID3D12Device* device,
+                        ID3D12GraphicsCommandList* list,
+                        ID3D12Resource* scene_buffer,
+                        D3D12_RESOURCE_STATES state,
+                        ID3D12Resource* depth_buffer,
+                        D3D12_RESOURCE_STATES depth_state,
+                        uint32_t slot_index) {
   auto* input_texture = bridge_state.session->input_texture.Get();
   const std::array<D3D12_RESOURCE_BARRIER, 2u> barriers = {
       MakeTransition(input_texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -391,10 +438,60 @@ static void RecordInput(ID3D12GraphicsCommandList* list, ID3D12Resource* scene_b
   const auto input_barrier =
       MakeTransition(input_texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
   list->ResourceBarrier(1u, &input_barrier);
+  if (depth_buffer == nullptr) return;
+
+  const auto* session = bridge_state.session;
+  const uint32_t descriptor_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  const uint32_t first_descriptor = slot_index * 2u;
+  auto cpu_handle = session->depth_copy_heap->GetCPUDescriptorHandleForHeapStart();
+  cpu_handle.ptr += static_cast<SIZE_T>(first_descriptor) * descriptor_size;
+  const D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {
+      .Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+      .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+      .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+      .Texture2D = {.MipLevels = 1u},
+  };
+  device->CreateShaderResourceView(depth_buffer, &srv_desc, cpu_handle);
+  cpu_handle.ptr += descriptor_size;
+  const D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {
+      .Format = DXGI_FORMAT_R32_FLOAT,
+      .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
+  };
+  device->CreateUnorderedAccessView(session->depth_texture.Get(), nullptr, &uav_desc, cpu_handle);
+
+  std::array<D3D12_RESOURCE_BARRIER, 2u> depth_barriers = {
+      MakeTransition(session->depth_texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+      MakeTransition(depth_buffer, depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+  };
+  // The depth plane only. The stencil plane stays in the game's state.
+  depth_barriers[1].Transition.Subresource = 0u;
+  // The depth buffer needs no transition when compute shaders can already read it.
+  const bool is_depth_readable = (depth_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) != 0;
+  const UINT depth_barrier_count = (is_depth_readable ? 1u : 2u);
+  list->ResourceBarrier(depth_barrier_count, depth_barriers.data());
+
+  ID3D12DescriptorHeap* const heaps[] = {session->depth_copy_heap.Get()};
+  list->SetDescriptorHeaps(1u, heaps);
+  list->SetComputeRootSignature(session->depth_copy_root_signature.Get());
+  list->SetPipelineState(session->depth_copy_pipeline.Get());
+  const std::array<uint32_t, 2u> size = {session->width, session->height};
+  list->SetComputeRoot32BitConstants(0u, static_cast<UINT>(size.size()), size.data(), 0u);
+  auto gpu_handle = session->depth_copy_heap->GetGPUDescriptorHandleForHeapStart();
+  gpu_handle.ptr += static_cast<UINT64>(first_descriptor) * descriptor_size;
+  list->SetComputeRootDescriptorTable(1u, gpu_handle);
+  gpu_handle.ptr += descriptor_size;
+  list->SetComputeRootDescriptorTable(2u, gpu_handle);
+  list->Dispatch((session->width + 7u) / 8u, (session->height + 7u) / 8u, 1u);
+
+  for (auto& barrier : depth_barriers) {
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+  }
+  list->ResourceBarrier(depth_barrier_count, depth_barriers.data());
 }
 
-// Call after submitting the list with the input copy. Returns false when the output must not be used.
-static bool SubmitFrame(ID3D12CommandQueue* queue) {
+// Call after submitting the list with the input copy. Fills in the frame value. Returns false when the output must not
+// be used.
+static bool SubmitFrame(ID3D12CommandQueue* queue, const ffxi_helper::FrameMessage& frame) {
   auto* session = bridge_state.session;
   // Held until the wait is queued: either this sees that the helper died, or the watchdog's signal comes later and
   // releases the wait.
@@ -404,8 +501,10 @@ static bool SubmitFrame(ID3D12CommandQueue* queue) {
   const uint64_t frame_value = session->last_frame_value + 1u;
   if (frame_value - completed_value > MAX_PENDING_FRAMES) return false;
   if (FAILED(queue->Signal(session->input_fence.Get(), frame_value))) return false;
+  ffxi_helper::FrameMessage message = frame;
+  message.frame_value = frame_value;
   DWORD written_size = 0u;
-  if (WriteFile(session->pipe.Get(), &frame_value, sizeof(frame_value), &written_size, nullptr) == 0) {
+  if (WriteFile(session->pipe.Get(), &message, sizeof(message), &written_size, nullptr) == 0) {
     // Makes the watchdog report the failure if the process still exists.
     TerminateProcess(session->process.Get(), 1u);
     return false;

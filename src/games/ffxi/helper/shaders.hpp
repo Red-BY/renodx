@@ -1,0 +1,75 @@
+/*
+ * Copyright (C) 2026 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+// HLSL cs_5_1 sources, compiled when the helper starts. All of them use the same root signature: b0, t0 and u0.
+namespace ffxi_helper {
+
+constexpr char MOTION_VECTORS_CS[] = R"(
+cbuffer Constants : register(b0) {
+  // Current clip space to previous clip space, for column vectors.
+  row_major float4x4 reproj;
+  float2 size;
+  float2 jitter;
+};
+Texture2D<float> depth_texture : register(t0);
+RWTexture2D<float2> motion_texture : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  const float2 current_pixel = float2(id.xy) + 0.5f - jitter;
+  const float2 current_uv = current_pixel / size;
+  const float4 current_clip = float4(2.f * current_uv.x - 1.f, 1.f - 2.f * current_uv.y,
+                                     depth_texture.Load(int3(id.xy, 0)), 1.f);
+  const float4 previous_clip = mul(reproj, current_clip);
+  float2 motion;
+  if (previous_clip.w <= 1e-6f) {
+    motion = 0.f;
+  } else {
+    const float2 previous_ndc = previous_clip.xy / previous_clip.w;
+    motion = float2(0.5f * previous_ndc.x + 0.5f, 0.5f - 0.5f * previous_ndc.y) * size - current_pixel;
+  }
+  motion_texture[id.xy] = motion;
+}
+)";
+
+constexpr char DEBUG_DEPTH_CS[] = R"(
+Texture2D<float> depth_texture : register(t0);
+RWTexture2D<float4> output_texture : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  const float depth = depth_texture.Load(int3(id.xy, 0));
+  // Magenta marks the far plane.
+  output_texture[id.xy] = (depth >= 0.999999f
+                               ? float4(1.f, 0.f, 1.f, 1.f)
+                               : float4(saturate(1.f - (1.f - depth) * 200.f).xxx, 1.f));
+}
+)";
+
+constexpr char DEBUG_MOTION_CS[] = R"(
+Texture2D<float2> motion_texture : register(t0);
+RWTexture2D<float4> output_texture : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  const float2 motion = motion_texture.Load(int3(id.xy, 0));
+  if (!all(isfinite(motion))) {
+    output_texture[id.xy] = 1.f;
+    return;
+  }
+  float3 color = 0.1f;
+  // atan2(0, 0) is undefined.
+  if (any(motion != 0.f)) {
+    const float hue = frac(atan2(motion.y, motion.x) / (2.f * 3.14159265f));
+    const float3 hue_color = saturate(abs(frac(hue + float3(0.f, 2.f / 3.f, 1.f / 3.f)) * 6.f - 3.f) - 1.f);
+    color = lerp(color, hue_color, saturate(log2(1.f + length(motion)) / log2(65.f)));
+  }
+  output_texture[id.xy] = float4(color, 1.f);
+}
+)";
+
+}  // namespace ffxi_helper

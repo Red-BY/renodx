@@ -14,6 +14,6 @@ endif()
 add_executable(renodx-ffxi-helper WIN32 main.cpp)
 target_compile_definitions(renodx-ffxi-helper PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(renodx-ffxi-helper PRIVATE /W3 /utf-8 /EHsc)
-target_link_libraries(renodx-ffxi-helper PRIVATE d3d12 dxgi)
+target_link_libraries(renodx-ffxi-helper PRIVATE d3d12 d3dcompiler dxgi)
 # The game folder holds a 32-bit dxgi.dll (ReShade), so load imported DLLs from System32 only.
 target_link_options(renodx-ffxi-helper PRIVATE /DEPENDENTLOADFLAG:0x800)

@@ -9,16 +9,31 @@
 #include <cstdint>
 
 // Shared by the 32-bit addon and the 64-bit helper. The addon writes one InitMessage to the helper's standard input,
-// then one uint64_t fence value per frame. Closing the pipe asks the helper to exit.
+// then one FrameMessage per frame. Closing the pipe asks the helper to exit.
 namespace ffxi_helper {
 
-constexpr uint32_t PROTOCOL_VERSION = 1u;
+constexpr uint32_t PROTOCOL_VERSION = 2u;
 constexpr wchar_t EXECUTABLE_NAME[] = L"renodx-ffxi-helper.exe";
 constexpr wchar_t LOG_NAME[] = L"renodx-ffxi-helper.log";
 
-// The helper signals the output fence to this value when it can accept frames.
+// The helper signals the output fence to one of these values when it can accept frames.
 constexpr uint64_t READY_FENCE_VALUE = 1u;
-constexpr uint64_t FIRST_FRAME_FENCE_VALUE = 2u;
+constexpr uint64_t READY_DLAA_FENCE_VALUE = 2u;
+constexpr uint64_t FIRST_FRAME_FENCE_VALUE = 3u;
+
+enum class HelperMode : uint32_t {
+  COPY = 0u,
+  DEBUG_DEPTH = 1u,
+  DEBUG_MOTION = 2u,
+  DLAA = 3u,
+};
+
+enum FrameFlags : uint32_t {
+  FRAME_FLAG_NONE = 0u,
+  FRAME_FLAG_HAS_CAMERA = 1u << 0u,
+  FRAME_FLAG_HAS_DEPTH = 1u << 1u,
+  FRAME_FLAG_RESET_HISTORY = 1u << 2u,
+};
 
 struct InitMessage {
   uint32_t version;
@@ -28,18 +43,41 @@ struct InitMessage {
   // Handles that are valid in the helper process.
   uint64_t input_texture;
   uint64_t output_texture;
+  uint64_t depth_texture;
   uint64_t input_fence;
   uint64_t output_fence;
 };
 
-static_assert(sizeof(InitMessage) == 48u);
+static_assert(sizeof(InitMessage) == 56u);
 static_assert(offsetof(InitMessage, version) == 0u);
 static_assert(offsetof(InitMessage, adapter_luid_low) == 4u);
 static_assert(offsetof(InitMessage, adapter_luid_high) == 8u);
 static_assert(offsetof(InitMessage, padding) == 12u);
 static_assert(offsetof(InitMessage, input_texture) == 16u);
 static_assert(offsetof(InitMessage, output_texture) == 24u);
-static_assert(offsetof(InitMessage, input_fence) == 32u);
-static_assert(offsetof(InitMessage, output_fence) == 40u);
+static_assert(offsetof(InitMessage, depth_texture) == 32u);
+static_assert(offsetof(InitMessage, input_fence) == 40u);
+static_assert(offsetof(InitMessage, output_fence) == 48u);
+
+struct FrameMessage {
+  uint64_t frame_value;
+  uint32_t mode;
+  uint32_t flags;
+  // In pixels.
+  float jitter_x;
+  float jitter_y;
+  // Row-major storage for column vectors: clip = projection * view * world.
+  float view[16];
+  float projection[16];
+};
+
+static_assert(sizeof(FrameMessage) == 152u);
+static_assert(offsetof(FrameMessage, frame_value) == 0u);
+static_assert(offsetof(FrameMessage, mode) == 8u);
+static_assert(offsetof(FrameMessage, flags) == 12u);
+static_assert(offsetof(FrameMessage, jitter_x) == 16u);
+static_assert(offsetof(FrameMessage, jitter_y) == 20u);
+static_assert(offsetof(FrameMessage, view) == 24u);
+static_assert(offsetof(FrameMessage, projection) == 88u);
 
 }  // namespace ffxi_helper

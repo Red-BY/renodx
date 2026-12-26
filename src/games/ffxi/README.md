@@ -92,7 +92,7 @@ Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` wh
 
 ### Helper (developer test)
 
-`renodx-ffxi-helper.exe` is a separate 64-bit program, needed only for **[Dev] Helper Round Trip**. Build it from an **x64** VS 2022 Developer Prompt with LLVM on `PATH`:
+`renodx-ffxi-helper.exe` is a separate 64-bit program, needed only for **[Dev] Helper Round Trip** and **[Dev] Helper Mode**. Build it from an **x64** VS 2022 Developer Prompt with LLVM on `PATH`:
 
 ```powershell
 cmake -S src/games/ffxi/helper -B build/ffxi-helper -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl.exe
@@ -153,5 +153,22 @@ Output artifact: `build/ffxi-helper/renodx-ffxi-helper.exe`. Copy it next to `re
 3. End `renodx-ffxi-helper.exe` in Task Manager while playing. Confirm the game continues with the original scene and `ReShade.log` has one line about it. Up to a few frames that were in flight can show an older scene.
 4. Turn the setting `Off` and `On`, and confirm a new `ffxi_helper: Ready` line.
 5. Exit the game and confirm the helper is gone from Task Manager.
-6. Compare the `ffxi_split` timing lines with the setting off and on. With it on, `gpu_gap` covers the helper's copy, both waits and the copy back to the Scene Buffer, but not the copy to the helper.
+6. Compare the `ffxi_split` timing lines with the setting off and on. With it on, `gpu_gap` covers the whole added GPU time: the color and depth copies to the helper, the helper's work, both waits and the copy back to the Scene Buffer.
 7. Move `renodx-ffxi-helper.exe` away, start the game with both settings on, and confirm the original scene and one error line.
+
+### Helper Mode (developer test)
+
+**[Dev] Helper Mode** (`Advanced` > **Graphics**, `Copy` by default) needs both settings above. It selects what `renodx-ffxi-helper.exe` returns:
+
+- **Copy**: the scene, unchanged.
+- **Depth Debug**: the scene depth. The far plane is magenta. Surfaces up to 20 world units from the camera are black, and farther ones go from black to white.
+- **Motion Debug**: camera motion since the last frame. Dark gray is no motion. The color is the direction, and it is brighter and more saturated at higher speeds, up to 64 pixels per frame. White marks an invalid value. Only camera motion is included, so moving characters look like the ground behind them.
+
+The addon reads the view and projection matrices from the first scene draw that has a complete camera, and copies the scene depth buffer to a texture shared with the helper. A frame without a camera or without depth is shown unchanged. This is expected on the first frames.
+
+1. Start the game with both settings above on and **[Dev] Helper Mode** at `Copy`. Confirm the image is unchanged and `ReShade.log` has no `Scene depth skipped` or `The scene depth buffer is` line.
+2. Select `Depth Debug`. Confirm distant scenery has clean shading that is not blank, flickering or overwritten by shadows. Note whether the sky is magenta.
+3. Select `Motion Debug`. Stand still and confirm the screen is an even dark gray. Pan the camera in each direction and confirm the scenery and sky light up smoothly, with the opposite color for the opposite direction and no white pixels.
+4. Zone or teleport in `Motion Debug`. Confirm at most a brief return to dark gray, with no motion colors that stay.
+5. End `renodx-ffxi-helper.exe` in Task Manager in `Motion Debug`. Confirm the original scene returns, then turn **[Dev] Helper Round Trip** `Off` and `On` and confirm the debug view returns.
+6. Compare `gpu_gap_avg` in the `ffxi_split` timing lines between the three modes at `3840×2160`.
