@@ -20,6 +20,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -30,12 +31,14 @@
 #include "../../utils/resource.hpp"
 #include "../../utils/state.hpp"
 #include "./helper_bridge.hpp"
+#include "./object_motion.hpp"
 
 // Splits dgVoodoo2's D3D12 command list at the final scene blit: submits what is recorded so far, reopens the same
 // list on an addon-owned allocator and restores its state. The Scene Buffer can make a round trip through the 64-bit
 // helper between the two halves, together with the frame's camera and depth. For DLAA, the viewport of Scene Buffer
 // draws also moves by a sub-pixel jitter. In DLAA mode the split moves to just before the first scene text draw, so that
-// the text is drawn on top of the result.
+// the text is drawn on top of the result. Scene draws whose shape can change also write motion vectors to a second
+// render target.
 namespace ffxi_split {
 
 constexpr uint32_t ALLOCATOR_RING_SIZE = ffxi_helper_bridge::INPUT_SLOT_COUNT;
@@ -49,6 +52,7 @@ constexpr uint32_t SCREEN_SPACE_VS_HASH = 0x150A0E4Cu;
 constexpr uint32_t NAME_PLATE_PS_HASH = 0x020AB888u;
 constexpr uint32_t DAMAGE_NUMBER_PS_HASH = 0xA468F74Bu;
 // Rows of 16 bytes in b0 of those shaders.
+constexpr uint32_t WORLD_FIRST_ROW = 15u;
 constexpr uint32_t VIEW_FIRST_ROW = 23u;
 constexpr uint32_t PROJECTION_FIRST_ROW = 35u;
 constexpr uint32_t ROW_SIZE = 16u;
@@ -110,6 +114,13 @@ enum class TextSplitStatus : uint8_t {
   DONE,
 };
 
+enum class ObjectMotionStatus : uint8_t {
+  OFF,
+  // Draws only get back the game's own pipeline and render target.
+  RESTORING,
+  RECORDING,
+};
+
 struct ListTracking {
   uint32_t open_query_count = 0u;
   bool render_pass_open = false;
@@ -123,6 +134,28 @@ struct ListTracking {
   std::array<reshade::api::viewport, MAX_VIEWPORTS> viewports = {};
   // True while the list's real viewports differ from the ones above.
   bool has_jittered_viewports = false;
+
+  // As set by the game.
+  reshade::api::resource_view rtv = {0u};
+  reshade::api::resource_view dsv = {0u};
+  uint32_t render_target_count = 0u;
+  // Tracked only while object motion is on.
+  reshade::api::resource vertex_buffer = {0u};
+  uint64_t vertex_buffer_offset = 0u;
+  uint32_t vertex_stride = 0u;
+  uint32_t index_size = 0u;
+  // True while the list also has the motion target bound.
+  bool is_motion_target_bound = false;
+  // The pipeline that is bound in place of the game's own, or 0.
+  reshade::api::pipeline motion_pipeline = {0u};
+};
+
+struct IndexedDraw {
+  uint32_t index_count;
+  uint32_t instance_count;
+  uint32_t first_index;
+  int32_t vertex_offset;
+  uint32_t first_instance;
 };
 
 struct AllocatorSlot {
@@ -141,11 +174,14 @@ struct SplitResources {
   // Both are null when GPU timing is unavailable.
   Microsoft::WRL::ComPtr<ID3D12QueryHeap> timestamp_heap;
   Microsoft::WRL::ComPtr<ID3D12Resource> timestamp_readback;
+  // Null until object motion is first used. Its pipelines must be destroyed before it.
+  ffxi_motion::ObjectMotion* object_motion = nullptr;
 
   SplitResources() = default;
   SplitResources(const SplitResources&) = delete;
   SplitResources& operator=(const SplitResources&) = delete;
   ~SplitResources() {
+    delete object_motion;
     if (fence_event != nullptr) {
       CloseHandle(fence_event);
     }
@@ -215,6 +251,8 @@ struct SplitState {
   uint32_t scene_height = 0u;
   // True while any list can have jittered viewports. Atomic so that render target changes cost one load without them.
   std::atomic<bool> may_have_jittered_viewports = false;
+  // Changed only with the mutex held. Atomic so that draws and binds cost one load when it is off.
+  std::atomic<ObjectMotionStatus> object_motion_status = ObjectMotionStatus::OFF;
 };
 
 static SplitState split_state;
@@ -280,6 +318,11 @@ static bool WaitForFence(const SplitResources& resources, uint64_t value) {
   return resources.retire_fence->GetCompletedValue() >= value;
 }
 
+// The new last_fence_value covers all work submitted so far.
+static HRESULT SignalRetireFence(SplitState* state) {
+  return state->native_queue->Signal(state->resources->retire_fence.Get(), ++state->resources->last_fence_value);
+}
+
 // Call only after the list's work was submitted, or was dropped by the app.
 static void RetireActiveSlot(SplitState* state, ListTracking* list) {
   if (list->active_allocator_slot < 0) return;
@@ -287,14 +330,13 @@ static void RetireActiveSlot(SplitState* state, ListTracking* list) {
   list->active_allocator_slot = -1;
   list->uses_helper_objects = false;
 
-  const uint64_t fence_value = ++state->resources->last_fence_value;
-  const HRESULT result = state->native_queue->Signal(state->resources->retire_fence.Get(), fence_value);
+  const HRESULT result = SignalRetireFence(state);
   if (FAILED(result)) {
     // The slot stays in use, because nothing tells when the GPU is done with it.
     DisableSession(state, "Fence signal", result);
     return;
   }
-  slot.retire_fence_value = fence_value;
+  slot.retire_fence_value = state->resources->last_fence_value;
   slot.in_use_by_list = false;
 }
 
@@ -305,9 +347,15 @@ static void ReleaseQueue(SplitState* state) {
     ffxi_helper_bridge::Stop(has_failed ? ffxi_helper_bridge::SessionStatus::FAILED
                                         : ffxi_helper_bridge::SessionStatus::STOPPED);
     const bool is_watchdog_done = ffxi_helper_bridge::JoinWatchdog(ffxi_helper_bridge::WATCHDOG_JOIN_TIMEOUT_MS);
-    const uint64_t fence_value = ++state->resources->last_fence_value;
-    if (SUCCEEDED(state->native_queue->Signal(state->resources->retire_fence.Get(), fence_value))
-        && WaitForFence(*state->resources, fence_value) && is_watchdog_done) {
+    if (SUCCEEDED(SignalRetireFence(state)) && WaitForFence(*state->resources, state->resources->last_fence_value)
+        && is_watchdog_done) {
+      if (state->resources->object_motion != nullptr) {
+        for (const auto& [game_pipeline, motion_pipeline] : state->resources->object_motion->pipelines) {
+          if (motion_pipeline.pipeline.handle != 0u) {
+            state->device->destroy_pipeline(motion_pipeline.pipeline);
+          }
+        }
+      }
       delete ffxi_helper_bridge::bridge_state.session;
       delete state->resources;
     } else {
@@ -320,7 +368,10 @@ static void ReleaseQueue(SplitState* state) {
     list.active_allocator_slot = -1;
     list.uses_helper_objects = false;
     list.is_scene_buffer_bound = false;
+    list.is_motion_target_bound = false;
+    list.motion_pipeline = {0u};
   }
+  state->object_motion_status.store(ObjectMotionStatus::OFF, std::memory_order_relaxed);
   state->jitter = {};
   state->text_split_status.store(TextSplitStatus::CLOSED, std::memory_order_relaxed);
   state->scene_buffer_handle = 0u;
@@ -487,7 +538,10 @@ static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
                                                const reshade::api::resource_view* rtvs,
                                                reshade::api::resource_view dsv) {
   const uint64_t scene_buffer_handle = split_state.scene_buffer_handle.load(std::memory_order_relaxed);
-  if (scene_buffer_handle == 0u && !split_state.may_have_jittered_viewports.load(std::memory_order_relaxed)) return;
+  if (scene_buffer_handle == 0u && !split_state.may_have_jittered_viewports.load(std::memory_order_relaxed)
+      && split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF) {
+    return;
+  }
   auto* device = cmd_list->get_device();
   reshade::api::resource target = {0u};
   reshade::api::resource depth_buffer = {0u};
@@ -514,8 +568,70 @@ static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
   }
   const auto found = split_state.lists.find(cmd_list);
   if (found == split_state.lists.end()) return;
-  found->second.is_scene_buffer_bound = is_scene_buffer;
-  UpdateViewportJitter(cmd_list, &found->second, &lock);
+  auto& list = found->second;
+  list.is_scene_buffer_bound = is_scene_buffer;
+  list.rtv = (count != 0u ? rtvs[0] : reshade::api::resource_view{0u});
+  list.dsv = dsv;
+  list.render_target_count = count;
+  list.is_motion_target_bound = false;
+  UpdateViewportJitter(cmd_list, &list, &lock);
+}
+
+static void OnBindVertexBuffers(reshade::api::command_list* cmd_list,
+                                uint32_t first,
+                                uint32_t count,
+                                const reshade::api::resource* buffers,
+                                const uint64_t* offsets,
+                                const uint32_t* strides) {
+  if (split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF) return;
+  if (first != 0u || count == 0u) return;
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  found->second.vertex_buffer = buffers[0];
+  found->second.vertex_buffer_offset = offsets[0];
+  found->second.vertex_stride = strides[0];
+}
+
+static void OnBindIndexBuffer(reshade::api::command_list* cmd_list,
+                              reshade::api::resource buffer,
+                              uint64_t offset,
+                              uint32_t index_size) {
+  if (split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF) return;
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  found->second.index_size = index_size;
+}
+
+static void OnBindPipeline(reshade::api::command_list* cmd_list,
+                           reshade::api::pipeline_stage stages,
+                           reshade::api::pipeline pipeline) {
+  if (split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF) return;
+  if (stages == reshade::api::pipeline_stage::all_compute) return;
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  found->second.motion_pipeline = {0u};
+}
+
+static void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeline pipeline) {
+  reshade::api::pipeline motion_pipeline = {0u};
+  {
+    const std::unique_lock lock(split_state.mutex);
+    if (split_state.device != device || split_state.resources == nullptr
+        || split_state.resources->object_motion == nullptr) {
+      return;
+    }
+    auto& pipelines = split_state.resources->object_motion->pipelines;
+    const auto found = pipelines.find(pipeline.handle);
+    if (found == pipelines.end()) return;
+    motion_pipeline = found->second.pipeline;
+    pipelines.erase(found);
+  }
+  if (motion_pipeline.handle != 0u) {
+    device->destroy_pipeline(motion_pipeline);
+  }
 }
 
 static void OnBindViewports(reshade::api::command_list* cmd_list,
@@ -552,6 +668,43 @@ static bool OnClearDepthStencilView(reshade::api::command_list* cmd_list,
   return false;
 }
 
+// False when the buffer is too small or not readable by the CPU. Reads only the asked rows, which can be slow to read.
+static bool ReadVertexConstants(reshade::api::command_list* cmd_list,
+                                uint32_t slot,
+                                uint32_t space,
+                                std::span<const uint32_t> first_rows,
+                                std::span<std::array<float, 16u>> matrices) {
+  const auto constants = renodx::utils::state::CopyBoundConstantBuffer(
+      cmd_list, reshade::api::shader_stage::vertex, slot, space);
+  constexpr uint32_t MATRIX_SIZE = 4u * ROW_SIZE;
+  const uint64_t constants_end = (first_rows.back() * ROW_SIZE) + MATRIX_SIZE;
+  if (!constants.has_value() || constants->buffer.handle == 0u || constants->size < constants_end) return false;
+  auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(constants->buffer.handle));
+  const uint64_t buffer_size = buffer->GetDesc().Width;
+  if (constants->offset > buffer_size || buffer_size - constants->offset < constants_end) return false;
+  D3D12_HEAP_PROPERTIES heap = {};
+  if (FAILED(buffer->GetHeapProperties(&heap, nullptr))) return false;
+  const bool is_cpu_visible = heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK
+                              || (heap.Type == D3D12_HEAP_TYPE_CUSTOM
+                                  && (heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+                                      || heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK));
+  if (!is_cpu_visible) return false;
+
+  const D3D12_RANGE read_range = {
+      .Begin = static_cast<SIZE_T>(constants->offset + (first_rows.front() * ROW_SIZE)),
+      .End = static_cast<SIZE_T>(constants->offset + constants_end),
+  };
+  void* data = nullptr;
+  if (FAILED(buffer->Map(0u, &read_range, &data))) return false;
+  const auto* bytes = static_cast<const uint8_t*>(data) + constants->offset;
+  for (size_t i = 0u; i < first_rows.size(); ++i) {
+    std::memcpy(matrices[i].data(), bytes + (first_rows[i] * ROW_SIZE), MATRIX_SIZE);
+  }
+  const D3D12_RANGE written_range = {};
+  buffer->Unmap(0u, &written_range);
+  return true;
+}
+
 // Reads the camera from the first scene draw that has a complete one.
 static void CaptureCamera(reshade::api::command_list* cmd_list) {
   if (!split_state.is_camera_wanted.load(std::memory_order_relaxed)) return;
@@ -562,37 +715,10 @@ static void CaptureCamera(reshade::api::command_list* cmd_list) {
       cmd_list->get_device(), renodx::utils::state::GetRenderTarget(cmd_list, 0u));
   if (target.handle == 0u || target.handle != split_state.scene_buffer_handle.load(std::memory_order_relaxed)) return;
 
-  const auto constants = renodx::utils::state::CopyBoundConstantBuffer(
-      cmd_list, reshade::api::shader_stage::vertex, 0u, 0u);
-  constexpr uint32_t MATRIX_SIZE = 4u * ROW_SIZE;
-  constexpr uint64_t VIEW_OFFSET = VIEW_FIRST_ROW * ROW_SIZE;
-  constexpr uint64_t PROJECTION_OFFSET = PROJECTION_FIRST_ROW * ROW_SIZE;
-  constexpr uint64_t CONSTANTS_END = PROJECTION_OFFSET + MATRIX_SIZE;
-  if (!constants.has_value() || constants->buffer.handle == 0u || constants->size < CONSTANTS_END) return;
-  auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(constants->buffer.handle));
-  const uint64_t buffer_size = buffer->GetDesc().Width;
-  if (constants->offset > buffer_size || buffer_size - constants->offset < CONSTANTS_END) return;
-  D3D12_HEAP_PROPERTIES heap = {};
-  if (FAILED(buffer->GetHeapProperties(&heap, nullptr))) return;
-  const bool is_cpu_visible = heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK
-                              || (heap.Type == D3D12_HEAP_TYPE_CUSTOM
-                                  && (heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
-                                      || heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK));
-  if (!is_cpu_visible) return;
-
-  const D3D12_RANGE read_range = {
-      .Begin = static_cast<SIZE_T>(constants->offset + VIEW_OFFSET),
-      .End = static_cast<SIZE_T>(constants->offset + CONSTANTS_END),
-  };
-  void* data = nullptr;
-  if (FAILED(buffer->Map(0u, &read_range, &data))) return;
-  const auto* bytes = static_cast<const uint8_t*>(data) + constants->offset;
-  std::array<float, 16u> view = {};
-  std::array<float, 16u> projection = {};
-  std::memcpy(view.data(), bytes + VIEW_OFFSET, MATRIX_SIZE);
-  std::memcpy(projection.data(), bytes + PROJECTION_OFFSET, MATRIX_SIZE);
-  const D3D12_RANGE written_range = {};
-  buffer->Unmap(0u, &written_range);
+  constexpr std::array FIRST_ROWS = {VIEW_FIRST_ROW, PROJECTION_FIRST_ROW};
+  std::array<std::array<float, 16u>, 2u> matrices = {};
+  if (!ReadVertexConstants(cmd_list, 0u, 0u, FIRST_ROWS, matrices)) return;
+  const auto& [view, projection] = matrices;
 
   const auto is_finite = [](float value) { return std::isfinite(value); };
   const bool is_valid = std::ranges::all_of(view, is_finite) && std::ranges::all_of(projection, is_finite)
@@ -643,12 +769,185 @@ static void CheckLateSceneDraw(reshade::api::command_list* cmd_list, uint32_t ve
       vertex_shader_hash, pixel_shader_hash, vertex_or_index_count, (is_indexed ? "indices" : "vertices")));
 }
 
+// Call before every draw. Gives a draw that can have its own motion the motion pipeline and the second render target,
+// and gives every other draw the game's own state. draw is null for a draw without indices. The native calls raise no
+// addon events, so utils::state only sees the game's state.
+static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const IndexedDraw* draw) {
+  if (split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF) return;
+  const auto cpu_start = std::chrono::steady_clock::now();
+  const std::unique_lock lock(split_state.mutex);
+  const auto status = split_state.object_motion_status.load(std::memory_order_relaxed);
+  const auto found_list = split_state.lists.find(cmd_list);
+  if (status == ObjectMotionStatus::OFF || found_list == split_state.lists.end()) return;
+  auto& list = found_list->second;
+  auto& motion = *split_state.resources->object_motion;
+  auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
+  const auto* pipeline_info =
+      renodx::utils::state::GetBoundPipelineInfo(cmd_list, reshade::api::pipeline_stage::vertex_shader);
+
+  // Returns false when the draw must use the game's own state.
+  const auto bind_motion_state = [&]() -> bool {
+    if (status != ObjectMotionStatus::RECORDING || draw == nullptr || pipeline_info == nullptr) return false;
+    if (!list.is_scene_buffer_bound || list.render_target_count != 1u || list.dsv.handle == 0u) return false;
+    if (draw->instance_count != 1u || draw->first_instance != 0u || draw->vertex_offset != 0) return false;
+    if (list.index_size != 2u || list.viewport_count != 1u || list.vertex_buffer.handle == 0u) return false;
+    auto* session = ffxi_helper_bridge::bridge_state.session;
+    const auto& viewport = list.viewports[0];
+    if (std::abs(viewport.width - static_cast<float>(session->width)) >= 1.f
+        || std::abs(viewport.height - static_cast<float>(session->height)) >= 1.f
+        || viewport.min_depth != 0.f || viewport.max_depth != 1.f) {
+      return false;
+    }
+    // The game writes the vertices of animated models to upload heaps in each frame.
+    auto* vertex_buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(list.vertex_buffer.handle));
+    D3D12_HEAP_PROPERTIES heap = {};
+    if (FAILED(vertex_buffer->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_UPLOAD) return false;
+    const uint64_t vertex_buffer_size = vertex_buffer->GetDesc().Width;
+    if (list.vertex_buffer_offset >= vertex_buffer_size) return false;
+
+    auto found_pipeline = motion.pipelines.find(pipeline_info->pipeline.handle);
+    if (found_pipeline == motion.pipelines.end()) {
+      found_pipeline = motion.pipelines
+                           .emplace(pipeline_info->pipeline.handle,
+                                    ffxi_motion::CreateMotionPipeline(split_state.device, *pipeline_info))
+                           .first;
+    }
+    const auto& motion_pipeline = found_pipeline->second;
+    if (motion_pipeline.pipeline.handle == 0u) return false;
+
+    std::array<ffxi_motion::Matrix, 3u> matrices = {};
+    uint32_t matrix_count = 0u;
+    if (motion_pipeline.position_source == ffxi_motion::PositionSource::FIXED_FUNCTION) {
+      constexpr std::array FIRST_ROWS = {WORLD_FIRST_ROW, VIEW_FIRST_ROW, PROJECTION_FIRST_ROW};
+      if (!ReadVertexConstants(cmd_list, 0u, 0u, FIRST_ROWS, matrices)) return false;
+      matrix_count = 3u;
+    } else {
+      constexpr std::array FIRST_ROWS = {0u};
+      if (!ReadVertexConstants(cmd_list, 4u, 2u, FIRST_ROWS, matrices)) return false;
+      matrix_count = 1u;
+    }
+    // From clip space to pixels. z becomes w - z, which keeps its precision far away.
+    std::array<double, 16u> transform = {
+        0.5 * viewport.width, 0., 0., 0.,
+        0., -0.5 * viewport.height, 0., 0.,
+        0., 0., -1., 1.,
+        0., 0., 0., 1.,
+    };
+    while (matrix_count != 0u) {
+      const auto& right = matrices[--matrix_count];
+      const auto left = transform;
+      for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint32_t column = i % 4u;
+        const uint32_t row = i - column;
+        transform[i] = (left[row] * right[column]) + (left[row + 1u] * right[column + 4u])
+                       + (left[row + 2u] * right[column + 8u]) + (left[row + 3u] * right[column + 12u]);
+      }
+    }
+    ffxi_motion::DrawRecord record;
+    std::ranges::transform(transform, record.matrix.begin(), [](double value) { return static_cast<float>(value); });
+    if (!std::ranges::all_of(record.matrix, [](float value) { return std::isfinite(value); })) return false;
+    ++motion.timing.draws;
+
+    const auto texture_view = renodx::utils::state::GetBoundResourceView(
+        cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
+    const ffxi_motion::DrawKey key = {
+        .vertex_shader_hash = motion_pipeline.vertex_shader_hash,
+        .pixel_shader_hash = motion_pipeline.pixel_shader_hash,
+        .texture = renodx::utils::resource::GetResourceFromView(split_state.device, texture_view).handle,
+        .index_count = draw->index_count,
+        .first_index = draw->first_index,
+    };
+    auto& records = motion.current[key];
+    const size_t record_index = records.size();
+    records.push_back(record);
+    const auto found_previous = motion.previous.find(key);
+    if (found_previous == motion.previous.end() || record_index >= found_previous->second.size()) return false;
+    ++motion.timing.matched;
+    if (motion.draw_count >= ffxi_motion::MAX_MOTION_DRAWS) return false;
+
+    const auto motion_rtv = session->motion_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    if (motion.draw_count == 0u) {
+      if (!std::exchange(session->is_motion_target_open, true)) {
+        const auto barrier = ffxi_helper_bridge::MakeTransition(
+            session->motion_texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        native_list->ResourceBarrier(1u, &barrier);
+      }
+      constexpr std::array<float, 4u> NO_MOTION = {};
+      native_list->ClearRenderTargetView(motion_rtv, NO_MOTION.data(), 0u, nullptr);
+    }
+    if (!list.is_motion_target_bound) {
+      const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2u> rtvs = {{
+          {.ptr = static_cast<SIZE_T>(list.rtv.handle)},
+          motion_rtv,
+      }};
+      const D3D12_CPU_DESCRIPTOR_HANDLE dsv = {.ptr = static_cast<SIZE_T>(list.dsv.handle)};
+      native_list->OMSetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), FALSE, &dsv);
+    }
+
+    const uint32_t constants_offset = ((motion.segment_index * ffxi_motion::MAX_MOTION_DRAWS) + motion.draw_count)
+                                      * ffxi_motion::DRAW_CONSTANTS_SIZE;
+    const std::array constants = {record.matrix, found_previous->second[record_index].matrix};
+    static_assert(sizeof(constants) == ffxi_motion::DRAW_CONSTANTS_SIZE);
+    std::memcpy(motion.matrix_data + constants_offset, constants.data(), sizeof(constants));
+    static_assert(ffxi_motion::MOTION_MATRIX_SLOT == ffxi_motion::PREVIOUS_POSITION_SLOT + 1u);
+    const std::array<D3D12_VERTEX_BUFFER_VIEW, 2u> vertex_buffers = {{
+        {
+            .BufferLocation = vertex_buffer->GetGPUVirtualAddress() + list.vertex_buffer_offset,
+            .SizeInBytes = static_cast<UINT>(vertex_buffer_size - list.vertex_buffer_offset),
+            .StrideInBytes = list.vertex_stride,
+        },
+        {
+            .BufferLocation = motion.matrix_ring->GetGPUVirtualAddress() + constants_offset,
+            .SizeInBytes = ffxi_motion::DRAW_CONSTANTS_SIZE,
+            .StrideInBytes = ffxi_motion::DRAW_CONSTANTS_SIZE,
+        },
+    }};
+    native_list->IASetVertexBuffers(ffxi_motion::PREVIOUS_POSITION_SLOT, static_cast<UINT>(vertex_buffers.size()),
+                                    vertex_buffers.data());
+    if (list.motion_pipeline != motion_pipeline.pipeline) {
+      native_list->SetPipelineState(
+          reinterpret_cast<ID3D12PipelineState*>(static_cast<uintptr_t>(motion_pipeline.pipeline.handle)));
+    }
+    list.motion_pipeline = motion_pipeline.pipeline;
+    list.is_motion_target_bound = true;
+    list.uses_helper_objects = true;
+    ++motion.draw_count;
+    ++motion.timing.patched;
+    return true;
+  };
+  const auto restore_game_state = [&] {
+    if (std::exchange(list.is_motion_target_bound, false)) {
+      const D3D12_CPU_DESCRIPTOR_HANDLE rtv = {.ptr = static_cast<SIZE_T>(list.rtv.handle)};
+      const D3D12_CPU_DESCRIPTOR_HANDLE dsv = {.ptr = static_cast<SIZE_T>(list.dsv.handle)};
+      native_list->OMSetRenderTargets(1u, &rtv, FALSE, &dsv);
+    }
+    if (std::exchange(list.motion_pipeline, {0u}).handle != 0u && pipeline_info != nullptr) {
+      native_list->SetPipelineState(
+          reinterpret_cast<ID3D12PipelineState*>(static_cast<uintptr_t>(pipeline_info->pipeline.handle)));
+    }
+  };
+  if (!bind_motion_state()) {
+    restore_game_state();
+  }
+  motion.frame_cpu_ms +=
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_start).count();
+}
+
+// The pipeline that mods::shader must use in place of its own replacement, or 0.
+static reshade::api::pipeline GetMotionPipeline(reshade::api::command_list* cmd_list) {
+  if (split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF) return {0u};
+  const std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  return (found == split_state.lists.end() ? reshade::api::pipeline{0u} : found->second.motion_pipeline);
+}
+
 static bool OnDraw(reshade::api::command_list* cmd_list,
                    uint32_t vertex_count,
                    uint32_t instance_count,
                    uint32_t first_vertex,
                    uint32_t first_instance) {
   CaptureCamera(cmd_list);
+  UpdateObjectMotion(cmd_list, nullptr);
   CheckLateSceneDraw(cmd_list, vertex_count, false);
   return false;
 }
@@ -660,12 +959,20 @@ static bool OnDrawIndexed(reshade::api::command_list* cmd_list,
                           int32_t vertex_offset,
                           uint32_t first_instance) {
   CaptureCamera(cmd_list);
+  const IndexedDraw draw = {
+      .index_count = index_count,
+      .instance_count = instance_count,
+      .first_index = first_index,
+      .vertex_offset = vertex_offset,
+      .first_instance = first_instance,
+  };
+  UpdateObjectMotion(cmd_list, &draw);
   CheckLateSceneDraw(cmd_list, index_count, true);
   return false;
 }
 
 // Call on every present. Stops the helper when the round trip is off, and releases its objects once the GPU is done.
-static void UpdateHelperRoundTrip(bool is_enabled) {
+static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
   const std::unique_lock lock(split_state.mutex);
   if (!is_enabled) {
     split_state.scene_buffer_handle.store(0u, std::memory_order_relaxed);
@@ -689,15 +996,101 @@ static void UpdateHelperRoundTrip(bool is_enabled) {
     list.is_scene_buffer_bound &= is_enabled;
   }
   split_state.may_have_jittered_viewports.store(has_jittered_viewports, std::memory_order_relaxed);
+
+  auto* session = ffxi_helper_bridge::bridge_state.session;
+  auto* motion = (split_state.resources != nullptr ? split_state.resources->object_motion : nullptr);
+  if (motion != nullptr) {
+    if (motion->draw_count != 0u) {
+      const HRESULT result = SignalRetireFence(&split_state);
+      if (FAILED(result)) {
+        DisableSession(&split_state, "Fence signal", result);
+      }
+      motion->segment_fence_values[motion->segment_index] = split_state.resources->last_fence_value;
+      motion->segment_index = (motion->segment_index + 1u) % ffxi_motion::MATRIX_RING_SEGMENTS;
+      motion->draw_count = 0u;
+    }
+    motion->previous.clear();
+    if (split_state.has_submitted_since_present) {
+      std::swap(motion->current, motion->previous);
+    } else {
+      motion->current.clear();
+    }
+    ++motion->timing.frames;
+    motion->timing.cpu_total_ms += motion->frame_cpu_ms;
+    motion->timing.cpu_max_ms = std::max(motion->timing.cpu_max_ms, motion->frame_cpu_ms);
+    motion->frame_cpu_ms = 0.;
+  }
+  const bool is_session_ready = session != nullptr && !session->stopping
+                                && ffxi_helper_bridge::bridge_state.status == ffxi_helper_bridge::SessionStatus::READY;
+  const bool is_motion_mode =
+      split_state.helper_mode == ffxi_helper::HelperMode::DEBUG_MOTION
+      || (split_state.helper_mode == ffxi_helper::HelperMode::DLAA && is_session_ready && session->has_dlaa);
+  bool can_record_motion = is_enabled && use_object_motion && !split_state.disabled
+                           && split_state.has_submitted_since_present && is_session_ready && is_motion_mode;
+  if (can_record_motion && motion == nullptr) {
+    motion = new ffxi_motion::ObjectMotion();
+    const D3D12_HEAP_PROPERTIES upload_heap = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC ring_desc = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+        .Width = ffxi_motion::MATRIX_RING_SEGMENTS * ffxi_motion::MAX_MOTION_DRAWS * ffxi_motion::DRAW_CONSTANTS_SIZE,
+        .Height = 1u,
+        .DepthOrArraySize = 1u,
+        .MipLevels = 1u,
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .SampleDesc = {.Count = 1u},
+        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    auto* native_device = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(split_state.device->get_native()));
+    HRESULT result = native_device->CreateCommittedResource(
+        &upload_heap, D3D12_HEAP_FLAG_NONE, &ring_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        IID_PPV_ARGS(&motion->matrix_ring));
+    if (SUCCEEDED(result)) {
+      const D3D12_RANGE read_range = {};
+      result = motion->matrix_ring->Map(0u, &read_range, reinterpret_cast<void**>(&motion->matrix_data));
+    }
+    if (FAILED(result)) {
+      delete motion;
+      DisableSession(&split_state, "Motion matrix buffer creation", result);
+      can_record_motion = false;
+    } else {
+      split_state.resources->object_motion = motion;
+    }
+  }
+  // The GPU can still be reading the next segment.
+  can_record_motion = can_record_motion
+                      && split_state.resources->retire_fence->GetCompletedValue()
+                             >= motion->segment_fence_values[motion->segment_index];
+  const bool was_motion_off =
+      (split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF);
+  auto motion_status = (can_record_motion ? ObjectMotionStatus::RECORDING : ObjectMotionStatus::OFF);
+  for (auto& [cmd_list, list] : split_state.lists) {
+    if (!can_record_motion && (list.is_motion_target_bound || list.motion_pipeline.handle != 0u)) {
+      motion_status = ObjectMotionStatus::RESTORING;
+    }
+    if (can_record_motion && was_motion_off) {
+      // Binds were not tracked.
+      list.vertex_buffer = {0u};
+      list.vertex_buffer_offset = 0u;
+      list.vertex_stride = 0u;
+      list.index_size = 0u;
+    }
+  }
+  split_state.object_motion_status.store(motion_status, std::memory_order_relaxed);
+
   split_state.has_submitted_before_present = split_state.has_submitted_since_present;
   split_state.has_submitted_since_present = false;
 
-  auto* session = ffxi_helper_bridge::bridge_state.session;
   // After a split failure, only ReleaseQueue can tell when the GPU is done.
   if (session == nullptr || !session->stopping || split_state.disabled) return;
   if (!session->release_fence_value.has_value()) {
     for (const auto& [cmd_list, list] : split_state.lists) {
       if (list.uses_helper_objects) return;
+    }
+    // A list without an active slot was submitted without a signal after it.
+    const HRESULT result = SignalRetireFence(&split_state);
+    if (FAILED(result)) {
+      DisableSession(&split_state, "Fence signal", result);
+      return;
     }
     session->release_fence_value = split_state.resources->last_fence_value;
   }
@@ -975,6 +1368,7 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   }
   // The split is certain from here on. The rest of this frame has no jitter.
   split_state.jitter = {};
+  split_state.object_motion_status.store(ObjectMotionStatus::OFF, std::memory_order_relaxed);
   // More draws go into the Scene Buffer after a text split, so its blit resets the inputs.
   if (!is_text_split) {
     ResetFrameInputs(&split_state);
@@ -1038,6 +1432,8 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
 
   // The restored viewports are the game's own.
   list.has_jittered_viewports = false;
+  list.is_motion_target_bound = false;
+  list.motion_pipeline = {0u};
   if (is_text_split) {
     split_state.text_split_status.store(TextSplitStatus::DONE, std::memory_order_relaxed);
   }
@@ -1063,6 +1459,14 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
         timing.splits, timing.skips, timing.cpu_total_ms / timing.splits, timing.cpu_max_ms,
         timing.gpu_gap_total_ms / std::max(timing.gpu_gaps, 1u), timing.gpu_gap_max_ms));
     timing = {};
+    if (split_state.resources != nullptr && split_state.resources->object_motion != nullptr) {
+      auto& motion_timing = split_state.resources->object_motion->timing;
+      renodx::utils::log::i(std::format(
+          "ffxi_motion: draws={} matched={} patched={} cpu_avg={:.3f}ms cpu_max={:.3f}ms", motion_timing.draws,
+          motion_timing.matched, motion_timing.patched,
+          motion_timing.cpu_total_ms / std::max(motion_timing.frames, 1u), motion_timing.cpu_max_ms));
+      motion_timing = {};
+    }
   }
   return true;
 }
@@ -1089,6 +1493,10 @@ static void Use(DWORD fdw_reason) {
             OnBindRenderTargetsAndDepthStencil);
         reshade::register_event<reshade::addon_event::bind_viewports>(OnBindViewports);
         reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
+        reshade::register_event<reshade::addon_event::bind_vertex_buffers>(OnBindVertexBuffers);
+        reshade::register_event<reshade::addon_event::bind_index_buffer>(OnBindIndexBuffer);
+        reshade::register_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
+        reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
         reshade::register_event<reshade::addon_event::draw>(OnDraw);
         reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
       }
@@ -1112,6 +1520,10 @@ static void Use(DWORD fdw_reason) {
             OnBindRenderTargetsAndDepthStencil);
         reshade::unregister_event<reshade::addon_event::bind_viewports>(OnBindViewports);
         reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
+        reshade::unregister_event<reshade::addon_event::bind_vertex_buffers>(OnBindVertexBuffers);
+        reshade::unregister_event<reshade::addon_event::bind_index_buffer>(OnBindIndexBuffer);
+        reshade::unregister_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
+        reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
         reshade::unregister_event<reshade::addon_event::draw>(OnDraw);
         reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
       }

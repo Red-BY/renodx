@@ -169,6 +169,12 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 - **Motion Debug**: camera motion since the last frame. Dark gray is no motion. The color is the direction, and it is brighter and more saturated at higher speeds, up to 64 pixels per frame. White marks an invalid value. Only camera motion is included, so moving characters look like the ground behind them.
 - **DLAA**: the scene, anti-aliased by NVIDIA DLAA (Preset K). While it runs, the addon moves the viewport of Scene Buffer draws by less than half a pixel, differently in each frame. Moving characters can smear, because only camera motion is included. Without DLAA, the scene is unchanged and there is no movement. Name plates and damage numbers are drawn on top of the result, without the movement. Turn off **[Dev] Draw Nameplates After DLAA** (on by default) to send them through DLAA with the scene.
 
+**[Dev] Object Motion Vectors** (`Advanced` > **Graphics**, on by default) works in `Motion Debug` and `DLAA`. Characters and other models that the game animates on the CPU then also write motion vectors to a texture. The helper does not use that texture yet, so the image does not change. `ReShade.log` has these `ffxi_motion` lines:
+
+- `Motion vectors for vertex shader ... with pixel shader ...`: a shader pair that writes motion vectors, once per pipeline.
+- `No motion vectors for vertex shader ... with pixel shader ...`: a pair that keeps the game's own shaders, with the reason.
+- `draws=... matched=... patched=... cpu_avg=... cpu_max=...`: totals since the last such line, after every 120 splits. `draws` can have their own motion, `matched` were also found in the frame before, and `patched` wrote motion vectors. The CPU times are per frame.
+
 The addon reads the view and projection matrices from the first scene draw that has a complete camera, and copies the scene depth buffer to a texture shared with the helper. A frame without a camera or without depth is shown unchanged. This is expected on the first frames.
 
 1. Start the game with both settings above on and **[Dev] Helper Mode** at `Copy`. Confirm the image is unchanged and `ReShade.log` has no `Scene depth skipped` or `The scene depth buffer is` line.
@@ -188,3 +194,4 @@ The addon reads the view and projection matrices from the first scene draw that 
 15. In `DLAA`, turn the camera so that names appear and disappear, and confirm no flash, shake or old picture. Confirm the `ffxi_split` timing lines still have `skips=0` and there is no `Scene text goes through DLAA` line.
 16. With names on screen in `DLAA`, repeat steps 10 to 12.
 17. In `DLAA`, turn **[Dev] Draw Nameplates After DLAA** off and on. Confirm names get softer and then sharp again, with no flash or shake. Confirm the setting is locked in the other modes.
+18. Stand near moving characters in `Motion Debug` and in `DLAA`, pan the camera, and turn **[Dev] Object Motion Vectors** off and on. Confirm the image is the same, with no flicker on characters. Confirm the `ffxi_motion` lines have `patched` above 0, and `matched` close to `draws` while standing in town.

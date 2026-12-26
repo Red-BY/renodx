@@ -124,6 +124,25 @@ auto* nameplates_after_dlaa_setting = new renodx::utils::settings::Setting{
     .is_visible = []() { return current_settings_mode >= 2.f; },
 };
 
+auto* object_motion_setting = new renodx::utils::settings::Setting{
+    .key = "DevObjectMotion",
+    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+    .default_value = 1.f,
+    .can_reset = false,
+    .label = "[Dev] Object Motion Vectors",
+    .section = "Graphics",
+    .tooltip = "Developer test. Records how characters move. The image should not change.\n"
+               "Needs [Dev] Helper Mode at Motion Debug or DLAA.",
+    .is_enabled = []() {
+      const float helper_mode = helper_mode_setting->GetValue();
+      return split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f
+             && (helper_mode == static_cast<float>(ffxi_helper::HelperMode::DEBUG_MOTION)
+                 || helper_mode == static_cast<float>(ffxi_helper::HelperMode::DLAA));
+    },
+    .is_global = true,
+    .is_visible = []() { return current_settings_mode >= 2.f; },
+};
+
 // Must be the callback of every shader that reads custom_scene_text_mode, so no draw sees a stale value.
 bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_NONE;
@@ -647,6 +666,7 @@ renodx::utils::settings::Settings settings = {
     helper_round_trip_setting,
     helper_mode_setting,
     nameplates_after_dlaa_setting,
+    object_motion_setting,
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::LABEL,
         .can_reset = false,
@@ -683,7 +703,8 @@ void OnPresent(reshade::api::command_queue* queue,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
   ffxi_split::UpdateHelperRoundTrip(split_scene_command_list_setting->GetValue() != 0.f
-                                    && helper_round_trip_setting->GetValue() != 0.f);
+                                        && helper_round_trip_setting->GetValue() != 0.f,
+                                    object_motion_setting->GetValue() != 0.f);
 
   if (swapchain == nullptr || !renodx::mods::swapchain::IsUpgraded(swapchain)) return;
 
@@ -877,6 +898,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     active_text_glow_fix = text_glow_fix_setting->GetValue();
     if (split_scene_command_list_setting->GetValue() != 0.f) {
       renodx::utils::state::use_snapshot = true;
+      for (auto& [shader_hash, custom_shader] : custom_shaders) {
+        custom_shader.get_replacement_pipeline = &ffxi_split::GetMotionPipeline;
+      }
     }
 
     // settings::Use loads the config and registers the shared overlay. Show the FFXI overlay in its place.

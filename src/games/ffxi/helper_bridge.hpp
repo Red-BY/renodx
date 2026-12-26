@@ -81,6 +81,10 @@ struct Session {
   Microsoft::WRL::ComPtr<ID3D12PipelineState> depth_copy_pipeline;
   // A depth SRV and a shared depth UAV for each input slot.
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> depth_copy_heap;
+  // Written by scene draws. In RENDER_TARGET while is_motion_target_open, else in COMMON.
+  Microsoft::WRL::ComPtr<ID3D12Resource> motion_texture;
+  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> motion_rtv_heap;
+  bool is_motion_target_open = false;
   std::chrono::steady_clock::time_point start_time;
   // Set when the helper becomes ready.
   bool has_dlaa = false;
@@ -284,7 +288,20 @@ static bool PrepareFrame(ID3D12Device* device, uint32_t width, uint32_t height) 
         &default_heap, D3D12_HEAP_FLAG_SHARED, &texture_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(&session->depth_texture));
   }
+  if (SUCCEEDED(result)) {
+    texture_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    texture_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    const D3D12_CLEAR_VALUE clear_value = {.Format = texture_desc.Format};
+    result = device->CreateCommittedResource(
+        &default_heap, D3D12_HEAP_FLAG_SHARED, &texture_desc, D3D12_RESOURCE_STATE_COMMON, &clear_value,
+        IID_PPV_ARGS(&session->motion_texture));
+  }
   if (FAILED(result)) return fail("Shared texture creation", result);
+  const D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1u};
+  result = device->CreateDescriptorHeap(&rtv_heap_desc, IID_PPV_ARGS(&session->motion_rtv_heap));
+  if (FAILED(result)) return fail("Motion target view creation", result);
+  device->CreateRenderTargetView(session->motion_texture.Get(), nullptr,
+                                 session->motion_rtv_heap->GetCPUDescriptorHandleForHeapStart());
   result = device->CreateFence(0u, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&session->input_fence));
   if (SUCCEEDED(result)) {
     result = device->CreateFence(0u, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&session->output_fence));
@@ -432,6 +449,11 @@ static void RecordInput(ID3D12Device* device,
                         ID3D12Resource* depth_buffer,
                         D3D12_RESOURCE_STATES depth_state,
                         uint32_t slot_index) {
+  if (std::exchange(bridge_state.session->is_motion_target_open, false)) {
+    const auto motion_barrier = MakeTransition(bridge_state.session->motion_texture.Get(),
+                                               D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+    list->ResourceBarrier(1u, &motion_barrier);
+  }
   auto* input_texture = bridge_state.session->input_texture.Get();
   const std::array<D3D12_RESOURCE_BARRIER, 2u> barriers = {
       MakeTransition(input_texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
