@@ -117,7 +117,7 @@ float3 ToneMapPrism(float3 color, float peak_ratio) {
 
 
 
-float3 ToneMapLMS(float3 untonemapped) {
+float3 ToneMapLMS(float3 untonemapped, bool is_gamma_applied_after = true) {
   if (RENODX_TONE_MAP_TYPE == 0.f) {
     return untonemapped;
   }
@@ -134,11 +134,15 @@ float3 ToneMapLMS(float3 untonemapped) {
   float3 bt709_tonemapped;
   float peak_ratio = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
 
-  if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_2) {
-    peak_ratio = renodx::color::correct::Gamma(peak_ratio, true, 2.2f);
-
-  } else if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_4) {
-    peak_ratio = renodx::color::correct::Gamma(peak_ratio, true, 2.4f);
+  // Raise the ceiling only when a later gamma step will lower it again.
+  if (is_gamma_applied_after) {
+    if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_2) {
+      peak_ratio = renodx::color::correct::Gamma(peak_ratio, true, 2.2f);
+    } else if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_4) {
+      peak_ratio = renodx::color::correct::Gamma(peak_ratio, true, 2.4f);
+    } else if (RENODX_GAMMA_CORRECTION == 3.f) {
+      peak_ratio = renodx::color::correct::Gamma(peak_ratio, true, 2.3f);
+    }
   }
 
   if (RENODX_TONE_MAP_TYPE == 1.f) {
@@ -188,6 +192,9 @@ float3 ToneMapLMS(float3 untonemapped) {
     config.tone_map_type = 3.f;  // RenoDRT otherwise its ACES
     config.tone_map_per_channel = 1.f;
     config.reno_drt_tone_map_method = shader_injection.renodrt_tone_map_type;
+    // peak_ratio already accounts for gamma.
+    config.peak_white_nits = peak_ratio * RENODX_DIFFUSE_WHITE_NITS;
+    config.gamma_correction = renodx::draw::GAMMA_CORRECTION_NONE;
 
     float3 bt709_tonemapped_per_channel = renodx::draw::ToneMapPass(untonemapped_graded_dechroma, config);
 
@@ -197,6 +204,8 @@ float3 ToneMapLMS(float3 untonemapped) {
     config.tone_map_type = 3.f;  // RenoDRT otherwise its ACES
     config.tone_map_per_channel = 0.f;
     config.reno_drt_tone_map_method = shader_injection.renodrt_tone_map_type;
+    config.peak_white_nits = peak_ratio * RENODX_DIFFUSE_WHITE_NITS;
+    config.gamma_correction = renodx::draw::GAMMA_CORRECTION_NONE;
 
     bt709_tonemapped = renodx::draw::ToneMapPass(untonemapped_graded_dechroma, config);
 
@@ -230,6 +239,8 @@ float3 ToneMapLMSHueShift(float3 untonemapped) {
 
   } else if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_4) {
     peak_ratio = renodx::color::correct::Gamma(peak_ratio, true, 2.4f);
+  } else if (RENODX_GAMMA_CORRECTION == 3.f) {
+    peak_ratio = renodx::color::correct::Gamma(peak_ratio, true, 2.3f);
   }
 
   if (RENODX_TONE_MAP_TYPE == 1.f) {
@@ -282,6 +293,9 @@ float3 ToneMapLMSHueShift(float3 untonemapped) {
     config.tone_map_type = 3.f;  // RenoDRT otherwise its ACES
     config.tone_map_per_channel = 2.f;
     config.reno_drt_tone_map_method = shader_injection.renodrt_tone_map_type;
+    // peak_ratio already accounts for gamma.
+    config.peak_white_nits = peak_ratio * RENODX_DIFFUSE_WHITE_NITS;
+    config.gamma_correction = renodx::draw::GAMMA_CORRECTION_NONE;
 
     float3 bt709_tonemapped_max_channel = renodx::draw::ToneMapPass(untonemapped_graded_dechroma, config);
 

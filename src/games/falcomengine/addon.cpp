@@ -16,6 +16,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/platform.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
@@ -366,11 +367,18 @@ renodx::utils::settings::Settings settings = {
         .key = "GammaCorrection",
         .binding = &shader_injection.gamma_correction,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 3.f,
+        // These games output gamma 2.3; the others default to 2.2.
+        .default_value = []() {
+          const auto process_name = renodx::utils::platform::GetCurrentProcessPath().filename().string();
+          for (const char* name : {"kuro.exe", "kuro2.exe", "sora_1st.exe", "sora_2nd.exe", "ysx.exe"}) {
+            if (_stricmp(process_name.c_str(), name) == 0) return 3.f;
+          }
+          return 1.f;
+        }(),
         .label = "Gamma Correction",
         .section = "Tone Mapping",
         .tooltip = "Emulates a display EOTF.",
-        .labels = {"Off", "2.2", "BT.1886", "Falcom (2.3)"},
+        .labels = {"Off", "2.2", "BT.1886", "2.3"},
         .is_visible = []() { return current_settings_mode >= 1; },
     },
     

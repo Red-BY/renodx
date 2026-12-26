@@ -43,7 +43,7 @@ void main(
       } else if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_4) {
         r0.rgb = renodx::color::correct::GammaSafe(r0.rgb, false, 2.4f);
       } else if (RENODX_GAMMA_CORRECTION == 3.f) {
-        float gamma_value = 2.20000005;
+        float gamma_value = 2.3f;
         r0.rgb = renodx::color::correct::GammaSafe(r0.rgb, false, gamma_value);
       }
 
@@ -147,7 +147,7 @@ void main(
       } else if (RENODX_GAMMA_CORRECTION == renodx::draw::GAMMA_CORRECTION_GAMMA_2_4) {
         r0.rgb = renodx::color::correct::GammaSafe(r0.rgb, false, 2.4f);
       } else if (RENODX_GAMMA_CORRECTION == 3.f) {
-        r0.rgb = renodx::color::correct::GammaSafe(r0.rgb, false, 2.2f);
+        r0.rgb = renodx::color::correct::GammaSafe(r0.rgb, false, 2.3f);
       }
 
       o0 = r0;
