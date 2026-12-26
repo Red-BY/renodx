@@ -2,6 +2,7 @@
 #include "./shared.h"
 #include "lms_matrix.hlsl"
 #include "./macleod_boynton.hlsli"
+#include "./prism.hlsl"
 
 float3 srgbDecode(float3 color) {
   if (RENODX_TONE_MAP_TYPE == 0 || shader_injection.bloom == 0.f) {
@@ -106,6 +107,14 @@ float3 GammaCorrectHuePreserving(float3 incorrect_color, float gamma = 2.2f) {
   return result;
 }
 
+float3 ToneMapPrism(float3 color, float peak_ratio) {
+  renodx::tonemap::prism::Config prism_config = renodx::tonemap::prism::config::CreateResolved(peak_ratio);
+  prism_config.contrast = shader_injection.tone_map_lms_contrast;
+  prism_config.saturation = shader_injection.tone_map_lms_vibrancy;
+
+  return renodx::tonemap::prism::BT709(color, prism_config);
+}
+
 
 
 float3 ToneMapLMS(float3 untonemapped) {
@@ -168,6 +177,8 @@ float3 ToneMapLMS(float3 untonemapped) {
         1.0f,                                     // adaptation_contrast
         1,                                        // naka rushton
         shader_injection.tone_map_lms_vibrancy);  // cone_response_exponent
+  } else if (RENODX_TONE_MAP_TYPE == 3.f) {
+    bt709_tonemapped = ToneMapPrism(untonemapped_graded_dechroma, peak_ratio);
   } else {
     untonemapped_graded_dechroma = LMS_Vibrancy(untonemapped_graded_dechroma, shader_injection.tone_map_lms_vibrancy, shader_injection.tone_map_lms_contrast);
 
@@ -260,6 +271,8 @@ float3 ToneMapLMSHueShift(float3 untonemapped) {
     // bt709_tonemapped = CorrectHueAndPurityMBGated(bt709_tonemapped, bt709_tonemapped_max_channel, strength, 0.18f, 1.f, strength);
     // bt709_tonemapped = CorrectHueAndPurityMBFullStrength(bt709_tonemapped, bt709_tonemapped_max_channel);
 
+  } else if (RENODX_TONE_MAP_TYPE == 3.f) {
+    bt709_tonemapped = ToneMapPrism(untonemapped_graded_dechroma, peak_ratio);
   } else {
     untonemapped_graded_dechroma = LMS_Vibrancy(untonemapped_graded_dechroma, shader_injection.tone_map_lms_vibrancy, shader_injection.tone_map_lms_contrast);
 

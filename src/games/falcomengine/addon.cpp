@@ -283,7 +283,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the tone mapper type",
         // .labels = {"Vanilla", "Frostbite", "DICE", "Reinhard", "ExponentialRollOff", "Bezier"},
         // .labels = {"Vanilla", "Frostbite", "DICE", "Hermite", "Mass Effect", "Neutwo", "PsychoV"},
-        .labels = {"Vanilla", "PsychoV", "RenoDRT"},
+        .labels = {"Vanilla", "PsychoV", "RenoDRT", "Prism"},
         .is_visible = []() { return current_settings_mode >= 1; },
     },
     new renodx::utils::settings::Setting{
