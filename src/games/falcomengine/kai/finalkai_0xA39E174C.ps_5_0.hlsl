@@ -128,7 +128,10 @@ void main(
     // r0.xyz = log2(r0.xyz);
     // r0.xyz = gamma * r0.xyz;
     // o0.xyz = exp2(r0.xyz);
-    r0.rgb = renodx::math::SafePow(r0.rgb, gamma);
+    // CUSTOM: The addon's Game Brightness replaces the game's Screen Brightness
+    if (RENODX_TONE_MAP_TYPE == 0.f) {
+      r0.rgb = renodx::math::SafePow(r0.rgb, gamma);
+    }
 
     if (RENODX_TONE_MAP_TYPE > 0) {
       r0.rgb = renodx::color::srgb::DecodeSafe(r0.rgb);
