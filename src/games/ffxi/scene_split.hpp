@@ -334,7 +334,7 @@ static void OnBarrier(reshade::api::command_list* cmd_list,
     if (resources[i].handle == 0u || old_states[i] == new_states[i]) continue;
     if (is_tracking_depth) {
       split_state.depth_buffer_usages.modify_if(resources[i].handle, [&](auto& entry) {
-        auto& usage = entry.second;
+        auto& [handle, usage] = entry;
         // ReShade does not tell which subresource changes. A different old state means that the planes differ.
         const bool is_expected = (usage == reshade::api::resource_usage::undefined || usage == old_states[i]);
         usage = (is_expected && old_states[i] != reshade::api::resource_usage::undefined
@@ -718,7 +718,10 @@ static bool TrySplitAtSceneBlit(reshade::api::command_list* cmd_list,
       const D3D12_RESOURCE_DESC desc = depth_buffer->GetDesc();
       auto usage = reshade::api::resource_usage::undefined;
       split_state.depth_buffer_usages.if_contains(inputs.depth_buffer_handle,
-                                                  [&usage](const auto& entry) { usage = entry.second; });
+                                                  [&usage](const auto& entry) {
+                                                    const auto& [handle, tracked_usage] = entry;
+                                                    usage = tracked_usage;
+                                                  });
       if (desc.Format != DXGI_FORMAT_R24G8_TYPELESS || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
           || desc.SampleDesc.Count != 1u || desc.Width != scene_desc.Width || desc.Height != scene_desc.Height) {
         LogOnce(&split_state, SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER, "Scene depth skipped: ",
