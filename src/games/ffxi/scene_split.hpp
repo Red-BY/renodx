@@ -628,6 +628,14 @@ static void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeli
     if (found == pipelines.end()) return;
     motion_pipeline = found->second.pipeline;
     pipelines.erase(found);
+    // A new pipeline can get the same handle.
+    if (motion_pipeline.handle != 0u) {
+      for (auto& [cmd_list, list] : split_state.lists) {
+        if (list.motion_pipeline == motion_pipeline) {
+          list.motion_pipeline = {0u};
+        }
+      }
+    }
   }
   if (motion_pipeline.handle != 0u) {
     device->destroy_pipeline(motion_pipeline);
@@ -1368,7 +1376,13 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   }
   // The split is certain from here on. The rest of this frame has no jitter.
   split_state.jitter = {};
-  split_state.object_motion_status.store(ObjectMotionStatus::OFF, std::memory_order_relaxed);
+  // The split list gets the game's own state back below. Other lists can still have the motion state.
+  const bool has_other_motion_list = std::ranges::any_of(split_state.lists, [&list](const auto& entry) {
+    const auto& other = entry.second;
+    return &other != &list && (other.is_motion_target_bound || other.motion_pipeline.handle != 0u);
+  });
+  split_state.object_motion_status.store(
+      (has_other_motion_list ? ObjectMotionStatus::RESTORING : ObjectMotionStatus::OFF), std::memory_order_relaxed);
   // More draws go into the Scene Buffer after a text split, so its blit resets the inputs.
   if (!is_text_split) {
     ResetFrameInputs(&split_state);
