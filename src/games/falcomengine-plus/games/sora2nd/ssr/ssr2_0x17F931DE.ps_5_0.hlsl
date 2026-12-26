@@ -86,12 +86,15 @@ Texture2D<uint4> mrtTexture0 : register(t4);
 Texture3D<float2> dynCubeIsfastNoiseTex : register(t5);  // IS-FAST volume (128x128x32 RG8), pushed when usable
 TextureCube<float4> texEnvMap_g : register(t17);
 TextureCube<float4> dynCubeHistPosTex : register(t29);
+StructuredBuffer<float4> dynCubeWorldBoxBounds : register(t54);  // persistent world-space AABB [0]=(min,valid) [1]=(max,spare)
+Texture2D<float4> dynCubeCaptureCamTex : register(t55);          // exact capture camera position (xyz, w=valid)
 TextureCube<float4> dynCubeVanillaTex : register(t30);
 Texture2D<float4> ptReflTexture : register(t48);  // world/pt M4 traced reflection, bound while pt_refl_bound
 Texture2D<float4> wrvWaterTex : register(t52);  // WRV M3.4 water reflection, bound while wrv_water_bound
 
 #include "../../../shared.h"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
+#include "../../../customshaders/dyncube/dyncube_spatial.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
 
 // Static point-clamp sampler for the IS-FAST noise volume (mirrors the custom
@@ -331,7 +334,7 @@ void main(
    float waterSampleMip;
    DynCubeSampleDynamic(
        texEnvMap_g, DynCubeCubeSampler,
-       waterR, 0.0,
+       DynCubeSpatialCorrectDir(dynCubeWorldBoxBounds, dynCubeCaptureCamTex, waterPos, camPos, waterR), 0.0,
        waterDynCol, waterFinalDir,
        waterNumLevels, waterSampleMip);
   dynCubeReflDir = waterFinalDir;

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -29,11 +31,14 @@
 #include "./game_objects.hpp"
 #include "./options.hpp"
 #include "./pattern_scan.hpp"
+#include "./video_memory.hpp"
 #ifdef FATE_EXTRA_TRACY
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 namespace fate_extra::early_files {
+
+using namespace std::string_view_literals;
 
 struct GameString {
   const wchar_t* data = nullptr;
@@ -63,6 +68,7 @@ struct State {
   RequestLoadFn request_load = nullptr;
   ReadFileFn read_file = nullptr;
   const uint8_t* loader_pointer_address = nullptr;
+  const uint8_t* loader_vtable = nullptr;
   const uint8_t* registry_pointer_address = nullptr;
   reshade::api::device* device = nullptr;
   ID3D12Device* native_device = nullptr;
@@ -70,6 +76,7 @@ struct State {
   bool installed = false;
   bool scanned = false;
   bool list_loaded = false;
+  bool package_loading_off = false;
 
   std::mutex mutex;
   std::wstring list_file_path;
@@ -89,6 +96,7 @@ struct State {
   std::wstring in_flight_package;
   uint64_t in_flight_name = 0u;
   int32_t in_flight_ticks = 0;
+  int32_t in_flight_missing_idle_ticks = 0;
 
   std::unordered_set<std::wstring> known_fonts_set;
   std::vector<std::wstring> known_fonts;
@@ -98,6 +106,9 @@ struct State {
   uint64_t held_font_bytes = 0u;
 
   std::vector<void*> kept_assets;
+#ifdef FATE_EXTRA_TRACY
+  std::atomic<std::size_t> kept_asset_count{0};
+#endif
   bool active = false;
 #ifdef FATE_EXTRA_TRACY
   bool logged_complete = false;
@@ -123,7 +134,10 @@ struct State {
   bool video_memory_warned = false;
   bool video_memory_paused = false;
   bool video_memory_pause_warned = false;
+  bool video_memory_released = false;
+  int32_t low_free_check_count = 0;
   std::chrono::steady_clock::time_point video_memory_retry_time{};
+  std::chrono::steady_clock::time_point last_release_check{};
 #ifdef FATE_EXTRA_TRACY
   bool video_memory_start_valid = false;
   uint64_t video_memory_start_usage = 0u;
@@ -139,6 +153,9 @@ inline constexpr double LOAD_PACKAGE_SLOW_MS = 0.3;
 inline constexpr double SLOW_TICK_MS = 18.0;
 inline constexpr double START_DELAY_SECONDS = 5.0;
 inline constexpr int32_t PACKAGE_GIVE_UP_TICKS = 600;
+// LoadPackage only raises the queued counter; slot 0x60's count rises later when the loader thread takes the
+// request, so a 0 count right after a request can belong to a package that exists.
+inline constexpr int32_t PACKAGE_MISSING_GIVE_UP_TICKS = 30;
 inline constexpr std::size_t MAX_LEARNED_PACKAGES = 500u;
 inline constexpr std::size_t MAX_FOLDER_PACKAGES = 1500u;
 inline constexpr int32_t MAX_ALREADY_PRESENT_PER_TICK = 8;
@@ -146,6 +163,8 @@ inline constexpr uint64_t MAX_HELD_FONT_BYTES = 64ull * 1024ull * 1024ull;
 inline constexpr uint64_t MAX_EARLY_LOAD_BYTES = 1024ull * 1024ull * 1024ull;
 inline constexpr uint64_t MAX_EARLY_LOAD_SAMPLE_BYTES = 32ull * 1024ull * 1024ull;
 inline constexpr uint64_t MIN_AVAILABLE_PHYSICAL_BYTES = 4ull * 1024ull * 1024ull * 1024ull;
+inline constexpr uint64_t RELEASE_FREE_BYTES = 768ull * 1024ull * 1024ull;
+inline constexpr int32_t RELEASE_LOW_FREE_CHECKS = 3;
 
 inline constexpr std::array<int, 24> LOAD_PACKAGE_PATTERN = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8D, 0xAC,
@@ -169,6 +188,70 @@ inline constexpr std::array<int, 82> READ_FILE_PATTERN = {
     0x48, 0x85, 0xC0, 0x75, 0x10, 0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x8B, 0x74, 0x24, 0x38, 0x48,
     0x83, 0xC4, 0x20, 0x5F, 0xC3, 0x48, 0x8B, 0x00, 0x48, 0x8B, 0xCF, 0xFF, 0x50, 0x30, 0x44, 0x8B,
     0x46, 0x0C,
+};
+
+inline constexpr std::array<int, 32> PACKAGE_MAP_FLAG_PATTERN = {
+    0x48, 0x8B, 0x41, 0x30, 0x4C, 0x39, 0xA0, 0xB8, 0x00, 0x00, 0x00, 0x75, 0x07, 0x48, 0x89, 0x88, 0xB8,
+    0x00, 0x00, 0x00, 0xE8, -1, -1, -1, -1, 0x81, 0x48, 0x50, 0x00, 0x00, 0x02, 0x00,
+};
+
+inline constexpr std::array<int, 29> OBJECT_LOAD_FLAGS_PATTERN = {
+    0x44, 0x0F, 0xB6, 0xCA, 0x4C, 0x8B, 0xC1, 0x48, 0x85, 0xC9, 0x75, 0x03, 0x32, 0xC0, 0xC3, 0xF7, 0x41,
+    0x08, 0x00, 0x34, 0x00, 0x00, 0x75, -1, 0x8B, 0x41, 0x0C, 0x3B, 0x05,
+};
+
+inline constexpr std::array<int, 52> LOADER_CONSTRUCTOR_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56,
+    0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, -1, -1, -1, -1, 0x48, 0x33, 0xC4, 0x48, 0x89,
+    0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x33, 0xF6, 0x4C, 0x89, 0x41, 0x10, 0x48, 0x89, 0x71, 0x18,
+};
+
+inline constexpr std::array<int, 44> LOAD_PERCENT_CALL_SITE_PATTERN = {
+    0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x4D, 0x80, 0xE8, -1, -1, -1, -1, 0x48, 0x8D, 0x4D, 0x80,
+    0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0x4D, 0xB8, 0x0F, 0x28, 0xF0, 0x48, 0x85, 0xC9, 0x74, 0x05, 0xE8, -1,
+    -1, -1, -1, 0x0F, 0x2F, 0xF7,
+};
+
+inline constexpr std::array<int, 31> GET_ASSETS_BY_PATH_CALL_PATTERN = {
+    0xFF, 0x53, 0x20, 0x48, 0x8B, 0x4D, 0xE7, 0x48, 0x63, 0x75, 0xEF, 0x4C, 0x8D, 0x34, 0x76, 0x49, 0xC1,
+    0xE6, 0x05, 0x4C, 0x03, 0xF1, 0x49, 0x3B, 0xCE, 0x74, -1, 0x48, 0x8D, 0x59, 0x08,
+};
+
+inline constexpr std::array<int, 34> ASSET_DATA_CONSTRUCTOR_PATTERN = {
+    0x48, 0x89, 0x5C, 0x24, 0x20, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x33, 0xC0, 0x48, 0xC7,
+    0x41, 0x54, 0x02, 0x00, 0x00, 0x00, 0x48, 0x89, 0x01, 0x41, 0x0F, 0xB6, 0xF0, 0x48, 0x89, 0x41, 0x08,
+};
+
+// RequestLoad: loader global load, delegate size, LoadPackage vtable slot.
+inline constexpr std::array<pattern_scan::ByteCheck, 3> REQUEST_LOAD_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x66u, .bytes = "\x48\x8B\x35"sv},
+    pattern_scan::ByteCheck{.offset = 0x84u, .bytes = "\x44\x39\x7B\x08"sv},
+    pattern_scan::ByteCheck{.offset = 0xE4u, .bytes = "\x41\xFF\x52\x20"sv},
+};
+
+// Loader constructor: lea of the loader interface vtable, stored at object+8.
+inline constexpr std::array<pattern_scan::ByteCheck, 2> LOADER_CONSTRUCTOR_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x41u, .bytes = "\x48\x8D\x05"sv},
+    pattern_scan::ByteCheck{.offset = 0x4Cu, .bytes = "\x48\x89\x41\x08"sv},
+};
+
+// GetAsyncLoadPercentage thunk: loader global, then vtable slot 0x68.
+inline constexpr std::array<pattern_scan::ByteCheck, 2> LOADER_PERCENT_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x00u, .bytes = "\x48\x8B\xD1\x48\x8B\x0D"sv},
+    pattern_scan::ByteCheck{.offset = 0x0Au, .bytes = "\x48\x8B\x01\x48\xFF\x60\x68"sv},
+};
+
+// GetNumAsyncPackages: atomic read of the loading package count at +0x2B4.
+inline constexpr std::array<pattern_scan::ByteCheck, 1> GET_NUM_ASYNC_PACKAGES_CHECKS = {
+    pattern_scan::ByteCheck{
+        .offset = 0x00u, .bytes = "\x33\xD2\x33\xC0\xF0\x0F\xB1\x91\xB4\x02\x00\x00\xC3"sv},
+};
+
+// FAssetData constructor: package name and class name FNames.
+inline constexpr std::array<pattern_scan::ByteCheck, 2> ASSET_DATA_CONSTRUCTOR_CHECKS = {
+    pattern_scan::ByteCheck{.offset = 0x9Fu, .bytes = "\x48\x8B\x48\x18\x48\x89\x4B\x08"sv},
+    pattern_scan::ByteCheck{
+        .offset = 0x123u, .bytes = "\x48\x8B\x47\x10\x48\x8B\x48\x18\x48\x89\x4B\x20"sv},
 };
 
 inline std::string WideToUtf8(const std::wstring& text) {
@@ -235,9 +318,7 @@ inline bool GetPrivateMemoryBytes(uint64_t* bytes) {
 
 inline bool QueryLocalVideoMemory(DXGI_QUERY_VIDEO_MEMORY_INFO* info) {
   if (state.video_memory_adapter == nullptr) return false;
-  *info = {};
-  if (FAILED(state.video_memory_adapter->QueryVideoMemoryInfo(
-          0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, info))) {
+  if (!video_memory::QueryUsage(state.video_memory_adapter.Get(), info)) {
     if (!state.video_memory_warned) {
       state.video_memory_warned = true;
       renodx::utils::log::w(
@@ -246,6 +327,23 @@ inline bool QueryLocalVideoMemory(DXGI_QUERY_VIDEO_MEMORY_INFO* info) {
     return false;
   }
   return true;
+}
+
+inline int32_t NextLowFreeCheckCount(
+    bool query_ok, const DXGI_QUERY_VIDEO_MEMORY_INFO& info, int32_t count) {
+  if (!query_ok || info.Budget == 0u) return 0;
+  if (video_memory::FreeBytes(info) >= RELEASE_FREE_BYTES) return 0;
+  return count + 1;
+}
+
+inline void ReleaseKeptAssets() {
+  for (void* asset : state.kept_assets) {
+    game_objects::Release(asset);
+  }
+  state.kept_assets.clear();
+#ifdef FATE_EXTRA_TRACY
+  state.kept_asset_count.store(0u, std::memory_order_relaxed);
+#endif
 }
 
 inline void* __fastcall HookLoadPackage(
@@ -352,14 +450,12 @@ inline bool OnGameTick(double previous_tick_ms) {
   if (options::load_files_early == 0.f) {
     if (state.active) {
       state.active = false;
-      for (void* asset : state.kept_assets) {
-        game_objects::Release(asset);
-      }
-      state.kept_assets.clear();
+      ReleaseKeptAssets();
       state.package_in_flight = false;
       state.in_flight_package.clear();
       state.in_flight_name = 0u;
       state.in_flight_ticks = 0;
+      state.in_flight_missing_idle_ticks = 0;
       state.in_flight_memory_valid = false;
       state.learned_cursor = 0u;
       state.folder_packages.clear();
@@ -381,7 +477,10 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.video_memory_warned = false;
       state.video_memory_paused = false;
       state.video_memory_pause_warned = false;
+      state.video_memory_released = false;
+      state.low_free_check_count = 0;
       state.video_memory_retry_time = {};
+      state.last_release_check = {};
 #ifdef FATE_EXTRA_TRACY
       state.video_memory_start_valid = false;
       state.video_memory_start_usage = 0u;
@@ -399,6 +498,37 @@ inline bool OnGameTick(double previous_tick_ms) {
     state.active = true;
     state.first_tick_time = now;
   }
+  if (!state.kept_assets.empty()
+      && (state.last_release_check == std::chrono::steady_clock::time_point{}
+          || now - state.last_release_check >= std::chrono::seconds(1))) {
+    state.last_release_check = now;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    const bool query_ok = QueryLocalVideoMemory(&info);
+    state.low_free_check_count =
+        NextLowFreeCheckCount(query_ok, info, state.low_free_check_count);
+    if (state.low_free_check_count >= RELEASE_LOW_FREE_CHECKS) {
+#ifdef FATE_EXTRA_TRACY
+      const std::size_t released_count = state.kept_assets.size();
+#endif
+      ReleaseKeptAssets();
+      state.video_memory_released = true;
+      state.low_free_check_count = 0;
+      state.package_in_flight = false;
+      state.in_flight_package.clear();
+      state.in_flight_name = 0u;
+      state.in_flight_ticks = 0;
+      state.in_flight_missing_idle_ticks = 0;
+      state.in_flight_memory_valid = false;
+#ifdef FATE_EXTRA_TRACY
+      renodx::utils::log::w(
+          "fate-extra early_files: released ", released_count,
+          " kept packages because video memory is low (",
+          static_cast<double>(video_memory::FreeBytes(info)) / (1024.0 * 1024.0),
+          " MB free of ", static_cast<double>(info.Budget) / (1024.0 * 1024.0),
+          " MB); stopped requesting packages for this session.");
+#endif
+    }
+  }
   if (previous_tick_ms > SLOW_TICK_MS) return false;
   if (!state.work_started) {
     const double delay = std::chrono::duration<double>(now - state.first_tick_time).count();
@@ -408,35 +538,7 @@ inline bool OnGameTick(double previous_tick_ms) {
     state.work_start_time = now;
 #endif
     if (state.video_memory_adapter == nullptr && state.native_device != nullptr) {
-      HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
-      auto create_factory =
-          dxgi == nullptr
-              ? nullptr
-              : reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
-      Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-      if (create_factory != nullptr
-          && SUCCEEDED(create_factory(IID_PPV_ARGS(factory.GetAddressOf())))
-          && factory != nullptr) {
-        const LUID adapter_luid = state.native_device->GetAdapterLuid();
-        for (UINT index = 0u;; ++index) {
-          Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-          if (FAILED(factory->EnumAdapters1(index, adapter.GetAddressOf()))
-              || adapter == nullptr) {
-            break;
-          }
-          DXGI_ADAPTER_DESC1 desc = {};
-          if (FAILED(adapter->GetDesc1(&desc))) continue;
-          if (desc.AdapterLuid.LowPart != adapter_luid.LowPart
-              || desc.AdapterLuid.HighPart != adapter_luid.HighPart) {
-            continue;
-          }
-          Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
-          if (SUCCEEDED(adapter.As(&adapter3))) {
-            state.video_memory_adapter = adapter3;
-          }
-          break;
-        }
-      }
+      state.video_memory_adapter = video_memory::FindAdapter(state.native_device);
     }
     if (state.video_memory_adapter == nullptr) {
       if (!state.video_memory_warned) {
@@ -460,12 +562,33 @@ inline bool OnGameTick(double previous_tick_ms) {
 
   bool did_work = false;
 
-  if (state.package_in_flight) {
+  if (!state.video_memory_released && !state.package_loading_off && state.loader_pointer_address != nullptr) {
+    void* loader = nullptr;
+    std::memcpy(&loader, state.loader_pointer_address, sizeof(loader));
+    if (loader != nullptr) {
+      void** vtable = nullptr;
+      std::memcpy(&vtable, loader, sizeof(vtable));
+      if (reinterpret_cast<const uint8_t*>(vtable) != state.loader_vtable) {
+        state.package_loading_off = true;
+        state.package_in_flight = false;
+        state.in_flight_package.clear();
+        state.in_flight_name = 0u;
+        state.in_flight_ticks = 0;
+        state.in_flight_missing_idle_ticks = 0;
+        state.in_flight_memory_valid = false;
+        renodx::utils::log::w(
+            "fate-extra early_files: loader vtable does not match; early package loading unavailable.");
+      }
+    }
+  }
+
+  if (!state.video_memory_released && !state.package_loading_off && state.package_in_flight) {
     ++state.in_flight_ticks;
     bool finished = false;
     bool loader_idle = false;
     void* package_object = game_objects::Find(state.in_flight_package);
     if (package_object != nullptr && state.loader_pointer_address != nullptr) {
+      state.in_flight_missing_idle_ticks = 0;
       void* loader = nullptr;
       std::memcpy(&loader, state.loader_pointer_address, sizeof(loader));
       if (loader != nullptr) {
@@ -484,6 +607,26 @@ inline bool OnGameTick(double previous_tick_ms) {
             }
           }
         }
+      }
+    } else {
+      bool missing_loader_idle = false;
+      if (package_object == nullptr && state.loader_pointer_address != nullptr) {
+        void* loader = nullptr;
+        std::memcpy(&loader, state.loader_pointer_address, sizeof(loader));
+        if (loader != nullptr) {
+          void** vtable = nullptr;
+          std::memcpy(&vtable, loader, sizeof(vtable));
+          if (vtable != nullptr) {
+            const auto count_fn = reinterpret_cast<int32_t(__fastcall*)(void*)>(
+                vtable[0x60 / sizeof(void*)]);
+            missing_loader_idle = count_fn != nullptr && count_fn(loader) == 0;
+          }
+        }
+      }
+      if (package_object == nullptr && missing_loader_idle) {
+        ++state.in_flight_missing_idle_ticks;
+      } else {
+        state.in_flight_missing_idle_ticks = 0;
       }
     }
     if (finished) {
@@ -512,6 +655,7 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.in_flight_package.clear();
       state.in_flight_name = 0u;
       state.in_flight_ticks = 0;
+      state.in_flight_missing_idle_ticks = 0;
 #ifdef FATE_EXTRA_TRACY
       ++state.loaded_count;
 #endif
@@ -521,17 +665,82 @@ inline bool OnGameTick(double previous_tick_ms) {
       if (!map_package && asset != nullptr) {
         if (game_objects::Keep(asset)) {
           state.kept_assets.push_back(asset);
+#ifdef FATE_EXTRA_TRACY
+          state.kept_asset_count.store(state.kept_assets.size(), std::memory_order_relaxed);
+#endif
         }
       } else {
 #ifdef FATE_EXTRA_TRACY
         ++state.skipped_count;
 #endif
       }
+    } else if (state.in_flight_missing_idle_ticks >= PACKAGE_MISSING_GIVE_UP_TICKS) {
+      const std::wstring package = state.in_flight_package;
+      state.package_in_flight = false;
+      state.in_flight_package.clear();
+      state.in_flight_name = 0u;
+      state.in_flight_ticks = 0;
+      state.in_flight_missing_idle_ticks = 0;
+      state.in_flight_memory_valid = false;
+#ifdef FATE_EXTRA_TRACY
+      ++state.skipped_count;
+#endif
+      const std::string saved_line = "file " + WideToUtf8(package);
+      if (!state.list_file_path.empty()) {
+        std::ifstream file(state.list_file_path, std::ios::binary);
+        if (file) {
+          std::vector<std::string> kept_lines;
+          bool removed_line = false;
+          std::string line;
+          while (std::getline(file, line)) {
+            std::string content = line;
+            if (!content.empty() && content.back() == '\r') content.pop_back();
+            if (content == saved_line) {
+              removed_line = true;
+              continue;
+            }
+            kept_lines.push_back(line);
+          }
+          if (removed_line) {
+            std::ofstream output(state.list_file_path, std::ios::binary | std::ios::trunc);
+            if (output) {
+              for (const auto& kept : kept_lines) {
+                output << kept << '\n';
+              }
+              output.flush();
+            }
+            if (!output && !state.list_write_warned) {
+              state.list_write_warned = true;
+              renodx::utils::log::w("fate-extra early_files: failed to write the learned list file.");
+            }
+          }
+        }
+      }
+      if (state.learned_package_set.erase(package) > 0u) {
+        const auto it = std::find(
+            state.learned_packages.begin(), state.learned_packages.end(), package);
+        if (it != state.learned_packages.end()) {
+          const std::size_t index =
+              static_cast<std::size_t>(it - state.learned_packages.begin());
+          state.learned_packages.erase(it);
+          if (index < state.learned_cursor) {
+            --state.learned_cursor;
+          }
+        }
+      }
+      {
+        const std::unique_lock lock(state.mutex);
+        state.pending_list_lines.erase(
+            std::remove(
+                state.pending_list_lines.begin(), state.pending_list_lines.end(), saved_line),
+            state.pending_list_lines.end());
+      }
     } else if (state.in_flight_ticks >= PACKAGE_GIVE_UP_TICKS) {
       state.package_in_flight = false;
       state.in_flight_package.clear();
       state.in_flight_name = 0u;
       state.in_flight_ticks = 0;
+      state.in_flight_missing_idle_ticks = 0;
       state.in_flight_memory_valid = false;
 #ifdef FATE_EXTRA_TRACY
       ++state.skipped_count;
@@ -539,7 +748,7 @@ inline bool OnGameTick(double previous_tick_ms) {
     }
   }
 
-  if (!state.package_in_flight) {
+  if (!state.video_memory_released && !state.package_loading_off && !state.package_in_flight) {
     if (state.learned_cursor >= state.learned_packages.size() && !state.folder_fetched) {
       if (state.registry_pointer_address == nullptr) {
         state.folder_fetched = true;
@@ -666,6 +875,9 @@ inline bool OnGameTick(double previous_tick_ms) {
       if (ready) {
         if (game_objects::Keep(asset)) {
           state.kept_assets.push_back(asset);
+#ifdef FATE_EXTRA_TRACY
+          state.kept_asset_count.store(state.kept_assets.size(), std::memory_order_relaxed);
+#endif
         }
 #ifdef FATE_EXTRA_TRACY
         ++state.already_present_count;
@@ -760,6 +972,7 @@ inline bool OnGameTick(double previous_tick_ms) {
       state.in_flight_package = package;
       state.in_flight_name = game_objects::MakeName(package.c_str());
       state.in_flight_ticks = 0;
+      state.in_flight_missing_idle_ticks = 0;
       advance_cursor();
       did_work = true;
       break;
@@ -879,38 +1092,96 @@ inline void OnInitDevice(reshade::api::device* device) {
       renodx::utils::log::w("fate-extra early_files: main module .text section is unavailable; Load Files Early unavailable.");
       return;
     }
+    const auto* const module_base =
+        reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
+    const auto* const nt =
+        reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
+    const uintptr_t module_begin = reinterpret_cast<uintptr_t>(module_base);
+    const uintptr_t module_end = module_begin + nt->OptionalHeader.SizeOfImage;
+
     const uint8_t* const load_package_match =
         pattern_scan::FindUniquePattern(text.begin, text.size, LOAD_PACKAGE_PATTERN);
     const uint8_t* const request_load_match =
         pattern_scan::FindUniquePattern(text.begin, text.size, REQUEST_LOAD_PATTERN);
-    if (load_package_match == nullptr || request_load_match == nullptr) {
-      renodx::utils::log::w("fate-extra early_files: one or more required patterns were not found; Load Files Early unavailable.");
+    const uint8_t* const package_map_flag_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, PACKAGE_MAP_FLAG_PATTERN);
+    const uint8_t* const object_load_flags_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, OBJECT_LOAD_FLAGS_PATTERN);
+    const uint8_t* const loader_constructor_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, LOADER_CONSTRUCTOR_PATTERN);
+    const uint8_t* const load_percent_call_site_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, LOAD_PERCENT_CALL_SITE_PATTERN);
+    if (load_package_match == nullptr || request_load_match == nullptr
+        || package_map_flag_match == nullptr || object_load_flags_match == nullptr
+        || loader_constructor_match == nullptr || load_percent_call_site_match == nullptr) {
+      renodx::utils::log::w(
+          "fate-extra early_files: one or more required patterns were not found; Load Files Early unavailable.");
       return;
     }
-    const std::size_t request_load_offset = static_cast<std::size_t>(request_load_match - text.begin);
-    if (request_load_offset + 0x6Du > text.size) {
-      renodx::utils::log::w("fate-extra early_files: request load pattern is truncated; Load Files Early unavailable.");
+    bool core_checks_ok =
+        pattern_scan::MatchesAll(text, request_load_match, REQUEST_LOAD_CHECKS)
+        && pattern_scan::MatchesAll(text, loader_constructor_match, LOADER_CONSTRUCTOR_CHECKS);
+    const uint8_t* loader_pointer_address = nullptr;
+    if (core_checks_ok) {
+      loader_pointer_address = pattern_scan::ResolveRelative(request_load_match + 0x69u);
+      core_checks_ok = loader_pointer_address != nullptr;
+    }
+    if (core_checks_ok) {
+      const uint8_t* const load_percent =
+          pattern_scan::ResolveCall(text, load_percent_call_site_match + 0x13u);
+      core_checks_ok =
+          load_percent != nullptr
+          && pattern_scan::MatchesAll(text, load_percent, LOADER_PERCENT_CHECKS)
+          && pattern_scan::ResolveRelative(load_percent + 0x06u) == loader_pointer_address;
+    }
+    const uint8_t* loader_vtable = nullptr;
+    if (core_checks_ok) {
+      loader_vtable = pattern_scan::ResolveRelative(loader_constructor_match + 0x44u);
+      const uintptr_t vtable_value = reinterpret_cast<uintptr_t>(loader_vtable);
+      const bool vtable_inside =
+          loader_vtable != nullptr && vtable_value >= module_begin && vtable_value < module_end
+          && module_end - vtable_value >= 0x68u;
+      const uint8_t* count_function = nullptr;
+      if (vtable_inside) {
+        std::memcpy(&count_function, loader_vtable + 0x60u, sizeof(count_function));
+      }
+      core_checks_ok =
+          vtable_inside
+          && pattern_scan::MatchesAll(text, count_function, GET_NUM_ASYNC_PACKAGES_CHECKS);
+    }
+    if (!core_checks_ok) {
+      renodx::utils::log::w(
+          "fate-extra early_files: loader or package checks do not match; Load Files Early unavailable.");
       return;
     }
-    int32_t loader_disp = 0;
-    std::memcpy(&loader_disp, request_load_match + 0x69, sizeof(loader_disp));
     state.load_package = reinterpret_cast<LoadPackageFn>(const_cast<uint8_t*>(load_package_match));
     state.request_load = reinterpret_cast<RequestLoadFn>(const_cast<uint8_t*>(request_load_match));
-    state.loader_pointer_address = request_load_match + 0x6D + loader_disp;
+    state.loader_pointer_address = loader_pointer_address;
+    state.loader_vtable = loader_vtable;
 
     const uint8_t* const registry_match =
         pattern_scan::FindUniquePattern(text.begin, text.size, REGISTRY_PATTERN);
-    if (registry_match == nullptr) {
-      renodx::utils::log::w("fate-extra early_files: registry pattern not found; folder package loading unavailable.");
+    const uint8_t* const get_assets_by_path_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, GET_ASSETS_BY_PATH_CALL_PATTERN);
+    const uint8_t* const asset_data_constructor_match =
+        pattern_scan::FindUniquePattern(text.begin, text.size, ASSET_DATA_CONSTRUCTOR_PATTERN);
+    bool folder_checks_ok = registry_match != nullptr
+                            && get_assets_by_path_match != nullptr
+                            && asset_data_constructor_match != nullptr;
+    const uint8_t* registry_pointer_address = nullptr;
+    if (folder_checks_ok) {
+      registry_pointer_address = pattern_scan::ResolveRelative(registry_match + 0x0Du);
+      folder_checks_ok =
+          registry_pointer_address != nullptr
+          && pattern_scan::MatchesAll(
+              text, asset_data_constructor_match, ASSET_DATA_CONSTRUCTOR_CHECKS);
+    }
+    if (folder_checks_ok) {
+      state.registry_pointer_address = registry_pointer_address;
     } else {
-      const std::size_t registry_offset = static_cast<std::size_t>(registry_match - text.begin);
-      if (registry_offset + 0x11u > text.size) {
-        renodx::utils::log::w("fate-extra early_files: registry pattern is truncated; folder package loading unavailable.");
-      } else {
-        int32_t registry_disp = 0;
-        std::memcpy(&registry_disp, registry_match + 0x0D, sizeof(registry_disp));
-        state.registry_pointer_address = registry_match + 0x11 + registry_disp;
-      }
+      renodx::utils::log::w(
+          "fate-extra early_files: folder package checks do not match; folder package loading unavailable.");
     }
 
     const uint8_t* const read_file_match =

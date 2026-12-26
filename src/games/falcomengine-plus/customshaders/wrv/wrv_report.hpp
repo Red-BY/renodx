@@ -49,6 +49,7 @@
 #include "../../../../utils/pipeline.hpp"
 #include "../../../../utils/shader.hpp"
 #include "../../../../utils/state.hpp"
+#include "../../capture/capture_draw_observer.hpp"
 #include "../../extended_shadows_diag.hpp"
 #include "../../frame_queue.hpp"
 #include "../../world/contract/dxbc_patch.hpp"
@@ -134,6 +135,11 @@ struct VertexShaderInfo {
   int32_t scene_cb_slot = -1;
   // Light-view shader whose cb_shadow starts with shadowViewProj_g, so an identity binding makes SV_Position world space.
   bool shadow_world_compatible = false;
+  // Output register index (1..6) of diffuse UV0 (TEXCOORD1.xy; TEXCOORD0 is world position) for probe capture, or -1.
+  int32_t texcoord0_reg = -1;
+  // True when cb_local declares Falcom character/toon parameters (excludes rigid character-attached weapons from
+  // depth-only shadow and G-buffer static captures).
+  bool character_attached = false;
 };
 
 struct PixelShaderInfo {
@@ -147,6 +153,8 @@ struct PixelShaderInfo {
   // M3.24p: a Kai forward water PS whose Pass 1 draw can be reissued for the procedural wave normal, detected from its
   // own DXBC reflection with no hardcoded shader hash.
   bool water_wave_compatible = false;
+  // True when the pixel shader binds a Texture2D SRV at register t1 (2-layer wall overlay blend).
+  bool has_tex1 = false;
 };
 
 struct ShaderCache {
@@ -258,9 +266,11 @@ struct RenderState {
   uint32_t shadow_dsv_array_size = 0u;
   uint32_t shadow_tex_array_size = 0u;
 
-  StagingSlot cb_staging = {};
+  static constexpr uint32_t CB_STAGING_SLOTS = 4u;
+  std::array<StagingSlot, CB_STAGING_SLOTS> cb_staging = {};
+  std::array<uint32_t, CB_STAGING_SLOTS> cb_first_constant = {};
+  uint32_t cb_staging_write_index = 0u;
   StagingSlot lamps_staging = {};
-  uint32_t cb_first_constant = 0u;
   uint64_t cb_copy_frame = std::numeric_limits<uint64_t>::max();
   uint64_t lamps_copy_frame = std::numeric_limits<uint64_t>::max();
 };
@@ -464,25 +474,16 @@ inline void AccumulateShadowOctants(const float* matrix, uint32_t* mask) {
 
 // Returns zero when the draw has no geometry identity to compare (no vertex or index buffer bound), so an empty
 // key never enters the shadow/G-buffer overlap ratio.
-inline uint64_t OverlapKey(ID3D11DeviceContext* context, const DrawCall& call) {
-  ID3D11Buffer* vb = nullptr;
-  UINT vb_stride = 0u;
-  UINT vb_offset = 0u;
-  context->IAGetVertexBuffers(0u, 1u, &vb, &vb_stride, &vb_offset);
-  ID3D11Buffer* ib = nullptr;
-  DXGI_FORMAT ib_format = DXGI_FORMAT_UNKNOWN;
-  UINT ib_offset = 0u;
-  context->IAGetIndexBuffer(&ib, &ib_format, &ib_offset);
-  if (vb != nullptr) vb->Release();
-  if (ib != nullptr) ib->Release();
-  if (vb == nullptr && ib == nullptr) return 0u;
+inline uint64_t OverlapKey(falcom_capture::ObservedDraw* observed, const DrawCall& call) {
+  observed->EnsureIaBuffers();
+  if (observed->vertex_buffer == 0u && observed->index_buffer == 0u) return 0u;
   uint64_t key = 0x9E3779B97F4A7C15ull;
   const auto mix = [&key](uint64_t value) {
     key ^= value + 0x9E3779B97F4A7C15ull + (key << 6u) + (key >> 2u);
   };
-  mix(reinterpret_cast<uintptr_t>(vb));
-  mix(reinterpret_cast<uintptr_t>(ib));
-  mix(static_cast<uint64_t>(vb_offset) << 32u | ib_offset);
+  mix(observed->vertex_buffer);
+  mix(observed->index_buffer);
+  mix(static_cast<uint64_t>(observed->vertex_offset) << 32u | observed->index_offset);
   mix(static_cast<uint64_t>(call.first) << 32u | call.count);
   return key;
 }
@@ -565,7 +566,8 @@ inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, 
     } else {
       context->PSGetConstantBuffers(falcom_world::contract::kSceneCbSlot, 1u, &cb);
     }
-    if (cb != nullptr && !g_render.cb_staging.pending) {
+    StagingSlot& write_slot = g_render.cb_staging[g_render.cb_staging_write_index];
+    if (cb != nullptr && !write_slot.pending) {
       D3D11_BUFFER_DESC desc = {};
       cb->GetDesc(&desc);
       const uint32_t offset = first_constant * 16u;
@@ -574,13 +576,14 @@ inline void ObserveLightingDraw(ID3D11DeviceContext* context, uint32_t ps_hash, 
           : 0u;
       ID3D11Device* device = nullptr;
       context->GetDevice(&device);
-      if (bytes != 0u && EnsureStaging(device, &g_render.cb_staging, bytes)) {
+      if (bytes != 0u && EnsureStaging(device, &write_slot, bytes)) {
         const D3D11_BOX box = {.left = offset, .top = 0u, .front = 0u,
                                .right = offset + bytes, .bottom = 1u, .back = 1u};
-        context->CopySubresourceRegion(g_render.cb_staging.buffer, 0u, 0u, 0u, 0u, cb, 0u, &box);
-        g_render.cb_staging.pending = true;
-        g_render.cb_staging.waiting_presents = 0u;
-        g_render.cb_first_constant = first_constant;
+        context->CopySubresourceRegion(write_slot.buffer, 0u, 0u, 0u, 0u, cb, 0u, &box);
+        write_slot.pending = true;
+        write_slot.waiting_presents = 0u;
+        g_render.cb_first_constant[g_render.cb_staging_write_index] = first_constant;
+        g_render.cb_staging_write_index = (g_render.cb_staging_write_index + 1u) % RenderState::CB_STAGING_SLOTS;
         g_render.cb_copy_frame = g_render.frame;
       }
       if (device != nullptr) device->Release();
@@ -667,69 +670,72 @@ inline void ReadAdapterDescription(reshade::api::device* device) {
 }
 
 inline void PollConstantBufferReadback(ID3D11DeviceContext* context) {
-  StagingSlot& slot = g_render.cb_staging;
-  if (!slot.pending) return;
-  D3D11_MAPPED_SUBRESOURCE mapped = {};
-  const HRESULT result = context->Map(slot.buffer, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-  if (result == S_OK) {
-    const auto* data = static_cast<const float*>(mapped.pData);
-    const uint32_t first = g_render.cb_first_constant * 4u;
-    const uint32_t available = slot.bytes / static_cast<uint32_t>(sizeof(float));
-    // Indexes below are absolute cb_scene float indexes; the staged range starts at first_constant.
-    const auto read = [data, first, available](uint32_t index, uint32_t count) -> const float* {
-      return (data != nullptr && index >= first && index - first + count <= available) ? data + (index - first)
-                                                                                       : nullptr;
-    };
-    if (const float* projection = read(32u, 12u); projection != nullptr) {
-      // Reversed-Z inverts the depth mapping, not the projection's xy block.
-      g_render.depth_inverted = std::abs(projection[10u]) < 0.5f;
-    }
-    if (const float* view_projection = read(64u, 16u); view_projection != nullptr) {
-      std::memcpy(g_render.view_proj, view_projection, sizeof(g_render.view_proj));
-      g_render.view_proj_valid = true;
-    }
-    if (const float* view_inverse = read(16u, 12u); view_inverse != nullptr) {
-      // viewInv_g columns 0..2: their .w is the camera position, their .z the view axis pointing behind it.
-      g_render.camera_pos[0] = view_inverse[3u];
-      g_render.camera_pos[1] = view_inverse[7u];
-      g_render.camera_pos[2] = view_inverse[11u];
-      g_render.camera_back[0] = view_inverse[2u];
-      g_render.camera_back[1] = view_inverse[6u];
-      g_render.camera_back[2] = view_inverse[10u];
-      g_render.camera_valid = true;
-    }
-    // lightDirection_g points from the light to the scene, so the sun sits opposite it.
-    // It is zero when there is no sun this frame, which must not produce an octant.
-    if (const float* light = read(104u, 3u); light != nullptr) {
-      const float sun_x = -light[0u];
-      const float sun_y = -light[1u];
-      const float sun_z = -light[2u];
-      g_render.sun_azimuth_mask =
-          (std::abs(sun_x) + std::abs(sun_z) > 1e-6f) ? AzimuthOctantBit(sun_x, sun_z) : 0u;
-      const float length = std::sqrt(sun_x * sun_x + sun_y * sun_y + sun_z * sun_z);
-      if (length > 1e-6f) {
-        g_render.sun_dir[0] = sun_x / length;
-        g_render.sun_dir[1] = sun_y / length;
-        g_render.sun_dir[2] = sun_z / length;
+  for (uint32_t step = 0u; step < RenderState::CB_STAGING_SLOTS; ++step) {
+    const uint32_t index = (g_render.cb_staging_write_index + step) % RenderState::CB_STAGING_SLOTS;
+    StagingSlot& slot = g_render.cb_staging[index];
+    if (!slot.pending) continue;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    const HRESULT result = context->Map(slot.buffer, 0u, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (result == S_OK) {
+      const auto* data = static_cast<const float*>(mapped.pData);
+      const uint32_t first = g_render.cb_first_constant[index] * 4u;
+      const uint32_t available = slot.bytes / static_cast<uint32_t>(sizeof(float));
+      // Indexes below are absolute cb_scene float indexes; the staged range starts at first_constant.
+      const auto read = [data, first, available](uint32_t offset, uint32_t count) -> const float* {
+        return (data != nullptr && offset >= first && offset - first + count <= available) ? data + (offset - first)
+                                                                                           : nullptr;
+      };
+      if (const float* projection = read(32u, 12u); projection != nullptr) {
+        // Reversed-Z inverts the depth mapping, not the projection's xy block.
+        g_render.depth_inverted = std::abs(projection[10u]) < 0.5f;
       }
-    }
-    if (const float* light_color = read(100u, 3u); light_color != nullptr) {
-      g_render.sun_color[0] = light_color[0];
-      g_render.sun_color[1] = light_color[1];
-      g_render.sun_color[2] = light_color[2];
-    }
-    if (const float* scaling = read(196u, 2u); scaling != nullptr) {
-      g_render.resolution_scaling[0] = scaling[0u];
-      g_render.resolution_scaling[1] = scaling[1u];
-    }
-    context->Unmap(slot.buffer, 0u);
-    slot.pending = false;
-    slot.waiting_presents = 0u;
-  } else if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
-    slot.waiting_presents += 1u;
-    if (slot.waiting_presents > 8u) {
+      if (const float* view_projection = read(64u, 16u); view_projection != nullptr) {
+        std::memcpy(g_render.view_proj, view_projection, sizeof(g_render.view_proj));
+        g_render.view_proj_valid = true;
+      }
+      if (const float* view_inverse = read(16u, 12u); view_inverse != nullptr) {
+        // viewInv_g columns 0..2: their .w is the camera position, their .z the view axis pointing behind it.
+        g_render.camera_pos[0] = view_inverse[3u];
+        g_render.camera_pos[1] = view_inverse[7u];
+        g_render.camera_pos[2] = view_inverse[11u];
+        g_render.camera_back[0] = view_inverse[2u];
+        g_render.camera_back[1] = view_inverse[6u];
+        g_render.camera_back[2] = view_inverse[10u];
+        g_render.camera_valid = true;
+      }
+      // lightDirection_g points from the light to the scene, so the sun sits opposite it.
+      // It is zero when there is no sun this frame, which must not produce an octant.
+      if (const float* light = read(104u, 3u); light != nullptr) {
+        const float sun_x = -light[0u];
+        const float sun_y = -light[1u];
+        const float sun_z = -light[2u];
+        g_render.sun_azimuth_mask =
+            (std::abs(sun_x) + std::abs(sun_z) > 1e-6f) ? AzimuthOctantBit(sun_x, sun_z) : 0u;
+        const float length = std::sqrt(sun_x * sun_x + sun_y * sun_y + sun_z * sun_z);
+        if (length > 1e-6f) {
+          g_render.sun_dir[0] = sun_x / length;
+          g_render.sun_dir[1] = sun_y / length;
+          g_render.sun_dir[2] = sun_z / length;
+        }
+      }
+      if (const float* light_color = read(100u, 3u); light_color != nullptr) {
+        g_render.sun_color[0] = light_color[0];
+        g_render.sun_color[1] = light_color[1];
+        g_render.sun_color[2] = light_color[2];
+      }
+      if (const float* scaling = read(196u, 2u); scaling != nullptr) {
+        g_render.resolution_scaling[0] = scaling[0u];
+        g_render.resolution_scaling[1] = scaling[1u];
+      }
+      context->Unmap(slot.buffer, 0u);
       slot.pending = false;
       slot.waiting_presents = 0u;
+    } else if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+      slot.waiting_presents += 1u;
+      if (slot.waiting_presents > 8u) {
+        slot.pending = false;
+        slot.waiting_presents = 0u;
+      }
     }
   }
 }
@@ -969,21 +975,18 @@ inline void PollShadowSamples(ID3D11DeviceContext* context) {
   }
 }
 
-inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& call) {
+inline void ObserveDraw(falcom_capture::ObservedDraw* observed, const DrawCall& call) {
   // The WRV backend depends on the same depth/camera/sun/classification pass, so observation also runs whenever a tier
   // is effective — including a debug view that implies Mid while WRV Quality is Off.
   if (!g_diag_enabled.load(std::memory_order_relaxed) && EffectiveTier() == 0u) return;
-  auto* device = cmd_list->get_device();
-  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
-  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
-  if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  if (observed == nullptr || !observed->is_d3d11_immediate) return;
+  auto* context = observed->context;
 
   // Only the lighting hash, its depth dims and the cb_scene readback serve the WRV image. Every counter, overlap key,
   // frustum sample and census block below exists for the report, the log ring or the M0 census, so a diag-off frame
   // classifies the draw, counts it and dispatches to the observer that keeps the image working.
   const bool diag = g_diag_enabled.load(std::memory_order_relaxed);
-  const uint32_t ps_hash = renodx::utils::state::GetCurrentShaderHash(
-      cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  const uint32_t ps_hash = observed->EnsurePixelShaderHash();
   if (diag) {
     CloseProducerTiming(context, "draw", ps_hash);
   }
@@ -994,12 +997,9 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   g_render.draws_observed += 1u;
 
   if (diag) {
-    uint64_t vertex_pipeline = 0u;
-    uint64_t pixel_pipeline = 0u;
-    if (auto* shader_state = renodx::utils::shader::GetCurrentState(cmd_list); shader_state != nullptr) {
-      vertex_pipeline = shader_state->stage_states[renodx::utils::shader::VERTEX_INDEX].pipeline.handle;
-      pixel_pipeline = shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle;
-    }
+    observed->EnsureShaderPipelines();
+    const uint64_t vertex_pipeline = observed->vertex_pipeline;
+    const uint64_t pixel_pipeline = observed->pixel_pipeline;
     VertexShaderInfo vertex = {};
     PixelShaderInfo pixel = {};
     bool pixel_known = false;
@@ -1017,13 +1017,10 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     const bool camera_view = vertex.view == falcom_world::contract::VsView::Camera;
     const bool before_lighting = g_render.frame_lighting_draws == 0u;
 
-    std::array<ID3D11RenderTargetView*, 8> rtvs = {};
-    ID3D11DepthStencilView* dsv = nullptr;
-    context->OMGetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), &dsv);
-    uint32_t rtv_count = 0u;
-    for (auto* rtv : rtvs) {
-      if (rtv != nullptr) rtv_count += 1u;
-    }
+    observed->EnsureRenderTargets();
+    const auto& rtvs = observed->rtvs;
+    ID3D11DepthStencilView* dsv = observed->dsv;
+    const uint32_t rtv_count = observed->rtv_count;
 
     // Shadow passes bind a render target next to the depth view, so the light-view vertex shader is the discriminator.
     const bool shadow_candidate = dsv != nullptr && (light_view || rtv_count == 0u);
@@ -1033,7 +1030,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       if (call.indirect) {
         g_render.frame_shadow_indirect_draws += 1u;
       } else if (g_render.shadow_keys.size() < MAX_OVERLAP_KEYS) {
-        if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.shadow_keys.insert(key);
+        if (const uint64_t key = OverlapKey(observed, call); key != 0u) g_render.shadow_keys.insert(key);
       }
       SampleShadowFrustum(context, dsv, vertex.shadow_cb_slot);
     } else if (gbuffer_draw) {
@@ -1041,7 +1038,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       if (call.indirect) {
         g_render.frame_gbuffer_indirect_draws += 1u;
       } else if (g_render.gbuffer_keys.size() < MAX_OVERLAP_KEYS) {
-        if (const uint64_t key = OverlapKey(context, call); key != 0u) g_render.gbuffer_keys.insert(key);
+        if (const uint64_t key = OverlapKey(observed, call); key != 0u) g_render.gbuffer_keys.insert(key);
       }
     }
 
@@ -1116,10 +1113,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       }
     }
 
-    for (auto* rtv : rtvs) {
-      if (rtv != nullptr) rtv->Release();
-    }
-    if (dsv != nullptr) dsv->Release();
+    // rtvs and dsv are owned and released by falcom_capture::ObservedDraw.
   }
 
   if (IsKnownHash(ps_hash, LIGHTING_HASHES)) {
@@ -1343,6 +1337,19 @@ inline void PublishSnapshot() {
     census.wrv_refl_probe_floor_valid = g_runtime_stats.refl_probe_floor_valid;
     census.wrv_refl_probe_floor_surface_count = g_runtime_stats.refl_probe_floor_surface_count;
     census.wrv_refl_probe_floor_water_count = g_runtime_stats.refl_probe_floor_water_count;
+    census.wrv_static_mesh_cache_entries = g_runtime_stats.static_mesh_cache_entries;
+    census.wrv_static_mesh_cache_hits = g_runtime_stats.static_mesh_cache_hits;
+    census.wrv_static_mesh_cache_replayed_probe = g_runtime_stats.static_mesh_cache_replayed_probe;
+    census.wrv_static_mesh_cache_replayed_voxel = g_runtime_stats.static_mesh_cache_replayed_voxel;
+    census.wrv_static_mesh_cache_vram_mb = g_runtime_stats.static_mesh_cache_vram_mb;
+    census.wrv_instance_cull_detected = g_runtime_stats.instance_cull_detected;
+    census.wrv_instance_cull_dispatches = g_runtime_stats.instance_cull_dispatches;
+    census.wrv_instance_cull_src_instances = g_runtime_stats.instance_cull_src_instances;
+    census.wrv_instance_cull_vram_mb = g_runtime_stats.instance_cull_vram_mb;
+    census.wrv_multi_probe_slots = g_runtime_stats.multi_probe_slots;
+    census.wrv_multi_probe_active_slots = g_runtime_stats.multi_probe_active_slots;
+    census.wrv_multi_probe_remote_active = g_runtime_stats.multi_probe_remote_active;
+    census.wrv_multi_probe_remote_centre = g_runtime_stats.multi_probe_remote_centre;
     census.wrv_forward_mode = g_runtime_stats.forward_mode;
     census.wrv_forward_glass_exports = g_runtime_stats.forward_glass_exports;
     census.wrv_forward_opaque_exports = g_runtime_stats.forward_opaque_exports;
@@ -1356,6 +1363,8 @@ inline void PublishSnapshot() {
     census.wrv_forward_total = g_runtime_stats.forward_total;
     census.wrv_forward_reason = g_runtime_stats.forward_reason;
     census.wrv_forward_glass_reason = g_runtime_stats.forward_glass_reason;
+    census.wrv_forward_glass_flush_source = g_runtime_stats.forward_glass_flush_source;
+    census.wrv_forward_glass_flush_ps = g_runtime_stats.forward_glass_flush_ps;
     census.wrv_forward_create_calls = g_runtime_stats.forward_create_calls;
     census.wrv_foliage_exclusion = g_runtime_stats.foliage_exclusion;
     census.wrv_foliage_pairs = g_runtime_stats.foliage_pairs;
@@ -1465,6 +1474,20 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
         pixel.non_static_caster = true;
       }
       if (!pixel.non_static_caster) {
+        // Falcom soft-particle, volumetric cloud, mist, and refraction billboards read
+        // depthFadeWidthInv_g / texRefractionDepth and only write SV_Target0, so they are
+        // never opaque static G-buffer casters.
+        pixel.non_static_caster = reflection.UsesVariable("depthFadeWidthInv_g");
+        if (!pixel.non_static_caster) {
+          for (const auto& resource : reflection.resources) {
+            if (resource.name == "texRefractionDepth") {
+              pixel.non_static_caster = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!pixel.non_static_caster) {
         // Sora 1st & Sora 2nd: o1.w literal flags (bit 0 = character, bit 3 == 0 = non-deferred env, bit 6 = glass).
         if (const int32_t sora_flag = dxbc::GBufferFlagLiteral(code, desc->code_size); sora_flag >= 0) {
           const auto bits = static_cast<uint32_t>(sora_flag);
@@ -1489,6 +1512,7 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
           && reflection.HasInput("NORMAL", 0u) && reflection.HasInput("TANGENT", 0u)
           && reflection.HasInput("BINORMAL", 0u) && reflection.HasInput("TEXCOORD", 0u)
           && reflection.HasInput("TEXCOORD", 1u);
+      pixel.has_tex1 = reflection.FindResource(dxbc::kInputTexture, 1u) != nullptr;
       const std::unique_lock lock(internal::g_shaders.mutex);
       internal::g_shaders.pixel.insert_or_assign(info->pipeline.handle, pixel);
       continue;
@@ -1498,10 +1522,36 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
       vs_class = reflection.HasInput("POSITION", 0u) ? contract::ClassifyVertexMotion(reflection)
                                                       : contract::VsClass::NoPosition;
     }
+    bool pos_at_o0 = false;
+    int32_t texcoord0_reg = -1;
+    for (const auto& output : reflection.outputs) {
+      if (output.system_value == dxbc::kSystemValuePosition && output.reg == 0u) {
+        pos_at_o0 = true;
+      } else if (output.semantic == "TEXCOORD" && output.semantic_index == 1u && (output.mask & 0x3u) == 0x3u
+                 && output.reg >= 1u && output.reg <= 6u) {
+        texcoord0_reg = static_cast<int32_t>(output.reg);
+      }
+    }
+    if (!pos_at_o0) {
+      texcoord0_reg = -1;
+    }
+    bool character_attached = false;
+    if (const dxbc::ConstantBuffer* local_layout = reflection.FindConstantBuffer("cb_local", 0u);
+        local_layout != nullptr) {
+      for (const auto& variable : local_layout->variables) {
+        if (variable.name == "toonEdgeColor_g" || variable.name == "toonEdgeIntensity_g"
+            || variable.name == "shadowGradSharpness_g") {
+          character_attached = true;
+          break;
+        }
+      }
+    }
     internal::VertexShaderInfo vertex = {
         .hash = shader_hash,
         .view = contract::ClassifyVertexView(reflection),
         .vs_class = vs_class,
+        .texcoord0_reg = texcoord0_reg,
+        .character_attached = character_attached,
     };
     if (vertex.view == contract::VsView::Light) {
       for (const auto& resource : reflection.resources) {
@@ -1536,46 +1586,26 @@ inline void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeli
   internal::g_shaders.pixel.erase(pipeline.handle);
 }
 
-// Draw / dispatch / present entry points, registered as ReShade events.
-inline bool OnDraw(reshade::api::command_list* cmd_list, uint32_t vertex_count, uint32_t instance_count,
-                   uint32_t first_vertex, uint32_t first_instance) {
-  internal::ObserveDraw(cmd_list, internal::DrawCall{.count = vertex_count, .instance_count = instance_count,
-                                                     .first = first_vertex, .first_instance = first_instance});
-  return false;
+// Unified draw observer and dispatch entry points.
+inline void OnObservedDraw(falcom_capture::ObservedDraw* observed) {
+  if (observed == nullptr) return;
+  const auto& call = observed->call;
+  internal::ObserveDraw(observed, internal::DrawCall{
+                                      .indexed = call.IsIndexed(),
+                                      .indirect = call.IsIndirect(),
+                                      .count = call.count,
+                                      .instance_count = call.instance_count,
+                                      .first = call.first,
+                                      .vertex_offset = static_cast<uint32_t>(call.vertex_offset),
+                                      .first_instance = call.first_instance,
+                                      .arguments = call.arguments,
+                                      .arguments_offset = call.arguments_offset,
+                                      .indirect_draw_count = call.indirect_draw_count,
+                                  });
 }
 
-inline bool OnDrawIndexed(reshade::api::command_list* cmd_list, uint32_t index_count, uint32_t instance_count,
-                          uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
-  internal::ObserveDraw(cmd_list, internal::DrawCall{.indexed = true, .count = index_count,
-                                                     .instance_count = instance_count, .first = first_index,
-                                                     .vertex_offset = static_cast<uint32_t>(vertex_offset),
-                                                     .first_instance = first_instance});
-  return false;
-}
-
-inline bool OnDrawOrDispatchIndirect(reshade::api::command_list* cmd_list, reshade::api::indirect_command type,
-                                     reshade::api::resource buffer, uint64_t offset, uint32_t draw_count,
-                                     uint32_t stride) {
-  (void)stride;
-  if (type == reshade::api::indirect_command::draw) {
-    internal::ObserveDraw(cmd_list, internal::DrawCall{
-                                       .indirect = true,
-                                       .arguments = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(buffer.handle)),  // NOLINT(performance-no-int-to-ptr)
-                                       .arguments_offset = static_cast<uint32_t>(offset),
-                                       .indirect_draw_count = draw_count,
-                                   });
-  } else if (type == reshade::api::indirect_command::draw_indexed) {
-    internal::ObserveDraw(cmd_list, internal::DrawCall{
-                                       .indexed = true,
-                                       .indirect = true,
-                                       .arguments = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(buffer.handle)),  // NOLINT(performance-no-int-to-ptr)
-                                       .arguments_offset = static_cast<uint32_t>(offset),
-                                       .indirect_draw_count = draw_count,
-                                   });
-  } else if (type == reshade::api::indirect_command::dispatch) {
-    internal::ObserveDispatch(cmd_list);
-  }
-  return false;
+inline void OnIndirectDispatch(reshade::api::command_list* cmd_list) {
+  internal::ObserveDispatch(cmd_list);
 }
 
 inline bool OnDispatch(reshade::api::command_list* cmd_list, uint32_t, uint32_t, uint32_t) {
@@ -1705,10 +1735,15 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     if (sample.slot.buffer != nullptr) sample.slot.buffer->Release();
     sample = {};
   }
-  for (auto* slot : {&internal::g_render.cb_staging, &internal::g_render.lamps_staging}) {
-    if (slot->buffer != nullptr) slot->buffer->Release();
-    *slot = {};
+  for (auto& slot : internal::g_render.cb_staging) {
+    if (slot.buffer != nullptr) slot.buffer->Release();
+    slot = {};
   }
+  internal::g_render.cb_first_constant = {};
+  internal::g_render.cb_staging_write_index = 0u;
+  internal::g_render.cb_copy_frame = std::numeric_limits<uint64_t>::max();
+  if (internal::g_render.lamps_staging.buffer != nullptr) internal::g_render.lamps_staging.buffer->Release();
+  internal::g_render.lamps_staging = {};
   internal::g_render.frame_timing_open = false;
   internal::g_render.shadow_octant_mask = 0u;
   internal::g_render.shadow_octant_frame = 0u;
@@ -1991,7 +2026,7 @@ inline void CopyReportToClipboard(const char* game) {
     text += std::format("  probe={} reason={} res={} range={:.1f} centre=({:.2f},{:.2f},{:.2f}) state={} gen={} "
                         "fill_frames={} frame_captures={} frame_deferred={} frame_tris={} total_captures={} swaps={} "
                         "steps={:.0f} thickness={:.2f} colour={} colour_reason={} blur={:.2f} hole_fill={} height={:.2f} "
-                        "floor={} floor_slots={}/{} vram_mb={:.2f}\n",
+                        "floor={} floor_slots={}/{} multi={}/{} remote={} vram_mb={:.2f}\n",
                         census.wrv_refl_probe_active ? "on" : "off", census.wrv_refl_probe_reason.c_str(),
                         census.wrv_refl_probe_resolution, census.wrv_refl_probe_range,
                         census.wrv_refl_probe_centre[0], census.wrv_refl_probe_centre[1],
@@ -2003,7 +2038,18 @@ inline void CopyReportToClipboard(const char* game) {
                         census.wrv_refl_probe_colour ? "on" : "off", census.wrv_refl_probe_colour_reason.c_str(),
                         g_refl_probe_blur, g_refl_probe_hole_fill >= 0.5f ? "on" : "off", g_refl_probe_height,
                         probe_floor, census.wrv_refl_probe_floor_surface_count, census.wrv_refl_probe_floor_water_count,
+                        census.wrv_multi_probe_slots, census.wrv_multi_probe_active_slots,
+                        census.wrv_multi_probe_remote_active ? "on" : "off",
                         static_cast<double>(census.wrv_refl_probe_bytes) / (1024.0 * 1024.0));
+    text += std::format("[wrv_static_cache]\n  on={} entries={} hits={} replayed_probe={} replayed_voxel={} "
+                        "vram_mb={}\n",
+                        g_wrv_static_mesh_cache >= 0.5f ? "on" : "off", census.wrv_static_mesh_cache_entries,
+                        census.wrv_static_mesh_cache_hits, census.wrv_static_mesh_cache_replayed_probe,
+                        census.wrv_static_mesh_cache_replayed_voxel, census.wrv_static_mesh_cache_vram_mb);
+    text += std::format("[wrv_instance_cull]\n  on={} detected={} dispatches={} src_instances={} vram_mb={}\n",
+                        g_wrv_unculled_instance_capture >= 0.5f ? "on" : "off", census.wrv_instance_cull_detected,
+                        census.wrv_instance_cull_dispatches, census.wrv_instance_cull_src_instances,
+                        census.wrv_instance_cull_vram_mb);
     // M3.5: what the DynCube auto-skip leaves out while WRV owns both deferred cube classes, and the consumers that keep
     // the cube chain running.
     text += std::format("  dyncube: skipped for {} / still running for {}\n",
@@ -2027,7 +2073,7 @@ inline void CopyReportToClipboard(const char* game) {
     }
     text += std::format("[wrv_forward]\n  mode={} glass_exports={} opaque_exports={} glass_traced={} "
                         "char_replayed={} rtv0_t0={} dyn_vox_draws={} tier2_albedo_hits={} vram_mb={:.2f} patched={}/{} "
-                        "reason={} glass_reason={} cb={}\n",
+                        "reason={} glass_reason={} cb={} flush={}({:#010X})\n",
                         forward_mode, census.wrv_forward_glass_exports, census.wrv_forward_opaque_exports,
                         census.wrv_forward_glass_traced, census.wrv_forward_char_replayed,
                         census.wrv_forward_rtv0_match ? "yes" : "no", census.wrv_forward_dyn_vox_draws,
@@ -2035,7 +2081,10 @@ inline void CopyReportToClipboard(const char* game) {
                         static_cast<double>(census.wrv_forward_bytes) / (1024.0 * 1024.0),
                         census.wrv_forward_patched, census.wrv_forward_total,
                         census.wrv_forward_reason.c_str(), census.wrv_forward_glass_reason.c_str(),
-                        census.wrv_forward_create_calls);
+                        census.wrv_forward_create_calls,
+                        census.wrv_forward_glass_flush_source != nullptr ? census.wrv_forward_glass_flush_source
+                                                                         : "none",
+                        census.wrv_forward_glass_flush_ps);
     text += std::format("[m0_census]\n  lighting_ps=0x{:08X} water_ssr_ps=0x{:08X} free_srv_t51_53_mask={}\n"
                         "  kai_ssgi_t9=0x{:X} producer=0x{:08X} producer_ms={:.3f}\n"
                         "  shadow_draws={} gbuffer_draws={} vb_ib_overlap={:.3f} shadow_octants=0x{:02X}\n"

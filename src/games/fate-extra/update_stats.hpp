@@ -13,20 +13,24 @@
 #include <exception>
 #include <format>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <include/reshade.hpp>
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 
 #include "../../utils/detour.hpp"
 #include "../../utils/log.hpp"
 #include "./game_objects.hpp"
 #include "./last_text_only.hpp"
 #include "./pattern_scan.hpp"
+#include "./script_stats.hpp"
 
 namespace fate_extra::update_stats {
+
+using namespace std::string_view_literals;
 
 using ComponentTick = void(__fastcall*)(
     uint8_t* tick_function, float delta, uint32_t tick_type, uint32_t thread, const void* completion);
@@ -77,10 +81,16 @@ struct State {
   uint32_t depth = 0u;
   uint64_t tick_index = 0u;
   uint32_t window_ticks = 0u;
+  uint8_t* last_actor = nullptr;
+  int32_t last_actor_index = -1;
   std::unordered_map<const void*, OwnerStats> owners;
   bool installed = false;
 };
 inline State state;
+
+inline constexpr tracy::SourceLocationData UNKNOWN_CLASS_SOURCE = {
+    "Unknown class", "Update stats", __FILE__, static_cast<uint32_t>(__LINE__), 0u};
+inline thread_local std::unordered_map<const void*, script_stats::ZoneSource> class_sources;
 
 inline constexpr std::array<int, 63> COMPONENT_TICK_PATTERN = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48,
@@ -109,16 +119,25 @@ inline constexpr std::array<int, 66> SPAWN_TALK_CHARACTER_PATTERN = {
 };
 
 inline constexpr std::array<int, 45> REQUEST_PRELOAD_CHARACTER_PATTERN = {
-    0x48, 0x89, 0x4C, 0x24, 0x08, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0xE8, 0x7E, 0xF2, 0xFE,
-    0xFF, 0x48, 0x85, 0xC0, 0x74, 0x10, 0x4C, 0x8B, 0xC3, 0x48, 0x8D, 0x54, 0x24, 0x30, 0x48, 0x8B, 0xC8,
-    0xE8, 0x09, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3,
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0xE8, -1, -1,
+    -1, -1, 0x48, 0x85, 0xC0, 0x74, 0x10, 0x4C, 0x8B, 0xC3, 0x48, 0x8D, 0x54, 0x24, 0x30, 0x48,
+    0x8B, 0xC8, 0xE8, -1, -1, -1, -1, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3,
 };
 
 inline constexpr std::array<int, 37> REQUEST_PRELOAD_CHARACTER_DEFAULT_PATTERN = {
-    0x48, 0x89, 0x4C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x28, 0xE8, 0xB2, 0xF0, 0xFE, 0xFF, 0x48, 0x85, 0xC0,
-    0x74, 0x0D, 0x48, 0x8D, 0x54, 0x24, 0x30, 0x48, 0x8B, 0xC8, 0xE8, 0x10, 0x00, 0x00, 0x00, 0x48, 0x83,
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x48, 0x83, 0xEC, 0x28, 0xE8, -1, -1, -1, -1, 0x48, 0x85, 0xC0,
+    0x74, 0x0D, 0x48, 0x8D, 0x54, 0x24, 0x30, 0x48, 0x8B, 0xC8, 0xE8, -1, -1, -1, -1, 0x48, 0x83,
     0xC4, 0x28, 0xC3,
 };
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1> REQUEST_PRELOAD_CHARACTER_TARGET_CHECKS = {{
+    {.offset = 0u, .bytes = "\x40\x56\x48\x83\xEC\x40\x45\x0F\xB6\x10\x4C\x8B"sv},
+}};
+
+inline constexpr std::array<pattern_scan::ByteCheck, 1>
+    REQUEST_PRELOAD_CHARACTER_DEFAULT_TARGET_CHECKS = {{
+        {.offset = 0u, .bytes = "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x48\x89"sv},
+    }};
 
 inline constexpr std::array<int, 32> REQUEST_ASSET_PATTERN = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0x4C, 0x8B, 0xC9, 0x48, 0x85, 0xC9, 0x0F, 0x84,
@@ -206,10 +225,6 @@ inline void __fastcall HookComponentTick(
     state.component_tick(tick_function, delta, tick_type, thread, completion);
     return;
   }
-  if (state.depth != 0u) {
-    state.component_tick(tick_function, delta, tick_type, thread, completion);
-    return;
-  }
   uint8_t* component = nullptr;
   if (tick_function != nullptr) {
     std::memcpy(&component, tick_function + 0x28, sizeof(component));
@@ -219,24 +234,53 @@ inline void __fastcall HookComponentTick(
     std::memcpy(&actor, component + 0xA0, sizeof(actor));
   }
   const void* const key = actor != nullptr ? static_cast<const void*>(actor) : static_cast<const void*>(component);
-  if (key == nullptr) {
-    state.component_tick(tick_function, delta, tick_type, thread, completion);
-    return;
+  const void* const ticked = component != nullptr ? static_cast<const void*>(component) : static_cast<const void*>(actor);
+  const void* class_object = nullptr;
+  if (ticked != nullptr) {
+    std::memcpy(&class_object, static_cast<const uint8_t*>(ticked) + 0x10, sizeof(class_object));
   }
-  const std::string component_class = component != nullptr ? ClassName(component) : std::string();
-  OwnerStats& owner = GetOwner(key);
-  SampleOwner(owner, key, actor);
-  state.depth = 1u;
+  const tracy::SourceLocationData* zone_source = &UNKNOWN_CLASS_SOURCE;
+  if (class_object != nullptr) {
+    const script_stats::ZoneSource* const source =
+        script_stats::GetZoneSource(class_sources, class_object, false, false, "HookComponentTick");
+    if (source != nullptr && source->location != nullptr) {
+      zone_source = source->location;
+    }
+  }
+  const void* const owner_object =
+      actor != nullptr ? static_cast<const void*>(actor) : static_cast<const void*>(component);
+  const std::string owner_class = ClassName(owner_object);
+  const std::string owner_name = game_objects::ObjectName(owner_object);
+  const std::string component_name =
+      component != nullptr ? game_objects::ObjectName(component) : std::string();
+  std::string zone_text;
+  if (!owner_class.empty() || !owner_name.empty() || !component_name.empty()) {
+    zone_text = std::format("{}|{}|{}", owner_class, owner_name, component_name);
+  }
+  std::string component_class;
+  OwnerStats* owner = nullptr;
+  if (state.depth == 0u && key != nullptr) {
+    component_class = component != nullptr ? ClassName(component) : std::string();
+    owner = &GetOwner(key);
+    SampleOwner(*owner, key, actor);
+    state.depth = 1u;
+  }
   LARGE_INTEGER start = {};
   LARGE_INTEGER end = {};
-  QueryPerformanceCounter(&start);
-  state.component_tick(tick_function, delta, tick_type, thread, completion);
-  QueryPerformanceCounter(&end);
-  state.depth = 0u;
-  const int64_t elapsed = end.QuadPart - start.QuadPart;
-  ++owner.updates;
-  owner.total_ticks += elapsed;
-  owner.component_ticks[component_class] += elapsed;
+  {
+    tracy::ScopedZone zone(zone_source, TRACY_CALLSTACK, true);
+    if (!zone_text.empty()) zone.Text(zone_text.data(), zone_text.size());
+    if (owner != nullptr) QueryPerformanceCounter(&start);
+    state.component_tick(tick_function, delta, tick_type, thread, completion);
+    if (owner != nullptr) QueryPerformanceCounter(&end);
+  }
+  if (owner != nullptr) {
+    state.depth = 0u;
+    const int64_t elapsed = end.QuadPart - start.QuadPart;
+    ++owner->updates;
+    owner->total_ticks += elapsed;
+    owner->component_ticks[component_class] += elapsed;
+  }
 }
 
 inline void __fastcall HookActorTick(
@@ -245,31 +289,49 @@ inline void __fastcall HookActorTick(
     state.actor_tick(tick_function, delta, tick_type, thread, completion);
     return;
   }
-  if (state.depth != 0u) {
-    state.actor_tick(tick_function, delta, tick_type, thread, completion);
-    return;
-  }
   uint8_t* actor = nullptr;
   if (tick_function != nullptr) {
     std::memcpy(&actor, tick_function + 0x28, sizeof(actor));
   }
-  if (actor == nullptr) {
-    state.actor_tick(tick_function, delta, tick_type, thread, completion);
-    return;
+  int32_t actor_index = -1;
+  const void* class_object = nullptr;
+  if (actor != nullptr) {
+    std::memcpy(&actor_index, actor + 0x0C, sizeof(actor_index));
+    std::memcpy(&class_object, actor + 0x10, sizeof(class_object));
   }
-  OwnerStats& owner = GetOwner(actor);
-  SampleOwner(owner, actor, actor);
-  state.depth = 1u;
+  state.last_actor = actor;
+  state.last_actor_index = actor_index;
+  const tracy::SourceLocationData* zone_source = &UNKNOWN_CLASS_SOURCE;
+  if (class_object != nullptr) {
+    const script_stats::ZoneSource* const source =
+        script_stats::GetZoneSource(class_sources, class_object, false, false, "HookActorTick");
+    if (source != nullptr && source->location != nullptr) {
+      zone_source = source->location;
+    }
+  }
+  const std::string actor_name = actor != nullptr ? game_objects::ObjectName(actor) : std::string();
+  OwnerStats* owner = nullptr;
+  if (state.depth == 0u && actor != nullptr) {
+    owner = &GetOwner(actor);
+    SampleOwner(*owner, actor, actor);
+    state.depth = 1u;
+  }
   LARGE_INTEGER start = {};
   LARGE_INTEGER end = {};
-  QueryPerformanceCounter(&start);
-  state.actor_tick(tick_function, delta, tick_type, thread, completion);
-  QueryPerformanceCounter(&end);
-  state.depth = 0u;
-  const int64_t elapsed = end.QuadPart - start.QuadPart;
-  ++owner.updates;
-  owner.total_ticks += elapsed;
-  owner.component_ticks["self"] += elapsed;
+  {
+    tracy::ScopedZone zone(zone_source, TRACY_CALLSTACK, true);
+    if (!actor_name.empty()) zone.Text(actor_name.data(), actor_name.size());
+    if (owner != nullptr) QueryPerformanceCounter(&start);
+    state.actor_tick(tick_function, delta, tick_type, thread, completion);
+    if (owner != nullptr) QueryPerformanceCounter(&end);
+  }
+  if (owner != nullptr) {
+    state.depth = 0u;
+    const int64_t elapsed = end.QuadPart - start.QuadPart;
+    ++owner->updates;
+    owner->total_ticks += elapsed;
+    owner->component_ticks["self"] += elapsed;
+  }
 }
 
 inline uint64_t __fastcall HookCharacterFunction(uint8_t* character, bool value) {
@@ -448,6 +510,8 @@ inline void OnGameTick() {
     state.window_ticks = 0u;
     state.tick_index = 0u;
     state.depth = 0u;
+    state.last_actor = nullptr;
+    state.last_actor_index = -1;
     return;
   }
   {
@@ -551,8 +615,13 @@ inline void OnInitDevice(reshade::api::device* device) {
       state.spawn_talk_character = reinterpret_cast<SpawnTalkCharacter>(
           const_cast<uint8_t*>(spawn_talk_character));
     }
-    const uint8_t* const request_preload_character =
-        pattern_scan::FindUniquePattern(text.begin, text.size, REQUEST_PRELOAD_CHARACTER_PATTERN);
+    const uint8_t* const request_preload_character = pattern_scan::FindUniquePattern(
+        text.begin, text.size, REQUEST_PRELOAD_CHARACTER_PATTERN,
+        [&](const uint8_t* match) {
+          const uint8_t* const target = pattern_scan::ResolveCall(text, match + 0x22);
+          return pattern_scan::MatchesAll(
+              text, target, REQUEST_PRELOAD_CHARACTER_TARGET_CHECKS);
+        });
     if (request_preload_character == nullptr) {
       renodx::utils::log::w(
           "fate-extra update_stats: request preload character pattern not found; Request character preload unavailable.");
@@ -560,9 +629,13 @@ inline void OnInitDevice(reshade::api::device* device) {
       state.request_preload_character = reinterpret_cast<RequestPreloadCharacter>(
           const_cast<uint8_t*>(request_preload_character));
     }
-    const uint8_t* const request_preload_character_default =
-        pattern_scan::FindUniquePattern(
-            text.begin, text.size, REQUEST_PRELOAD_CHARACTER_DEFAULT_PATTERN);
+    const uint8_t* const request_preload_character_default = pattern_scan::FindUniquePattern(
+        text.begin, text.size, REQUEST_PRELOAD_CHARACTER_DEFAULT_PATTERN,
+        [&](const uint8_t* match) {
+          const uint8_t* const target = pattern_scan::ResolveCall(text, match + 0x1B);
+          return pattern_scan::MatchesAll(
+              text, target, REQUEST_PRELOAD_CHARACTER_DEFAULT_TARGET_CHECKS);
+        });
     if (request_preload_character_default == nullptr) {
       renodx::utils::log::w(
           "fate-extra update_stats: request preload character default pattern not found; Request character preload unavailable.");
@@ -587,9 +660,25 @@ inline void OnInitDevice(reshade::api::device* device) {
       state.was_recently_rendered = reinterpret_cast<WasRecentlyRendered>(
           const_cast<uint8_t*>(was_recently_rendered));
     }
+    // last_text_only hooks the GenerateText body, so its pattern no longer matches after it installs.
+    // Its unhooked wrapper still resolves to the original body.
+    const uint8_t* generate_text_body = nullptr;
+    if (last_text_only::state.generate_text_exec != nullptr) {
+      generate_text_body = pattern_scan::ResolveCall(
+          text, reinterpret_cast<const uint8_t*>(last_text_only::state.generate_text_exec) + 0x75);
+    }
+    if (generate_text_body == nullptr) {
+      generate_text_body = pattern_scan::FindUniquePattern(
+          text.begin, text.size, last_text_only::GENERATE_TEXT_PATTERN);
+    }
     const uint8_t* const generate_text_call =
-        pattern_scan::FindUniquePattern(
-            text.begin, text.size, last_text_only::GENERATE_TEXT_CALL_PATTERN);
+        generate_text_body == nullptr
+            ? nullptr
+            : pattern_scan::FindUniquePattern(
+                  text.begin, text.size, last_text_only::GENERATE_TEXT_CALL_PATTERN,
+                  [&](const uint8_t* match) {
+                    return pattern_scan::ResolveCall(text, match + 0x75) == generate_text_body;
+                  });
     if (generate_text_call == nullptr) {
       renodx::utils::log::w(
           "fate-extra update_stats: generate text call pattern not found; Generate text call unavailable.");
@@ -731,6 +820,8 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   state.depth = 0u;
   state.tick_index = 0u;
   state.window_ticks = 0u;
+  state.last_actor = nullptr;
+  state.last_actor_index = -1;
   state.device = nullptr;
   state.installed = false;
 }

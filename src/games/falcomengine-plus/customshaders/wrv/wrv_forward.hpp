@@ -144,6 +144,7 @@ struct WrvForwardState {
   uint32_t draw_count = 0u;
   std::array<WrvForwardDraw, kForwardMaxGlassDraws> glass_draws = {};
   uint32_t glass_draw_count = 0u;
+  ID3D11Resource* glass_rtv0_resource = nullptr;
   ID3D11DeviceContext1* context1 = nullptr;
   ID3DDeviceContextState* context_state = nullptr;
   ID3D11DepthStencilState* equal_depth = nullptr;
@@ -156,6 +157,8 @@ struct WrvForwardState {
   ID3D11RasterizerState* fullscreen_raster = nullptr;
   ID3D11VertexShader* delta_vs = nullptr;
   ID3D11PixelShader* delta_ps = nullptr;
+  const char* glass_flush_source = "none";
+  uint32_t glass_flush_ps = 0u;
 };
 
 inline WrvForwardState g_forward;
@@ -218,6 +221,7 @@ inline void ClearForwardGlassDraws() {
     ReleaseForwardDraw(&g_forward.glass_draws[index]);
   }
   g_forward.glass_draw_count = 0u;
+  g_forward.glass_rtv0_resource = nullptr;
 }
 
 inline void ReleaseForwardResources() {
@@ -225,6 +229,7 @@ inline void ReleaseForwardResources() {
   for (auto& draw : g_forward.glass_draws) ReleaseForwardDraw(&draw);
   g_forward.draw_count = 0u;
   g_forward.glass_draw_count = 0u;
+  g_forward.glass_rtv0_resource = nullptr;
   const auto release_copies = [](auto& copies_list) {
     for (auto& copies : copies_list) {
       for (auto& stage : copies.constants) {
@@ -276,6 +281,8 @@ inline void ReleaseForwardResources() {
   g_forward.rtv0_matches_lighting_t0 = false;
   g_forward.dyn_vox_draws = 0u;
   g_forward.tier2_albedo_hits = 0u;
+  g_forward.glass_flush_source = "none";
+  g_forward.glass_flush_ps = 0u;
   g_forward.lod_transparent_clear_frame = std::numeric_limits<uint64_t>::max();
   g_forward.lod_opaque_clear_frame = std::numeric_limits<uint64_t>::max();
   g_forward.frr_glass_frame = std::numeric_limits<uint64_t>::max();
@@ -513,6 +520,8 @@ struct WrvForwardDrawCallback {
       g_forward.tier2_albedo_hits = 0u;
       g_forward.reason = "none";
       g_forward.glass_reason = "none";
+      g_forward.glass_flush_source = "none";
+      g_forward.glass_flush_ps = 0u;
       g_forward.stats_frame = frame;
     }
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
@@ -530,6 +539,22 @@ struct WrvForwardDrawCallback {
       premul_alpha = blended && blend_desc.RenderTarget[0].SrcBlend == D3D11_BLEND_ONE;
       src_blend = static_cast<uint32_t>(blend_desc.RenderTarget[0].SrcBlend);
       dest_blend = static_cast<uint32_t>(blend_desc.RenderTarget[0].DestBlend);
+      if (blended) {
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds_state;
+        UINT stencil_ref = 0u;
+        ctx->OMGetDepthStencilState(ds_state.GetAddressOf(), &stencil_ref);
+        if (ds_state) {
+          D3D11_DEPTH_STENCIL_DESC ds_desc = {};
+          ds_state->GetDesc(&ds_desc);
+          if (ds_desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO
+              && blend_desc.RenderTarget[1].RenderTargetWriteMask == 0u) {
+            if (g_forward.glass_exports == 0u) {
+              g_forward.glass_reason = "no_depth_write";
+            }
+            return {};
+          }
+        }
+      }
     }
     bool patched = false;
     int32_t gbuffer_flag = -1;
@@ -797,7 +822,8 @@ struct WrvForwardDrawCallback {
             if (source == nullptr) continue;
             D3D11_BUFFER_DESC source_desc = {};
             source->GetDesc(&source_desc);
-            if (source_desc.Usage != D3D11_USAGE_DYNAMIC) continue;
+            // Falcom updates per-draw D3D11_USAGE_DEFAULT CBs (e.g. VS_CB[1]) via UpdateSubresource before flush.
+            if (source_desc.Usage == D3D11_USAGE_IMMUTABLE) continue;
             const UINT offset_bytes = draw.constant_first[stage][slot] * 16u;
             const UINT size_bytes = draw.constant_count[stage][slot] * 16u;
             if (!copy_buffer(&copies.constants[stage][slot], source, D3D11_BIND_CONSTANT_BUFFER, offset_bytes,
@@ -910,6 +936,12 @@ struct WrvForwardDrawCallback {
           }
         }
         if (snapshot_ok) {
+          if (blended && *list_count == 0u && draw.rtv0 != nullptr) {
+            ID3D11Resource* res = nullptr;
+            draw.rtv0->GetResource(&res);
+            g_forward.glass_rtv0_resource = res;
+            if (res != nullptr) res->Release();
+          }
           ++(*list_count);
           if (blended) {
             ++g_forward.glass_exports;

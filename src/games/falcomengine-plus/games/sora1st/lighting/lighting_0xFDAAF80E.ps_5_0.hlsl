@@ -201,6 +201,8 @@ Texture3D<float4> atmosphereExtinctionLUT : register(t20);
 Texture2D<float4> texMirror_g : register(t21);
 Texture2D<float4> texSSRMap_g : register(t24);
 TextureCube<float4> dynCubeHistPosTex : register(t29);  // dynamic cube history world pos (.a = capture validity)
+StructuredBuffer<float4> dynCubeWorldBoxBounds : register(t54);  // persistent world-space AABB [0]=(min,valid) [1]=(max,spare)
+Texture2D<float4> dynCubeCaptureCamTex : register(t55);          // exact capture camera position (xyz, w=valid)
 TextureCube<float4> dynCubeVanillaTex : register(t30);  // game's vanilla cubemap (fallback layer)
 Texture2D<float4> dynCubeSSRTex : register(t31);        // blurred SSR result (rgb=color, a=confidence)
 Texture2D<float4> dynCubeSSRRawTex : register(t32);     // raw SSR result (debug 12)
@@ -242,6 +244,7 @@ Buffer<int> extCubeRecordSlot_g : register(t43);
 SamplerComparisonState extCubeCmpSampler_g : register(s10);
 #include "../../../customshaders/cortao/cortao_specular_occlusion.hlsli"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
+#include "../../../customshaders/dyncube/dyncube_spatial.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
 #include "../../../reference/brdf.hlsli"
 
@@ -978,7 +981,7 @@ void main(
        float dynCubeUnusedMipA;
        DynCubeSampleDynamic(
            texEnvMap_g, SmplCube_s,
-           r18.xyz, r16.z,
+           DynCubeSpatialCorrectDir(dynCubeWorldBoxBounds, dynCubeCaptureCamTex, r5.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r18.xyz), r16.z,
            dynCubeSampleColA, dynCubeSampleFinalA,
            dynCubeNumLevelsA, dynCubeUnusedMipA);
       if (cortaoSpecOcc) {
@@ -1092,7 +1095,7 @@ void main(
        float dynCubeSampleMipB;
        DynCubeSampleDynamic(
            texEnvMap_g, SmplCube_s,
-           r17.xyz, r1.w,
+           DynCubeSpatialCorrectDir(dynCubeWorldBoxBounds, dynCubeCaptureCamTex, r5.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), r17.xyz), r1.w,
            dynCubeSampleColB, dynCubeSampleFinalB,
            dynCubeNumLevelsB, dynCubeSampleMipB);
       if (cortaoSpecOcc) {

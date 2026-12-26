@@ -26,22 +26,22 @@
 #include <embed/portrait_composite_vs.h>
 #include <include/reshade.hpp>
 #ifdef FATE_EXTRA_TRACY
-#include <tracy/Tracy.hpp>
+#include "./tracy_zones.hpp"
 #endif
 
 #include "../../utils/log.hpp"
 #include "../../utils/pipeline.hpp"
+#include "../../utils/pipeline_layout.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/shader.hpp"
 #include "../../utils/state.hpp"
 #include "./options.hpp"
+#include "./shader_rules.hpp"
 
 namespace fate_extra::portraits {
 
 using namespace reshade::api;
 
-inline constexpr uint32_t PORTRAIT_NORMAL_PS_HASH = 0x703E1A8Au;
-inline constexpr uint32_t PORTRAIT_EFFECT_PS_HASH = 0xA8073CBBu;
 inline constexpr uint32_t MAX_TARGET_SIZE = 16384u;
 inline constexpr float ASPECT_TOLERANCE = 0.02f;
 inline constexpr const char* SAVED_SIZE_KEY = "SmoothPortraitsSize";
@@ -65,6 +65,9 @@ struct __declspec(uuid("f3a4d9c6-5b2e-4c7a-9e81-6d2f1a0b4c3e")) CommandListState
   std::atomic_bool has_target_refs = false;
   std::vector<uint64_t> target_ids;
   BatchState batch = {};
+  pipeline_layout saved_layout = {};
+  uint32_t saved_index = 0u;
+  descriptor_table saved_table = {};
 };
 
 struct Target {
@@ -127,9 +130,6 @@ struct State {
   bool composite_pipeline_failed = false;
   bool fence_failed = false;
   std::vector<std::pair<uint32_t, uint32_t>> failed_targets;
-#ifdef FATE_EXTRA_TRACY
-  std::vector<uint32_t> logged_unseen_ps;
-#endif
   double saved_width = 0.0;
   double saved_height = 0.0;
   bool saved_valid = false;
@@ -147,6 +147,16 @@ struct State {
   std::thread worker;
 };
 inline State state;
+
+inline bool IsLiveCbvSrvDescriptorTable(device* dev, descriptor_table table) {
+  if (dev == nullptr || table.handle == 0u) return false;
+  descriptor_heap heap = {};
+  dev->get_descriptor_heap_offset(table, 0u, 0u, &heap, nullptr);
+  if (heap.handle == 0u) return false;
+  auto* native_heap = reinterpret_cast<ID3D12DescriptorHeap*>(heap.handle);
+  return native_heap != nullptr
+         && native_heap->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+}
 
 inline uint32_t SelectedScale() {
   const float setting = options::smooth_portraits;
@@ -439,30 +449,13 @@ inline void PrepareWorkerMain() {
         bool valid = source.pixel_index < source.subobject_count
                      && subobjects[source.pixel_index].type == pipeline_subobject_type::pixel_shader;
         if (valid) {
-          if (source.pixel_hash == PORTRAIT_NORMAL_PS_HASH) {
+          if (source.pixel_hash == shader_rules::PORTRAIT_NORMAL_HASH) {
             const auto code = (job_scale == 2u ? __0x703E1A8A : __portrait_3x);
             renodx::utils::shader::AddShaderReplacement(&subobjects[source.pixel_index], code, dev->get_api());
-          } else if (source.pixel_hash == PORTRAIT_EFFECT_PS_HASH) {
+          } else if (source.pixel_hash == shader_rules::PORTRAIT_EFFECT_HASH) {
             const auto code = (job_scale == 2u ? __0xA8073CBB : __portrait_0xA8073CBB_3x);
             renodx::utils::shader::AddShaderReplacement(&subobjects[source.pixel_index], code, dev->get_api());
           }
-#ifdef FATE_EXTRA_TRACY
-          else {
-            bool log_unseen = false;
-            {
-              std::unique_lock lock(state.mutex);
-              if (state.owner == dev
-                  && std::ranges::find(state.logged_unseen_ps, source.pixel_hash) == state.logged_unseen_ps.end()) {
-                state.logged_unseen_ps.push_back(source.pixel_hash);
-                log_unseen = true;
-              }
-            }
-            if (log_unseen) {
-              renodx::utils::log::i(std::format(
-                  "fate-extra portraits: generic supersampling for Spine pixel shader 0x{:08X}.", source.pixel_hash));
-            }
-          }
-#endif
           bool format_found = false;
           bool blend_found = false;
           for (uint32_t index = 0u; index < source.subobject_count; ++index) {
@@ -670,9 +663,6 @@ inline void Destroy(device* source) {
   state.composite_pipeline_failed = false;
   state.fence_failed = false;
   state.failed_targets.clear();
-#ifdef FATE_EXTRA_TRACY
-  state.logged_unseen_ps.clear();
-#endif
   state.drawn_valid = false;
   state.save_pending = false;
   state.observed_scale = 0u;
@@ -919,6 +909,9 @@ inline void OnResetCommandList(command_list* list) {
   list_state->render_pass_depth = 0u;
   list_state->portrait_viewport = false;
   list_state->batch = {};
+  list_state->saved_layout = {};
+  list_state->saved_index = 0u;
+  list_state->saved_table = {};
 }
 
 inline void OnDestroyCommandList(command_list* list) {
@@ -931,6 +924,9 @@ inline void OnDestroyCommandList(command_list* list) {
     list_state->target_ids.clear();
   }
   list_state->batch = {};
+  list_state->saved_layout = {};
+  list_state->saved_index = 0u;
+  list_state->saved_table = {};
   list->destroy_private_data<CommandListState>();
 }
 
@@ -965,6 +961,14 @@ inline void FlushBatch(
     list->barrier(batch.original_rt_resource, resource_usage::render_target, *original_rt_current_usage);
   }
   if (restore_state && flush_snapshot.has_value()) {
+    if (list_state->saved_table.handle != 0u
+        && IsLiveCbvSrvDescriptorTable(list->get_device(), list_state->saved_table)
+        && renodx::utils::pipeline_layout::GetPipelineLayoutData(
+               list_state->saved_layout, [](const auto*) {})) {
+      list->bind_descriptor_tables(
+          shader_stage::all_graphics, list_state->saved_layout,
+          list_state->saved_index, 1u, &list_state->saved_table);
+    }
     flush_snapshot->Apply();
   }
 }
@@ -1032,7 +1036,10 @@ inline void OnInitPipeline(renodx::utils::pipeline::PipelineInfo* info, uint32_t
       || blend->alpha_to_coverage_enable) {
     return;
   }
-  const bool known_portrait_ps = (pixel_hash == PORTRAIT_NORMAL_PS_HASH || pixel_hash == PORTRAIT_EFFECT_PS_HASH);
+  pixel_hash = shader_rules::ResolvePortraitHash(pixel_hash);
+  const bool known_portrait_ps =
+      (pixel_hash == shader_rules::PORTRAIT_NORMAL_HASH || pixel_hash == shader_rules::PORTRAIT_EFFECT_HASH);
+  if (!known_portrait_ps) return;
   auto* cloned = renodx::utils::pipeline::ClonePipelineSubObjects(subobjects, subobject_count);
   if (cloned == nullptr) return;
   bool notify = false;
@@ -1132,6 +1139,24 @@ inline bool OnDrawIndexed(
   }
   if (list_state->render_pass_depth != 0u) return fallback();
 
+  renodx::utils::state::CommandListStateCache cache;
+  const auto original_rtv = renodx::utils::state::GetRenderTarget(list, 0u, &cache);
+  if (original_rtv.handle == 0u) return fallback();
+
+  const auto* bound_info = renodx::utils::state::GetBoundPipelineInfo(list, pipeline_stage::pixel_shader, &cache);
+  if (bound_info == nullptr || bound_info->device != dev) return fallback();
+  const auto original_pipeline = bound_info->pipeline;
+  const auto original_generation = bound_info->generation;
+
+  const auto matches_source = [dev, original_pipeline, original_generation](const PipelineSource& source) {
+    return source.owner == dev && source.original.handle == original_pipeline.handle
+           && source.generation == original_generation;
+  };
+  {
+    const std::shared_lock lock(state.mutex);
+    if (!std::ranges::any_of(state.sources, matches_source)) return fallback();
+  }
+
   const auto* compat = renodx::utils::state::GetCurrentState(list);
   if (compat == nullptr) {
     static bool logged_compat = false;
@@ -1151,7 +1176,18 @@ inline bool OnDrawIndexed(
       || compat->primitive_topology == primitive_topology::undefined || !has_graphics_tables) {
     return fallback();
   }
-  const auto original_rtv = compat->render_targets[0];
+  if (tables_it != compat->descriptor_tables.end()) {
+    const pipeline_layout tables_layout = tables_it->second.first;
+    const auto& tables = tables_it->second.second;
+    for (uint32_t index = 0u; index < tables.size(); ++index) {
+      if (tables[index].handle != 0u && IsLiveCbvSrvDescriptorTable(dev, tables[index])) {
+        list_state->saved_layout = tables_layout;
+        list_state->saved_index = index;
+        list_state->saved_table = tables[index];
+        break;
+      }
+    }
+  }
   if (dev->get_resource_view_desc(original_rtv).format != format::r16g16b16a16_float) return fallback();
   const resource original_rt_resource = dev->get_resource_from_view(original_rtv);
   if (original_rt_resource.handle == 0u) return fallback();
@@ -1171,11 +1207,6 @@ inline bool OnDrawIndexed(
     const float swapchain_aspect = static_cast<float>(state.swapchain_width) / static_cast<float>(state.swapchain_height);
     if (std::fabs(viewport_aspect - swapchain_aspect) / swapchain_aspect <= ASPECT_TOLERANCE) return fallback();
   }
-
-  const auto* bound_info = renodx::utils::state::GetBoundPipelineInfo(list, pipeline_stage::pixel_shader);
-  if (bound_info == nullptr || bound_info->device != dev) return fallback();
-  const auto original_pipeline = bound_info->pipeline;
-  const auto original_generation = bound_info->generation;
 
   const double unscaled_right = static_cast<double>(original_viewport.x) + static_cast<double>(original_viewport.width);
   const double unscaled_bottom = static_cast<double>(original_viewport.y) + static_cast<double>(original_viewport.height);
@@ -1215,10 +1246,7 @@ inline bool OnDrawIndexed(
       return fallback();
     }
 
-    const auto source_it = std::ranges::find_if(state.sources, [&](const PipelineSource& source) {
-      return source.owner == dev && source.original.handle == original_pipeline.handle
-             && source.generation == original_generation;
-    });
+    const auto source_it = std::ranges::find_if(state.sources, matches_source);
     if (source_it == state.sources.end()) return fallback();
     if (!source_it->requested) {
       source_it->requested = true;

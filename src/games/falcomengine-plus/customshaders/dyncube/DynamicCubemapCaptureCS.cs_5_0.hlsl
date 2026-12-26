@@ -312,17 +312,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float4 prevPos   = g_prevPosTex.Load(int4(dtid, 0));
     float  prevContrib = g_prevContribTex.Load(int4(dtid, 0)).x;
     float4 camPrev   = g_camPrevTex.Load(int3(0, 0, 0));
-    float3 camCur    = viewInv_g._m30_m31_m32;
+    // viewInv_g is declared row_major here, whereas Falcom's cb_scene stores the
+    // camera translation in (c4.w, c5.w, c6.w) (column-major _m30_m31_m32 == row-major _m03_m13_m23).
+    float3 camCur    = viewInv_g._m03_m13_m23;
 
     bool prevValid = (prevPos.a > 0.5);
     if (g_reset > 0.5) prevValid = false;
 
-    // Camera-motion compensation: re-anchor stored (scaled) world position to current camera
+    // curPos/prevPos are world-space positions (static geometry does not move in world
+    // space when the camera walks); keep prevPos unchanged.
     float3 prevPosComp = prevPos.xyz;
-    if (prevValid && camPrev.w > 0.5)
-    {
-        prevPosComp += (camPrev.xyz - camCur.xyz) * g_posScale;
-    }
 
     bool skipColorStore = false;
     float3 outCol;

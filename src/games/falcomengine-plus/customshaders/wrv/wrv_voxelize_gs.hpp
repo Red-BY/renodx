@@ -225,12 +225,21 @@ void WrvVoxelizeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSI
   EmitCascade(world, instance, false, stream);
 }
 
+struct WrvProbeUvInput
+{
+  float4 position : SV_Position;
+  float2 uv : TEXCOORD0;
+};
+
 struct WrvProbeOutput
 {
   float4 position : SV_Position;
   nointerpolation uint face : TEXCOORD0;
   float3 world : TEXCOORD1;
   float3 normal : TEXCOORD2;
+  float4 uv : TEXCOORD3;
+  nointerpolation float has_uv : TEXCOORD4;
+  uint rt_index : SV_RenderTargetArrayIndex;
 };
 
 // Probe cube face basis, identical to wrv_reflection_probe.hlsli: forward is the face axis, u grows to the right and v
@@ -247,7 +256,7 @@ static const float3 kWrvProbeFaceV[6] = {
 
 // Projects one world-space triangle onto probe face `face`. Everything past the capture range is skipped, as is a triangle
 // wholly outside one face plane, so the replay never rasterizes geometry the face cannot hold.
-void EmitProbeFace(float3 world[3], uint face, inout TriangleStream<WrvProbeOutput> stream)
+void EmitProbeFace(float3 world[3], float4 uv[3], bool has_uv, uint face, inout TriangleStream<WrvProbeOutput> stream)
 {
   if (face >= 6u) return;
   const float4 centre = wrv_probe_params.z >= 0.5 ? wrv_probe_back_centre : wrv_probe_front_centre;
@@ -268,13 +277,20 @@ void EmitProbeFace(float3 world[3], uint face, inout TriangleStream<WrvProbeOutp
     normal = -normal;
   }
 
+  const float near_plane = 0.05;
+  const float far_plane = max(range, near_plane + 0.1);
+  const float depth_scale = far_plane / (far_plane - near_plane);
+
   float4 clip[3];
   [unroll]
   for (uint corner = 0u; corner < 3u; ++corner)
   {
     const float3 offset = world[corner] - centre.xyz;
     const float depth = dot(offset, kWrvProbeFaceForward[face]);
-    clip[corner] = float4(dot(offset, kWrvProbeFaceU[face]), -dot(offset, kWrvProbeFaceV[face]), 0.5 * depth, depth);
+    // Push non-UV shadow-pass draws slightly farther in clip Z so camera-pass
+    // textured draws win cleanly with zero Z-fighting.
+    const float z = (depth - near_plane) * depth_scale + (has_uv ? 0.0 : 0.002 * max(depth, 0.0));
+    clip[corner] = float4(dot(offset, kWrvProbeFaceU[face]), -dot(offset, kWrvProbeFaceV[face]), z, depth);
   }
   if (clip[0].w <= 0.0 && clip[1].w <= 0.0 && clip[2].w <= 0.0) return;
   // Homogeneous side planes: all three corners outside one of them means the whole face of the triangle is clipped away.
@@ -289,11 +305,14 @@ void EmitProbeFace(float3 world[3], uint face, inout TriangleStream<WrvProbeOutp
   WrvProbeOutput output;
   output.face = face;
   output.normal = normal;
+  output.has_uv = has_uv ? 1.0 : 0.0;
+  output.rt_index = face;
   [unroll]
   for (uint emit_corner = 0u; emit_corner < 3u; ++emit_corner)
   {
     output.position = clip[emit_corner];
     output.world = world[emit_corner];
+    output.uv = uv[emit_corner];
     stream.Append(output);
   }
   stream.RestartStrip();
@@ -306,8 +325,9 @@ void WrvProbeShadowGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInst
 {
   float4 clip[3] = {input[0].position, input[1].position, input[2].position};
   float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
+  float4 uv[3] = {float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0)};
   if (!WrvShadowWorldTriangle(clip, world)) return;
-  EmitProbeFace(world, instance, stream);
+  EmitProbeFace(world, uv, false, instance, stream);
 }
 
 [instance(6)]
@@ -317,9 +337,50 @@ void WrvProbeCameraGS(triangle WrvVoxelInput input[3], uint instance : SV_GSInst
 {
   float4 clip[3] = {input[0].position, input[1].position, input[2].position};
   float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)};
+  float4 uv[3] = {float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0)};
   if (!WrvCameraWorldTriangle(clip, world)) return;
-  EmitProbeFace(world, instance, stream);
+  EmitProbeFace(world, uv, false, instance, stream);
 }
+
+// D3D11 VS->GS linkage matches by output register index (v0, v1, ...), not semantic name.
+// Provide one UV GS per TEXCOORD0 register slot (v1..v6) so every Falcom rigid VS maps
+// its real UV register without reading NORMAL/COLOR/TANGENT by mistake.
+// Each variant folds its padding inputs multiplied by a runtime zero from b9 (range < 1e30)
+// into uv so D3DCompile cannot strip them and compact uv back to v1.
+struct WrvProbeUvReg1Input { float4 position : SV_Position; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg2Input { float4 position : SV_Position; float4 p1 : PAD0; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg3Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg4Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg5Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float4 uv : TEXCOORD0; };
+struct WrvProbeUvReg6Input { float4 position : SV_Position; float4 p1 : PAD0; float4 p2 : PAD1; float4 p3 : PAD2; float4 p4 : PAD3; float4 p5 : PAD4; float4 uv : TEXCOORD0; };
+
+#define WRV_PROBE_CAMERA_UV_GS(NAME, INPUT_TYPE, UV_EXPR) \
+[instance(6)] \
+[maxvertexcount(3)] \
+void NAME(triangle INPUT_TYPE input[3], uint instance : SV_GSInstanceID, \
+          inout TriangleStream<WrvProbeOutput> stream) \
+{ \
+  const float zero = step(1e30, wrv_probe_params.x); \
+  float4 clip[3] = {input[0].position, input[1].position, input[2].position}; \
+  float3 world[3] = {float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)}; \
+  float4 uv[3] = {UV_EXPR(0), UV_EXPR(1), UV_EXPR(2)}; \
+  if (!WrvCameraWorldTriangle(clip, world)) return; \
+  EmitProbeFace(world, uv, true, instance, stream); \
+}
+
+#define WRV_PROBE_UV1(c) (input[c].uv)
+#define WRV_PROBE_UV2(c) (input[c].uv + input[c].p1 * zero)
+#define WRV_PROBE_UV3(c) (input[c].uv + (input[c].p1 + input[c].p2) * zero)
+#define WRV_PROBE_UV4(c) (input[c].uv + (input[c].p1 + input[c].p2 + input[c].p3) * zero)
+#define WRV_PROBE_UV5(c) (input[c].uv + (input[c].p1 + input[c].p2 + input[c].p3 + input[c].p4) * zero)
+#define WRV_PROBE_UV6(c) (input[c].uv + (input[c].p1 + input[c].p2 + input[c].p3 + input[c].p4 + input[c].p5) * zero)
+
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg1GS, WrvProbeUvReg1Input, WRV_PROBE_UV1)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg2GS, WrvProbeUvReg2Input, WRV_PROBE_UV2)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg3GS, WrvProbeUvReg3Input, WRV_PROBE_UV3)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg4GS, WrvProbeUvReg4Input, WRV_PROBE_UV4)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg5GS, WrvProbeUvReg5Input, WRV_PROBE_UV5)
+WRV_PROBE_CAMERA_UV_GS(WrvProbeCameraUvReg6GS, WrvProbeUvReg6Input, WRV_PROBE_UV6)
 )hlsl";
 
 }  // namespace internal

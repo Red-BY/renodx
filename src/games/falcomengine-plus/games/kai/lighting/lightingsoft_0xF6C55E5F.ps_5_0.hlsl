@@ -226,6 +226,8 @@ Texture2D<float4> cortaoBentTexture : register(t25);  // CORTAO bent normals (R8
 Texture3D<float2> isfast_noise : register(t24);
 // Shared Dynamic Cubemap + SSR bindings (same slots as Sora 2nd; pushed unconditionally by the addon).
 TextureCube<float4> dynCubeHistPosTex : register(t29);   // temporal history world pos (a = validity)
+StructuredBuffer<float4> dynCubeWorldBoxBounds : register(t54);  // persistent world-space AABB [0]=(min,valid) [1]=(max,spare)
+Texture2D<float4> dynCubeCaptureCamTex : register(t55);          // exact capture camera position (xyz, w=valid)
 TextureCube<float4> dynCubeVanillaTex : register(t30);   // vanilla reflection fallback
 Texture2D<float4> dynCubeSSRTex : register(t31);         // blurred SSR (rgb = color, a = confidence)
 Texture2D<float4> dynCubeSSRRawTex : register(t32);      // raw SSR result (debug views)
@@ -268,6 +270,7 @@ SamplerComparisonState extCubeCmpSampler_g : register(s10);
 #include "../../../reference/rendering.hlsl"
 #include "../../../reference/brdf.hlsli"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
+#include "../../../customshaders/dyncube/dyncube_spatial.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
 
 // 3Dmigoto declarations
@@ -1547,7 +1550,7 @@ void main(
       } else {
          DynCubeSampleDynamic(
              texEnvMap_g, SmplCube_s,
-             exp_probe_dir_ws, kaiRoughBoostA,
+             DynCubeSpatialCorrectDir(dynCubeWorldBoxBounds, dynCubeCaptureCamTex, r2.xyz, float3(viewInv_g._m30, viewInv_g._m31, viewInv_g._m32), exp_probe_dir_ws), kaiRoughBoostA,
              kaiSampleColA, kaiSampleFinalA,
              kaiNumLevelsA, kaiUnusedMipA);
         // CORTAO Specular Occlusion (M7): factor the raw dynamic-cubemap sample before resolve/PT.
