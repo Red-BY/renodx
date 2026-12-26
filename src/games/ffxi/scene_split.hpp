@@ -6,6 +6,7 @@
 #pragma once
 
 #include <d3d12.h>
+#include <smmintrin.h>
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -676,17 +677,18 @@ static bool OnClearDepthStencilView(reshade::api::command_list* cmd_list,
   return false;
 }
 
-// False when the buffer is too small or not readable by the CPU. Reads only the asked rows, which can be slow to read.
-static bool ReadVertexConstants(reshade::api::command_list* cmd_list,
-                                uint32_t slot,
-                                uint32_t space,
-                                std::span<const uint32_t> first_rows,
-                                std::span<std::array<float, 16u>> matrices) {
-  const auto constants = renodx::utils::state::CopyBoundConstantBuffer(
-      cmd_list, reshade::api::shader_stage::vertex, slot, space);
+// False when the buffer is too small or not readable by the CPU. Reads four rows from each of the first rows. Upload
+// heaps are not cached by the CPU, so each 64 bytes take about 0.25 us even with streaming loads.
+__attribute__((target("sse4.1"))) static bool ReadVertexConstants(
+    const std::optional<reshade::api::buffer_range>& constants,
+    std::span<const uint32_t> first_rows,
+    std::span<std::array<float, 16u>> matrices) {
   constexpr uint32_t MATRIX_SIZE = 4u * ROW_SIZE;
   const uint64_t constants_end = (first_rows.back() * ROW_SIZE) + MATRIX_SIZE;
-  if (!constants.has_value() || constants->buffer.handle == 0u || constants->size < constants_end) return false;
+  if (!constants.has_value() || constants->buffer.handle == 0u || constants->size < constants_end
+      || constants->offset % ROW_SIZE != 0u) {
+    return false;
+  }
   auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(constants->buffer.handle));
   const uint64_t buffer_size = buffer->GetDesc().Width;
   if (constants->offset > buffer_size || buffer_size - constants->offset < constants_end) return false;
@@ -704,9 +706,14 @@ static bool ReadVertexConstants(reshade::api::command_list* cmd_list,
   };
   void* data = nullptr;
   if (FAILED(buffer->Map(0u, &read_range, &data))) return false;
-  const auto* bytes = static_cast<const uint8_t*>(data) + constants->offset;
+  auto* rows = reinterpret_cast<__m128i*>(static_cast<uint8_t*>(data) + constants->offset);
+  // Streaming loads can otherwise return data from before the game's last write.
+  _mm_mfence();
   for (size_t i = 0u; i < first_rows.size(); ++i) {
-    std::memcpy(matrices[i].data(), bytes + (first_rows[i] * ROW_SIZE), MATRIX_SIZE);
+    for (uint32_t row = 0u; row < 4u; ++row) {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(&matrices[i][4u * row]),
+                       _mm_stream_load_si128(rows + first_rows[i] + row));
+    }
   }
   const D3D12_RANGE written_range = {};
   buffer->Unmap(0u, &written_range);
@@ -725,7 +732,9 @@ static void CaptureCamera(reshade::api::command_list* cmd_list) {
 
   constexpr std::array FIRST_ROWS = {VIEW_FIRST_ROW, PROJECTION_FIRST_ROW};
   std::array<std::array<float, 16u>, 2u> matrices = {};
-  if (!ReadVertexConstants(cmd_list, 0u, 0u, FIRST_ROWS, matrices)) return;
+  const auto constants =
+      renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 0u, 0u);
+  if (!ReadVertexConstants(constants, FIRST_ROWS, matrices)) return;
   const auto& [view, projection] = matrices;
 
   const auto is_finite = [](float value) { return std::isfinite(value); };
@@ -826,12 +835,35 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
     std::array<ffxi_motion::Matrix, 3u> matrices = {};
     uint32_t matrix_count = 0u;
     if (motion_pipeline.position_source == ffxi_motion::PositionSource::FIXED_FUNCTION) {
-      constexpr std::array FIRST_ROWS = {WORLD_FIRST_ROW, VIEW_FIRST_ROW, PROJECTION_FIRST_ROW};
-      if (!ReadVertexConstants(cmd_list, 0u, 0u, FIRST_ROWS, matrices)) return false;
+      // Animated models nearly always share their matrices, and checking for a change costs less than reading them all.
+      const auto constants =
+          renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 0u, 0u);
+      if (!constants.has_value()) return false;
+      auto& cached = motion.cached_matrices;
+      if (cached.buffer != constants->buffer.handle || cached.offset != constants->offset) {
+        // Both are 64-byte aligned, and hold the last three rows of the matrix and a row that belongs to something else.
+        constexpr std::array CHECK_ROWS = {WORLD_FIRST_ROW + 1u, VIEW_FIRST_ROW + 1u};
+        std::array<ffxi_motion::Matrix, 2u> check_rows = {};
+        if (!ReadVertexConstants(constants, CHECK_ROWS, check_rows)) return false;
+        for (auto& rows : check_rows) {
+          std::fill(rows.begin() + 12u, rows.end(), 0.f);
+        }
+        if (cached.buffer == 0u || cached.check_rows != check_rows) {
+          cached.buffer = 0u;
+          constexpr std::array FIRST_ROWS = {WORLD_FIRST_ROW, VIEW_FIRST_ROW, PROJECTION_FIRST_ROW};
+          if (!ReadVertexConstants(constants, FIRST_ROWS, cached.matrices)) return false;
+          cached.check_rows = check_rows;
+        }
+        cached.buffer = constants->buffer.handle;
+        cached.offset = constants->offset;
+      }
+      matrices = cached.matrices;
       matrix_count = 3u;
     } else {
       constexpr std::array FIRST_ROWS = {0u};
-      if (!ReadVertexConstants(cmd_list, 4u, 2u, FIRST_ROWS, matrices)) return false;
+      const auto constants =
+          renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 4u, 2u);
+      if (!ReadVertexConstants(constants, FIRST_ROWS, matrices)) return false;
       matrix_count = 1u;
     }
     // From clip space to pixels. z becomes w - z, which keeps its precision far away.
@@ -1017,6 +1049,7 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
       motion->segment_index = (motion->segment_index + 1u) % ffxi_motion::MATRIX_RING_SEGMENTS;
       motion->draw_count = 0u;
     }
+    motion->cached_matrices.buffer = 0u;
     motion->previous.clear();
     if (split_state.has_submitted_since_present) {
       std::swap(motion->current, motion->previous);

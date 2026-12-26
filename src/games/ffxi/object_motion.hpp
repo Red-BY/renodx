@@ -60,6 +60,15 @@ struct DrawRecord {
   Matrix matrix;
 };
 
+// The matrices of the last fixed function draw.
+struct CachedMatrices {
+  uint64_t buffer = 0u;  // 0 when nothing is cached.
+  uint64_t offset = 0u;
+  // The parts of the constants that show whether the matrices changed.
+  std::array<Matrix, 2u> check_rows = {};
+  std::array<Matrix, 3u> matrices = {};
+};
+
 struct MotionTimingWindow {
   uint32_t frames = 0u;
   uint32_t draws = 0u;
@@ -81,6 +90,9 @@ struct ObjectMotion {
   uint8_t* matrix_data = nullptr;
   uint32_t segment_index = 0u;
   std::array<uint64_t, MATRIX_RING_SEGMENTS> segment_fence_values = {};
+
+  // Valid for one frame, because the game reuses the memory.
+  CachedMatrices cached_matrices;
 
   // Patched draws of this frame.
   uint32_t draw_count = 0u;
