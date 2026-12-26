@@ -106,6 +106,24 @@ auto* helper_mode_setting = new renodx::utils::settings::Setting{
     .is_visible = []() { return current_settings_mode >= 2.f; },
 };
 
+auto* nameplates_after_dlaa_setting = new renodx::utils::settings::Setting{
+    .key = "DevNameplatesAfterDLAA",
+    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+    .default_value = 1.f,
+    .can_reset = false,
+    .label = "[Dev] Draw Nameplates After DLAA",
+    .section = "Graphics",
+    .tooltip = "Developer test. Keeps character names and damage numbers as sharp and bright as without DLAA.\n"
+               "Off sends them through DLAA with the 3D scene, which makes them softer.\n"
+               "Needs [Dev] Helper Mode at DLAA.",
+    .is_enabled = []() {
+      return split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f
+             && helper_mode_setting->GetValue() == static_cast<float>(ffxi_helper::HelperMode::DLAA);
+    },
+    .is_global = true,
+    .is_visible = []() { return current_settings_mode >= 2.f; },
+};
+
 // Must be the callback of every shader that reads custom_scene_text_mode, so no draw sees a stale value.
 bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_NONE;
@@ -116,8 +134,7 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   if (vertex_shader_hash != ffxi_split::SCREEN_SPACE_VS_HASH) return true;
 
   shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_ALPHA;
-  if (split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f
-      && helper_mode_setting->GetValue() == static_cast<float>(ffxi_helper::HelperMode::DLAA)) {
+  if (nameplates_after_dlaa_setting->GetValue() != 0.f && nameplates_after_dlaa_setting->is_enabled()) {
     const auto target = renodx::utils::resource::GetResourceFromView(
         cmd_list->get_device(), renodx::utils::state::GetRenderTarget(cmd_list, 0u));
     ffxi_split::TrySplit(cmd_list, ffxi_split::SplitPoint::SCENE_TEXT, target, ffxi_helper::HelperMode::DLAA);
@@ -629,6 +646,7 @@ renodx::utils::settings::Settings settings = {
     split_scene_command_list_setting,
     helper_round_trip_setting,
     helper_mode_setting,
+    nameplates_after_dlaa_setting,
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::LABEL,
         .can_reset = false,
