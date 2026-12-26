@@ -838,7 +838,7 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
       // Animated models nearly always share their matrices, and checking for a change costs less than reading them all.
       const auto constants =
           renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 0u, 0u);
-      if (!constants.has_value()) return false;
+      if (!constants.has_value() || constants->buffer.handle == 0u) return false;
       auto& cached = motion.cached_matrices;
       if (cached.buffer != constants->buffer.handle || cached.offset != constants->offset) {
         // Both are 64-byte aligned, and hold the last three rows of the matrix and a row that belongs to something else.
