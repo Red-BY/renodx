@@ -85,7 +85,18 @@ void main(uint3 tid : SV_DispatchThreadID)
 
   const float4 world_h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0), viewProjInv_g);
   const float3 world = world_h.xyz / max(world_h.w, 1e-6);
-  if (length(world - position) > WrvProbeThickness(distance, abs(dot(normal, direction)))) return;
+  const float view_distance = length(camera - position);
+  const float match_tolerance = max(WrvProbeThickness(distance, abs(dot(normal, direction))),
+                                    max(distance, view_distance) * 0.03);
+  if (length(world - position) > match_tolerance) return;
+
+  const float2 edge = min(uv, 1.0 - uv);
+  const float frustum_w = smoothstep(0.0, 0.10, min(edge.x, edge.y));
+  if (frustum_w <= 1e-4) return;
+
+  const float target_alpha = 0.50 + 0.50 * frustum_w;
+  const float4 stored = g_probe_colour.Load(int3((int2)tid.xy, (int)tid.z));
+  if (frustum_w < 0.99 && stored.a >= target_alpha - 1e-4) return;
 
   float3 colour = g_color.SampleLevel(g_linear_sampler, uv, 0.0).rgb;
   colour *= min(1.0, kWrvReflCacheMaxValue / max(max(colour.r, max(colour.g, colour.b)), 1e-6));
@@ -94,10 +105,18 @@ void main(uint3 tid : SV_DispatchThreadID)
   // A texel seen again blends toward the new colour, as the world-cache entries do; one never seen takes it outright. The
   // stored colour is premultiplied, so the blend happens on the unpremultiplied colour. M3.24d: alpha is a coverage
   // confidence that ramps in over about four frames instead of jumping to 1, so the lookup's division by alpha fades the
-  // exact colour in over the coarse mip fill.
-  const float4 stored = g_probe_colour.Load(int3((int2)tid.xy, (int)tid.z));
+  // exact colour in over the coarse mip fill. Border texels cap alpha below 1 so temporal accumulation never converges
+  // to a sharp frustum cliff against inner-seen or off-screen texels.
   const float response = clamp(asfloat(wrv_trace_state.z), 0.05, 1.0);
-  const float3 blend = stored.a > 0.0 ? lerp(stored.rgb / stored.a, colour, response) : colour;
-  const float alpha = min(stored.a + kWrvProbeColourFadeIn, 1.0);
+  const float3 unpremul_stored = stored.a > 0.0 ? (stored.rgb / stored.a) : colour;
+  float3 blend = colour;
+  float alpha = 0.0;
+  if (frustum_w < 0.99) {
+    alpha = min(stored.a + kWrvProbeColourFadeIn * frustum_w, target_alpha);
+    blend = stored.a > 0.0 ? lerp(unpremul_stored, colour, saturate(frustum_w * response)) : colour;
+  } else {
+    blend = stored.a > 0.0 ? lerp(unpremul_stored, colour, response) : colour;
+    alpha = min(stored.a + kWrvProbeColourFadeIn, 1.0);
+  }
   g_probe_colour[uint3(tid.xy, tid.z)] = float4(blend * alpha, alpha);
 }

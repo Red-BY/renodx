@@ -63,6 +63,10 @@
 // and present, which D3D11 serializes. The overlay reads g_published, g_cube_published and g_gpu_timing_published. Lock
 // rule (AGENTS.md): no graphics call is made while g_shaders.mutex or a published-state mutex is held.
 
+#include "./capture/capture_budget.hpp"
+#include "./capture/capture_demand.hpp"
+#include "./capture/capture_draw_observer.hpp"
+#include "./capture/capture_scene_lights.hpp"
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -1305,6 +1309,8 @@ struct CubeState {
   // The slot mask whose list slot_list_constants holds; 0 = nothing uploaded yet (a re-issued draw always has a non-zero mask).
   uint64_t uploaded_slot_mask = 0u;
   ID3D11Buffer* identity_shadow_constants = nullptr;
+  std::array<ID3D11Buffer*, 16> unculled_indirect_args_ring = {};
+  uint32_t unculled_indirect_args_next = 0u;
   ID3D11RasterizerState* rasterizer = nullptr;
   ID3D11DepthStencilState* depth_state = nullptr;
   std::array<CubeSlot, MAX_CUBE_LIGHTS> slots = {};
@@ -1455,6 +1461,11 @@ inline void ReleaseCubeResources() {
   release(g_cube.light_constants);
   release(g_cube.slot_list_constants);
   release(g_cube.identity_shadow_constants);
+  for (auto*& args_buf : g_cube.unculled_indirect_args_ring) {
+    release(args_buf);
+    args_buf = nullptr;
+  }
+  g_cube.unculled_indirect_args_next = 0u;
   release(g_cube.rasterizer);
   release(g_cube.depth_state);
   release(g_cube.lighting_saved_view);
@@ -1826,28 +1837,13 @@ inline uint64_t MixKey64(uint64_t h, uint64_t v) {
 
 // Geometry-only identity of a direct rigid draw (NO vs_hash, NO cb1): matches the same mesh across
 // light-view dynamic x3 shadow passes and camera-view G-buffer passes.
-inline uint64_t ComputeDirectGeometryKey(ID3D11DeviceContext* context, const DrawCall& call) {
-  ID3D11Buffer* vb0 = nullptr;
-  UINT vb_stride = 0u;
-  UINT vb_offset = 0u;
-  context->IAGetVertexBuffers(0u, 1u, &vb0, &vb_stride, &vb_offset);
-  const auto vb_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vb0));
-  if (vb0 != nullptr) vb0->Release();
-
-  uint64_t ib_ptr = 0u;
-  UINT ib_offset = 0u;
-  if (call.kind == DrawKind::INDEXED) {
-    ID3D11Buffer* ib = nullptr;
-    DXGI_FORMAT ib_fmt = DXGI_FORMAT_UNKNOWN;
-    context->IAGetIndexBuffer(&ib, &ib_fmt, &ib_offset);
-    ib_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ib));
-    if (ib != nullptr) ib->Release();
-  }
+inline uint64_t ComputeDirectGeometryKey(falcom_capture::ObservedDraw* observed, const DrawCall& call) {
+  observed->EnsureIaBuffers();
   uint64_t key = 0x517CC1B727220A95ull;
-  key = MixKey64(key, vb_ptr);
-  key = MixKey64(key, (static_cast<uint64_t>(vb_offset) << 32u) | vb_stride);
-  key = MixKey64(key, ib_ptr);
-  key = MixKey64(key, (static_cast<uint64_t>(ib_offset) << 32u) | static_cast<uint32_t>(call.kind));
+  key = MixKey64(key, observed->vertex_buffer);
+  key = MixKey64(key, (static_cast<uint64_t>(observed->vertex_offset) << 32u) | observed->vertex_stride);
+  key = MixKey64(key, observed->index_buffer);
+  key = MixKey64(key, (static_cast<uint64_t>(observed->index_offset) << 32u) | static_cast<uint32_t>(call.kind));
   key = MixKey64(key, (static_cast<uint64_t>(call.first) << 32u) | call.count);
   key = MixKey64(key, (static_cast<uint64_t>(static_cast<uint32_t>(call.vertex_offset)) << 32u) | call.instance_count);
   return key;
@@ -1856,9 +1852,10 @@ inline uint64_t ComputeDirectGeometryKey(ID3D11DeviceContext* context, const Dra
 // Full per-draw static cache key for direct static draws (light-view static: source_tag = 0; G-buffer direct: source_tag = 1).
 // Includes VS hash, VB0/IB pointers+offsets, draw args, and b1 instance CB + first_constant (via Context1 when available).
 // Returns base_key; caller mixes same-frame occurrence.
-inline uint64_t ComputeStaticDirectBaseKey(ID3D11DeviceContext* context, const DrawCall& call,
-                                           uint32_t vs_hash, uint32_t source_tag, uint64_t* out_geom_key) {
-  const uint64_t geom_key = ComputeDirectGeometryKey(context, call);
+inline uint64_t ComputeStaticDirectBaseKey(falcom_capture::ObservedDraw* observed, ID3D11DeviceContext* context,
+                                           const DrawCall& call, uint32_t vs_hash, uint32_t source_tag,
+                                           uint64_t* out_geom_key) {
+  const uint64_t geom_key = ComputeDirectGeometryKey(observed, call);
   if (out_geom_key != nullptr) *out_geom_key = geom_key;
 
   ID3D11Buffer* cb1 = nullptr;
@@ -1881,32 +1878,17 @@ inline uint64_t ComputeStaticDirectBaseKey(ID3D11DeviceContext* context, const D
 }
 
 // Per-draw static cache key for indirect draws.
-inline uint64_t ComputeStaticIndirectKey(ID3D11DeviceContext* context, const DrawCall& call, uint32_t vs_hash,
+inline uint64_t ComputeStaticIndirectKey(falcom_capture::ObservedDraw* observed, const DrawCall& call, uint32_t vs_hash,
                                          uint32_t source_tag) {
-  ID3D11Buffer* vb0 = nullptr;
-  UINT vb_stride = 0u;
-  UINT vb_offset = 0u;
-  context->IAGetVertexBuffers(0u, 1u, &vb0, &vb_stride, &vb_offset);
-  const auto vb_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vb0));
-  if (vb0 != nullptr) vb0->Release();
-
-  uint64_t ib_ptr = 0u;
-  UINT ib_offset = 0u;
-  if (call.kind == DrawKind::INDEXED_INDIRECT) {
-    ID3D11Buffer* ib = nullptr;
-    DXGI_FORMAT ib_fmt = DXGI_FORMAT_UNKNOWN;
-    context->IAGetIndexBuffer(&ib, &ib_fmt, &ib_offset);
-    ib_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ib));
-    if (ib != nullptr) ib->Release();
-  }
+  observed->EnsureIaBuffers();
   uint64_t key = 0xD6E8FEB86659FD93ull;
   key = MixKey64(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(call.arguments)));
   key = MixKey64(key, (static_cast<uint64_t>(call.arguments_offset) << 32u) | static_cast<uint32_t>(call.kind));
   key = MixKey64(key, (static_cast<uint64_t>(source_tag) << 32u) | vs_hash);
-  key = MixKey64(key, vb_ptr);
-  key = MixKey64(key, (static_cast<uint64_t>(vb_offset) << 32u) | vb_stride);
-  key = MixKey64(key, ib_ptr);
-  key = MixKey64(key, ib_offset);
+  key = MixKey64(key, observed->vertex_buffer);
+  key = MixKey64(key, (static_cast<uint64_t>(observed->vertex_offset) << 32u) | observed->vertex_stride);
+  key = MixKey64(key, observed->index_buffer);
+  key = MixKey64(key, observed->index_offset);
   return key;
 }
 
@@ -1950,9 +1932,11 @@ inline void ClearStaticCapturedSlots(uint64_t cleared_slot_mask, StaticCaptureCl
 inline uint64_t SelectBudgetedStaticSlots(uint64_t needed_mask, uint64_t draw_tris, uint32_t max_slots_per_draw,
                                           bool* out_deferred) {
   const uint32_t rem_slot_draws =
-      (g_cube.frame.static_slot_draws_used < CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME)
-          ? (CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME - g_cube.frame.static_slot_draws_used)
-          : 0u;
+      !falcom_capture::CanAdmitStaticReplay(falcom_capture::ReplayConsumer::EXT_SHADOWS)
+          ? 0u
+          : ((g_cube.frame.static_slot_draws_used < CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME)
+                 ? (CUBE_STATIC_MAX_SLOT_DRAWS_PER_FRAME - g_cube.frame.static_slot_draws_used)
+                 : 0u);
   uint32_t max_by_tris = max_slots_per_draw;
   if (draw_tris > 0u) {
     if (g_cube.frame.static_slot_tris_used >= CUBE_STATIC_MAX_SLOT_TRIS_PER_FRAME) {
@@ -1994,6 +1978,7 @@ inline void RecordStaticCaptureIssued(uint64_t draw_key, uint64_t issued_mask, u
   const auto issued_slots = static_cast<uint32_t>(std::popcount(issued_mask));
   g_cube.frame.static_slot_draws_used += issued_slots;
   g_cube.frame.static_slot_tris_used += draw_tris * issued_slots;
+  falcom_capture::RecordStaticReplay(falcom_capture::ReplayConsumer::EXT_SHADOWS);
   for (uint64_t remaining = issued_mask; remaining != 0u; remaining &= remaining - 1u) {
     CubeSlot& cube_slot = g_cube.slots[std::countr_zero(remaining)];
     cube_slot.static_draws_captured += 1u;
@@ -2016,12 +2001,12 @@ inline void RecordStaticCaptureIssued(uint64_t draw_key, uint64_t issued_mask, u
 
 // Draw events: classifies the draw, accumulates the frame statistics, times shadow-candidate runs and, on probe frames,
 // re-issues light-view draws with the probe geometry shader. Runs before the game's draw executes.
-inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& call) {
-  if (!g_active.load(std::memory_order_relaxed)) return;
-  auto* device = cmd_list->get_device();
-  if (device->get_api() != reshade::api::device_api::d3d11) return;
-  auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
-  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+inline void ObserveDraw(falcom_capture::ObservedDraw* observed, const DrawCall& call) {
+  if (!g_active.load(std::memory_order_relaxed) || observed == nullptr || observed->cmd_list == nullptr) return;
+  auto* device = observed->cmd_list->get_device();
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d11) return;
+  auto* context = observed->context;
+  if (!observed->is_d3d11_immediate) {
     g_deferred_draws.fetch_add(1u, std::memory_order_relaxed);
     return;
   }
@@ -2032,12 +2017,9 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   const uint32_t ordinal = frame.immediate_draws;
   frame.immediate_draws += 1u;
 
-  uint64_t vertex_pipeline = 0u;
-  uint64_t pixel_pipeline = 0u;
-  if (auto* shader_state = renodx::utils::shader::GetCurrentState(cmd_list); shader_state != nullptr) {
-    vertex_pipeline = shader_state->stage_states[renodx::utils::shader::VERTEX_INDEX].pipeline.handle;
-    pixel_pipeline = shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline.handle;
-  }
+  observed->EnsureShaderPipelines();
+  const uint64_t vertex_pipeline = observed->vertex_pipeline;
+  const uint64_t pixel_pipeline = observed->pixel_pipeline;
   VertexShaderInfo vertex = {};
   bool vertex_known = false;
   ShaderTable::PixelShaderInfo pixel_info = {};
@@ -2109,33 +2091,11 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     }
   };
 
-  std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> render_targets = {};
-  ID3D11DepthStencilView* depth_view = nullptr;
-  context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_targets.data(), &depth_view);
-  // M5.10 P5a: the views stay alive to the end of ObserveDraw, so the cube re-issue restores exactly what it replaced instead
-  // of querying the output-merger state a second time.
-  struct OmTargetsGuard {
-    std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT>* rtvs;
-    ID3D11DepthStencilView** dsv;
-    ~OmTargetsGuard() {
-      for (auto* rtv : *rtvs) {
-        if (rtv != nullptr) {
-          rtv->Release();
-        }
-      }
-      if (*dsv != nullptr) {
-        (*dsv)->Release();
-      }
-    }
-  } om_targets_guard{&render_targets, &depth_view};
-  UINT render_target_count = 0u;
-  UINT render_target_slot_count = 0u;
-  for (UINT index = 0u; index < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++index) {
-    if (render_targets[index] != nullptr) {
-      render_target_count += 1u;
-      render_target_slot_count = index + 1u;
-    }
-  }
+  observed->EnsureRenderTargets();
+  const auto& render_targets = observed->rtvs;
+  ID3D11DepthStencilView* depth_view = observed->dsv;
+  const UINT render_target_count = observed->rtv_count;
+  const UINT render_target_slot_count = observed->rtv_slot_count;
   if (light_view && depth_view == nullptr) {
     frame.light_view_draws_without_depth += 1u;
   }
@@ -2359,7 +2319,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
             // actually re-issued, so a rejected draw still reaches the static capture.
             if (direct && vertex.vs_class == contract::VsClass::Rigid && slot_mask != 0u
                 && g_cube.dynamic_rigid_geom_current.size() < CUBE_MAX_STATIC_MESH_KEYS) {
-              g_cube.dynamic_rigid_geom_current.insert_or_assign(ComputeDirectGeometryKey(context, call), 1u);
+              g_cube.dynamic_rigid_geom_current.insert_or_assign(ComputeDirectGeometryKey(observed, call), 1u);
             }
           }
         }
@@ -2368,11 +2328,12 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       // M5.12: the per-draw static cache decides which visible slots still lack this draw's geometry. Draws fully captured
       // (every visible slot) are not re-issued at all, and the per-frame budget defers the rest to later frames.
       if (direct) {
-        const uint64_t base_key = ComputeStaticDirectBaseKey(context, call, vertex.hash, /*source_tag=*/0u, nullptr);
+        const uint64_t base_key =
+            ComputeStaticDirectBaseKey(observed, context, call, vertex.hash, /*source_tag=*/0u, nullptr);
         const uint32_t occurrence = g_cube.frame_draw_occurrence[base_key]++;
         draw_key = MixKey64(base_key, occurrence);
       } else {
-        draw_key = ComputeStaticIndirectKey(context, call, vertex.hash, /*source_tag=*/0u);
+        draw_key = ComputeStaticIndirectKey(observed, call, vertex.hash, /*source_tag=*/0u);
       }
       uint64_t captured_mask = 0u;
       if (const auto found = g_cube.static_captured_slots.find(draw_key);
@@ -2501,6 +2462,51 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       context->RSSetState(g_cube.rasterizer);
       context->OMSetDepthStencilState(g_cube.depth_state, 0u);
       // Pass p renders list entries p * CUBE_FANOUT_PASS_SLOTS onward with the smallest variant that holds them.
+      ID3D11ShaderResourceView* unculled_srv = nullptr;
+      ID3D11Buffer* unculled_args_buf = nullptr;
+      ID3D11ShaderResourceView* saved_vs_t15 = nullptr;
+      const bool is_indirect_draw = (call.kind == DrawKind::INDIRECT || call.kind == DrawKind::INDEXED_INDIRECT);
+      if (!is_dynamic_target && is_indirect_draw && call.arguments != nullptr
+          && falcom_capture::CurrentFrameDemand().AnyNeedsUnculled()
+          && falcom_capture::CanUseUnculledIndirect()) {
+        uint32_t unculled_instances = 0u;
+        if (falcom_capture::TryResolveUnculledForDraw(call.arguments, &unculled_srv, &unculled_instances)) {
+          const uint32_t granted = falcom_capture::TryConsumeUnculledInstances(unculled_instances);
+          ID3D11Buffer*& slot_buf = g_cube.unculled_indirect_args_ring[g_cube.unculled_indirect_args_next++ & 15u];
+          if (granted > 0u && slot_buf == nullptr) {
+            ID3D11Device* native_device = nullptr;
+            context->GetDevice(&native_device);
+            if (native_device != nullptr) {
+              const D3D11_BUFFER_DESC args_desc = {
+                  .ByteWidth = 20u,
+                  .Usage = D3D11_USAGE_DEFAULT,
+                  .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS,
+              };
+              native_device->CreateBuffer(&args_desc, nullptr, &slot_buf);
+              native_device->Release();
+            }
+          }
+          if (granted > 0u && slot_buf != nullptr) {
+            const D3D11_BOX src_box = {
+                .left = call.arguments_offset,
+                .top = 0u,
+                .front = 0u,
+                .right = call.arguments_offset + (call.kind == DrawKind::INDEXED_INDIRECT ? 20u : 16u),
+                .bottom = 1u,
+                .back = 1u,
+            };
+            context->CopySubresourceRegion(slot_buf, 0u, 0u, 0u, 0u, call.arguments, 0u, &src_box);
+            const D3D11_BOX inst_box = {.left = 4u, .top = 0u, .front = 0u, .right = 8u, .bottom = 1u, .back = 1u};
+            context->UpdateSubresource(slot_buf, 0u, &inst_box, &granted, 0u, 0u);
+            context->VSGetShaderResources(15u, 1u, &saved_vs_t15);
+            context->VSSetShaderResources(15u, 1u, &unculled_srv);
+            unculled_args_buf = slot_buf;
+          } else {
+            unculled_srv->Release();
+            unculled_srv = nullptr;
+          }
+        }
+      }
       const auto listed_slots = static_cast<uint32_t>(std::popcount(slot_mask));
       for (uint32_t pass = 0u; pass * CUBE_FANOUT_PASS_SLOTS < listed_slots; ++pass) {
         const uint32_t pass_slots = std::min(listed_slots - pass * CUBE_FANOUT_PASS_SLOTS, CUBE_FANOUT_PASS_SLOTS);
@@ -2511,8 +2517,21 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
         ID3D11GeometryShader* fanout_shader = g_cube.fanout_shaders[pass * CUBE_FANOUT_INSTANCE_COUNTS.size() + size_index];
         if (fanout_shader == nullptr) continue;
         context->GSSetShader(fanout_shader, nullptr, 0u);
-        issue_draw();
+        if (unculled_args_buf != nullptr) {
+          if (call.kind == DrawKind::INDEXED_INDIRECT) {
+            context->DrawIndexedInstancedIndirect(unculled_args_buf, 0u);
+          } else {
+            context->DrawInstancedIndirect(unculled_args_buf, 0u);
+          }
+        } else {
+          issue_draw();
+        }
         cube_frame.upper_pass_reissued += (pass != 0u ? 1u : 0u);
+      }
+      if (unculled_srv != nullptr) {
+        context->VSSetShaderResources(15u, 1u, &saved_vs_t15);
+        if (saved_vs_t15 != nullptr) saved_vs_t15->Release();
+        unculled_srv->Release();
       }
 
       context->OMSetDepthStencilState(game_depth_state, game_stencil_reference);
@@ -2580,7 +2599,8 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
     uint64_t draw_key = 0u;
     if (direct) {
       uint64_t geom_key = 0u;
-      const uint64_t base_key = ComputeStaticDirectBaseKey(context, call, vertex.hash, /*source_tag=*/1u, &geom_key);
+      const uint64_t base_key =
+          ComputeStaticDirectBaseKey(observed, context, call, vertex.hash, /*source_tag=*/1u, &geom_key);
       if (g_cube.dynamic_rigid_geom_current.contains(geom_key) || g_cube.dynamic_rigid_geom_previous.contains(geom_key)) {
         cube_frame.gbuffer_static_skipped_dynamic_x3 += 1u;
         add_gbuffer_cpu_ms();
@@ -2589,7 +2609,7 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
       const uint32_t occurrence = g_cube.frame_draw_occurrence[base_key]++;
       draw_key = MixKey64(base_key, occurrence);
     } else {
-      draw_key = ComputeStaticIndirectKey(context, call, vertex.hash, /*source_tag=*/2u);
+      draw_key = ComputeStaticIndirectKey(observed, call, vertex.hash, /*source_tag=*/2u);
     }
     uint64_t captured_mask = 0u;
     if (const auto found = g_cube.static_captured_slots.find(draw_key);
@@ -3131,56 +3151,20 @@ inline void ObserveDraw(reshade::api::command_list* cmd_list, const DrawCall& ca
   frame.probe_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probe_start).count();
 }
 
-inline bool OnDraw(
-    reshade::api::command_list* cmd_list,
-    uint32_t vertex_count,
-    uint32_t instance_count,
-    uint32_t first_vertex,
-    uint32_t first_instance) {
-  ObserveDraw(cmd_list, DrawCall{
-                            .kind = DrawKind::DIRECT,
-                            .count = vertex_count,
-                            .instance_count = instance_count,
-                            .first = first_vertex,
-                            .first_instance = first_instance,
+inline void OnObservedDraw(falcom_capture::ObservedDraw* observed) {
+  if (observed == nullptr) return;
+  const auto& call = observed->call;
+  ObserveDraw(observed, DrawCall{
+                            .kind = static_cast<DrawKind>(call.kind),
+                            .count = call.count,
+                            .instance_count = call.instance_count,
+                            .first = call.first,
+                            .vertex_offset = call.vertex_offset,
+                            .first_instance = call.first_instance,
+                            .arguments = call.arguments,
+                            .arguments_offset = call.arguments_offset,
+                            .indirect_draw_count = call.indirect_draw_count,
                         });
-  return false;
-}
-
-inline bool OnDrawIndexed(
-    reshade::api::command_list* cmd_list,
-    uint32_t index_count,
-    uint32_t instance_count,
-    uint32_t first_index,
-    int32_t vertex_offset,
-    uint32_t first_instance) {
-  ObserveDraw(cmd_list, DrawCall{
-                            .kind = DrawKind::INDEXED,
-                            .count = index_count,
-                            .instance_count = instance_count,
-                            .first = first_index,
-                            .vertex_offset = vertex_offset,
-                            .first_instance = first_instance,
-                        });
-  return false;
-}
-
-inline bool OnDrawOrDispatchIndirect(
-    reshade::api::command_list* cmd_list,
-    reshade::api::indirect_command type,
-    reshade::api::resource buffer,
-    uint64_t offset,
-    uint32_t draw_count,
-    uint32_t stride) {
-  (void)stride;
-  if (type != reshade::api::indirect_command::draw && type != reshade::api::indirect_command::draw_indexed) return false;
-  ObserveDraw(cmd_list, DrawCall{
-                            .kind = (type == reshade::api::indirect_command::draw_indexed ? DrawKind::INDEXED_INDIRECT : DrawKind::INDIRECT),
-                            .arguments = reinterpret_cast<ID3D11Buffer*>(static_cast<uintptr_t>(buffer.handle)),  // NOLINT(performance-no-int-to-ptr)
-                            .arguments_offset = static_cast<uint32_t>(offset),
-                            .indirect_draw_count = draw_count,
-                        });
-  return false;
 }
 
 // M5.9a: creates TileBitmaskCS and its typed uint bitmask once; without them (or on any failure) the readback copies the
@@ -3666,6 +3650,19 @@ inline void OnPresent(
   const bool want_cube = g_cube_supported && g_cube_enabled >= 0.5f;
   const bool want_gpu_timing = g_cube_gpu_timing_enabled >= 0.5f;
   const bool want_active = want_diagnostics || want_cube || want_gpu_timing;
+  bool has_pending_static_slot = false;
+  if (want_cube && g_cube.created && g_cube.visible_slot_mask != 0u) {
+    for (uint64_t remaining = g_cube.visible_slot_mask; remaining != 0u; remaining &= remaining - 1u) {
+      const CubeSlot& cube_slot = g_cube.slots[std::countr_zero(remaining)];
+      if (cube_slot.static_draws_captured == 0u || cube_slot.gbuffer_refresh_pending) {
+        has_pending_static_slot = true;
+        break;
+      }
+    }
+  }
+  const bool ext_static_fill_active = want_cube && g_cube.created
+      && (g_cube.frame.static_budget_deferred > 0u || has_pending_static_slot);
+  falcom_capture::PublishExtShadowsDemand(want_cube, ext_static_fill_active);
   if (!was_active && !want_active) return;
   if (queue == nullptr) return;
   auto* device = queue->get_device();
@@ -3805,6 +3802,7 @@ inline void OnPresent(
         const auto* records = static_cast<const game_lights::LightParamCpu*>(mapped[0].pData);
         const auto* scene = static_cast<const uint8_t*>(mapped[2].pData);
         stats.record_count = slot.lights_bytes / static_cast<uint32_t>(sizeof(game_lights::LightParamCpu));
+        falcom_capture::PublishSceneLights(slot.frame_serial, records, stats.record_count);
         // Bit 0: a tile lists the record as a point light. Bit 1: as a spot light.
         std::vector<uint8_t> referenced(stats.record_count, 0u);
         uint64_t point_references = 0u;

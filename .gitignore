@@ -37,6 +37,7 @@ build.ninja/**
 build32.ninja/**
 build.vs/**
 build32.vs/**
+/build-*/
 
 bin/**
 **/.vshistory/
@@ -64,3 +65,6 @@ tmp/*
 
 # Generated Graphify graphs
 graphify-out/
+
+# .dev folder
+.dev/

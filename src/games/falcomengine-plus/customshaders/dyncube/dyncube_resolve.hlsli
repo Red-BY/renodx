@@ -110,8 +110,7 @@ void DynCubeResolveSSR(
       }
       // Coverage fade replaces the binary center-validity gate when enabled, so the
       // filtered signal crosses the validity boundary instead of multiplying after it.
-      float effectiveDynamicConf = (shader_injection_data.dynCube_coverage_fade > 0.5f)
-          ? coverageFade : dynamicConf;
+      float effectiveDynamicConf = (shader_injection_data.dynCube_coverage_fade > 0.5f) ? coverageFade : dynamicConf;
       if (effMix >= -0.5f) {
         // Manual override (0=SSR, 1=Dynamic, 2=Vanilla) with validity fallback:
         // SSR if confident, else Dynamic, else Vanilla; Dynamic if valid, else Vanilla.
@@ -236,8 +235,7 @@ void DynCubeResolveSSRValues(
       }
       // Coverage fade replaces the binary center-validity gate when enabled, so the
       // filtered signal crosses the validity boundary instead of multiplying after it.
-      float effectiveDynamicConf = (shader_injection_data.dynCube_coverage_fade > 0.5f)
-          ? coverageFade : dynamicConf;
+      float effectiveDynamicConf = (shader_injection_data.dynCube_coverage_fade > 0.5f) ? coverageFade : dynamicConf;
       if (effMix >= -0.5f) {
         // Manual override (0=SSR, 1=Dynamic, 2=Vanilla) with validity fallback:
         // SSR if confident, else Dynamic, else Vanilla; Dynamic if valid, else Vanilla.

@@ -60,11 +60,14 @@
 #include "./framegen/framegen_camera.hpp"  // FG M4a: cb_scene camera for frame generation constants
 #include "./framegen/framegen_report.hpp"  // FG M7: debug report (Copy report)
 #include "./frame_queue.hpp"  // vendor-neutral one-frame queue (DXGI maximum frame latency)
+#include "./capture/capture_draw_observer.hpp"  // Unified D3D11 immediate-context draw observer
+#include "./capture/capture_trace.hpp"  // 5-second unified capture trace recorder
 #include "./extended_shadows_diag.hpp"  // Extended Shadows: M0 diagnostics and M1 cube shadow maps
 #include "./customshaders/wrv/wrv_report.hpp"  // WRV M0: debug log ring, runtime census and Copy report
 #include "./customshaders/wrv/wrv_backend.hpp"  // WRV M1: clipmap, voxelizer, relight, aniso mips, debug view
 #include "./customshaders/wrv/wrv_forward.hpp"  // WRV M4.1: forward t17 export and opaque draw-state capture
 #include "./customshaders/wrv/wrv_capture.hpp"  // WRV M1.2: non-blocking debug-view screenshot capture
+#include "./customshaders/wrv/wrv_frame_capture.hpp"  // WRV 1:1 D3D11 frame capturer
 #include "./falcom_opt/opt_report.hpp"
 #include "./falcom_opt/opt_d3d11_vtable_filter.hpp"
 #include "./falcom_opt/opt_timer.hpp"
@@ -76,7 +79,7 @@
 
 namespace {
 
-static_assert(sizeof(ShaderInjectData) == 1868u);
+static_assert(sizeof(ShaderInjectData) == 1904u);
 static_assert(alignof(ShaderInjectData) == alignof(float));
 static_assert(offsetof(ShaderInjectData, cs_contact_local_light_clearance) == 80u);
 
@@ -550,6 +553,15 @@ ShaderInjectData shader_injection = {
     .wrv_max_reach_m = 0.f,
     .wrv_ao_foliage_value = 1.f,
     .wrv_water_insert = 0.f,
+    .dynCube_spatial_parallax = 0.f,
+    .dynCube_spatial_steps = 16.f,
+    .dynCube_spatial_max_dist = 40.f,
+    .dynCube_spatial_thickness = 3.f,
+    .dynCube_spatial_strength = 1.f,
+    .dynCube_multiprobe_enabled = 0.f,
+    .dynCube_multiprobe_count = 2.f,
+    .dynCube_multiprobe_spacing = 8.f,
+    .dynCube_multiprobe_blend = 1.f,
     // ShaderInjectData is pushed by sizeof, so a new float only needs to be appended here.
 };
 
@@ -860,6 +872,8 @@ constexpr uint32_t kDynCubeHistPosRegister = 29u;  // t29 dynCubeHistPosTex (deb
 constexpr uint32_t kDynCubeVanillaRegister = 30u;  // t30 dynCubeVanillaTex (vanilla cube fallback)
 constexpr uint32_t kDynCubeSSRRegister = 31u;      // t31 dynCubeSSRTex (blurred SSR result)
 constexpr uint32_t kDynCubeSSRRawRegister = 32u;   // t32 dynCubeSSRRawTex (raw SSR, debug 17)
+constexpr uint32_t kDynCubeWorldBoxRegister = 54u;    // t54 dyncube_worldbox_bounds_srv (BPCEM world AABB)
+constexpr uint32_t kDynCubeCaptureCamRegister = 55u;  // t55 dyncube_cam_srv[dyncube_readSet] (BPCEM capture origin)
 constexpr uint32_t kDynCubeSSRLayoutVersion = 6u;
 constexpr uint32_t kDynCubeSSRBlurLayoutVersion = 6u;
 constexpr uint32_t kDynCubeWorldBoxLayoutVersion = 2u;
@@ -7113,6 +7127,31 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return IsAdvancedSettingsMode(); },
     },
     new renodx::utils::settings::Setting{
+        .key = "DynCubeSpatialParallax",
+        .binding = &shader_injection.dynCube_spatial_parallax,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "Spatial Parallax (World Box)",
+        .section = "Dynamic Cubemaps",
+        .tooltip = "Box-projects the dynamic cubemap onto the captured world-space bounding box from the exact capture origin (BPCEM), fixing parallax drift without raymarch jitter or off-screen popping. Off = direction-only lookup.",
+        .labels = {"Off", "On"},
+        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "DynCubeSpatialStrength",
+        .binding = &shader_injection.dynCube_spatial_strength,
+        .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+        .default_value = 1.f,
+        .label = "Spatial Parallax Strength",
+        .section = "Dynamic Cubemaps",
+        .tooltip = "Blend between the original reflection direction (0) and the world-box parallax-corrected direction (1).",
+        .min = 0.f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = []() { return shader_injection.dynCube_enabled > 0.5f && shader_injection.dynCube_spatial_parallax > 0.5f; },
+        .is_visible = []() { return IsAdvancedSettingsMode(); },
+    },
+    new renodx::utils::settings::Setting{
         .key = "DynCubeVerticalOffset",
         .binding = &shader_injection.dynCube_vertical_offset,
         .value_type = renodx::utils::settings::SettingValueType::FLOAT,
@@ -8657,7 +8696,8 @@ static void OnPushDescriptorsCapture(
       if (depth_view.handle != 0u && IsLightingShader(hash)) {
         // FG M7: the frame generation camera is cb_scene as the lighting draw holds it. b0 is bound long before this
         // pixel shader (its own push never sees the lighting shader), so it is read from the context here.
-        if (falcom_framegen::passthrough::g_framegen_mode >= 1.5f && device->get_api() == reshade::api::device_api::d3d11) {
+        if (falcom_framegen::passthrough::g_framegen_mode >= 1.5f
+            && device->get_api() == reshade::api::device_api::d3d11) {
           auto* const lighting_context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());  // NOLINT(performance-no-int-to-ptr)
           ID3D11Buffer* scene_cb = nullptr;
           lighting_context->PSGetConstantBuffers(0u, 1u, &scene_cb);
@@ -8974,6 +9014,28 @@ static void OnPushDescriptorsCapture(
                                      reshade::api::pipeline_layout{0}, 0,
                                      reshade::api::descriptor_table_update{{}, kDynCubeRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &t17srv});
           s_dynCubeT17SwapGuard = false;
+        }
+      }
+    }
+    if (update.binding == 17u && update.count >= 1
+        && views[0].handle != 0u
+        && IsDynCubeT17Game()
+        && (static_cast<uint32_t>(stages) & static_cast<uint32_t>(reshade::api::shader_stage::pixel))
+        && shader_injection.dynCube_enabled < 0.5f
+        && !PtReflectionOverride()) {
+      static bool s_wrvProbeT17SwapGuard = false;
+      if (!s_wrvProbeT17SwapGuard) {
+        if (ID3D11ShaderResourceView* wrv_cube = falcom_wrv::backend::GetGlobalT17ProbeCubeSrv();
+            wrv_cube != nullptr && is_vanilla_env_view() && !IsLightingShader(pixel_hash())) {
+          reshade::api::resource_view wrv_cube_view{reinterpret_cast<uint64_t>(wrv_cube)};
+          s_wrvProbeT17SwapGuard = true;
+          cmd_list->push_descriptors(
+              reshade::api::shader_stage::pixel,
+              reshade::api::pipeline_layout{0}, 0,
+              reshade::api::descriptor_table_update{{}, 17u, 0, 1,
+                                                    reshade::api::descriptor_type::texture_shader_resource_view,
+                                                    &wrv_cube_view});
+          s_wrvProbeT17SwapGuard = false;
         }
       }
     }
@@ -9505,9 +9567,334 @@ static void OnKaiHeroUnmapBuffer(reshade::api::device* device, reshade::api::res
 // Defined at the end of the anonymous namespace: syncing feature hook registration needs event callbacks defined below.
 static void SyncFeatureHooks(bool force_disable = false);
 
+static std::string FormatActiveCaptureSettings() {
+  return std::format(
+      "wrv_tier={:.6g}\n"
+      "gi_enabled={:.6g}\n"
+      "ao_mode={:.6g}\n"
+      "reflections={:.6g}\n"
+      "ext_shadows_enabled={:.6g}\n"
+      "refl_intensity={:.6g}\n"
+      "refl_roughness_scale={:.6g}\n"
+      "refl_roughness_curve={:.6g}\n"
+      "refl_mirror_threshold={:.6g}\n"
+      "refl_fallback_start={:.6g}\n"
+      "refl_fallback_width={:.6g}\n"
+      "refl_apply_surfaces={:.6g}\n"
+      "refl_apply_crystal={:.6g}\n"
+      "refl_apply_planar={:.6g}\n"
+      "refl_forward={:.6g}\n"
+      "refl_forward_intensity={:.6g}\n"
+      "refl_forward_roughness={:.6g}\n"
+      "refl_forward_glass_opacity={:.6g}\n"
+      "refl_forward_glass_roughness={:.6g}\n"
+      "refl_forward_blur={:.6g}\n"
+      "refl_forward_temporal={:.6g}\n"
+      "refl_forward_sky_miss={:.6g}\n"
+      "refl_forward_ssr={:.6g}\n"
+      "refl_forward_max_draws={:.6g}\n"
+      "refl_forward_half_res={:.6g}\n"
+      "refl_miss_fallback={:.6g}\n"
+      "refl_miss_strength={:.6g}\n"
+      "refl_trace_resolution={:.6g}\n"
+      "refl_temporal_strength={:.6g}\n"
+      "refl_temporal_clamp={:.6g}\n"
+      "refl_mirror_sharpness={:.6g}\n"
+      "refl_denoiser={:.6g}\n"
+      "refl_hit_reprojection={:.6g}\n"
+      "refl_spatial_radius={:.6g}\n"
+      "refl_blur_pass={:.6g}\n"
+      "refl_ssr={:.6g}\n"
+      "refl_ssr_colour_source={:.6g}\n"
+      "refl_ssr_max_intersections={:.6g}\n"
+      "refl_ssr_most_detailed_mip={:.6g}\n"
+      "refl_ssr_depth_thickness={:.6g}\n"
+      "refl_ssr_occluded_hits={:.6g}\n"
+      "refl_ssr_max_ray_length={:.6g}\n"
+      "refl_ssr_roughness_cutoff={:.6g}\n"
+      "refl_ssr_roughness_fade={:.6g}\n"
+      "refl_ssr_rays_per_quad={:.6g}\n"
+      "refl_ssr_ray_mode={:.6g}\n"
+      "refl_ssr_roughness_blur={:.6g}\n"
+      "refl_ssr_variance_guided={:.6g}\n"
+      "refl_ssr_variance_threshold={:.6g}\n"
+      "refl_ssr_edge_fade={:.6g}\n"
+      "refl_ssr_grazing_start={:.6g}\n"
+      "refl_ssr_grazing_end={:.6g}\n"
+      "refl_ssr_confidence_strength={:.6g}\n"
+      "refl_cache={:.6g}\n"
+      "refl_cache_size={:.6g}\n"
+      "refl_cache_strength={:.6g}\n"
+      "refl_cache_tolerance={:.6g}\n"
+      "refl_cache_response={:.6g}\n"
+      "refl_apply_water={:.6g}\n"
+      "refl_water_intensity={:.6g}\n"
+      "refl_water_roughness={:.6g}\n"
+      "refl_water_roughness_value={:.6g}\n"
+      "refl_water_confidence={:.6g}\n"
+      "refl_water_occluded_fill={:.6g}\n"
+      "refl_water_temporal={:.6g}\n"
+      "refl_water_colour_source={:.6g}\n"
+      "refl_water_edge_fade={:.6g}\n"
+      "refl_water_insert={:.6g}\n"
+      "refl_water_wave_strength={:.6g}\n"
+      "refl_water_edge_feather={:.6g}\n"
+      "refl_probe={:.6g}\n"
+      "refl_probe_resolution={:.6g}\n"
+      "refl_probe_range={:.6g}\n"
+      "refl_probe_reanchor={:.6g}\n"
+      "refl_probe_budget={:.6g}\n"
+      "refl_probe_refresh_interval={:.6g}\n"
+      "refl_probe_rotate_angle={:.6g}\n"
+      "refl_probe_brightness={:.6g}\n"
+      "refl_probe_steps={:.6g}\n"
+      "refl_probe_thickness={:.6g}\n"
+      "refl_probe_colour={:.6g}\n"
+      "refl_probe_blur={:.6g}\n"
+      "refl_probe_hole_fill={:.6g}\n"
+      "refl_probe_height={:.6g}\n"
+      "refl_probe_global_t17={:.6g}\n"
+      "refl_probe_global_t17_strength={:.6g}\n"
+      "wrv_static_mesh_cache={:.6g}\n"
+      "wrv_static_mesh_cache_max={:.6g}\n"
+      "wrv_unculled_instance_capture={:.6g}\n"
+      "wrv_multi_probe_count={:.6g}\n"
+      "wrv_multi_probe_spacing={:.6g}\n"
+      "wrv_multi_probe_remote={:.6g}\n"
+      "gi_quality={:.6g}\n"
+      "gi_sh_resolution={:.6g}\n"
+      "gi_temporal={:.6g}\n"
+      "gi_sh_isfast={:.6g}\n"
+      "gi_intensity={:.6g}\n"
+      "gi_cone_aperture_scale={:.6g}\n"
+      "gi_max_distance={:.6g}\n"
+      "gi_sh_packing={:.6g}\n"
+      "gi_downsample_mode={:.6g}\n"
+      "gi_upscale_normal_power={:.6g}\n"
+      "gi_upscale_depth_epsilon={:.6g}\n"
+      "gi_sh_deringing={:.6g}\n"
+      "gi_sh_calibration={:.6g}\n"
+      "gi_svgf_history={:.6g}\n"
+      "gi_svgf_history_length={:.6g}\n"
+      "gi_svgf_depth_reject={:.6g}\n"
+      "gi_svgf_normal_reject={:.6g}\n"
+      "ao_quality={:.6g}\n"
+      "ao_resolution={:.6g}\n"
+      "ao_strength={:.6g}\n"
+      "ao_radius={:.6g}\n"
+      "ao_detail={:.6g}\n"
+      "ao_detail_radius={:.6g}\n"
+      "ao_falloff_power={:.6g}\n"
+      "ao_cone_aperture_scale={:.6g}\n"
+      "ao_isfast={:.6g}\n"
+      "ao_exclude_foliage={:.6g}\n"
+      "ao_foliage_value={:.6g}\n"
+      "ao_sky_weight={:.6g}\n"
+      "ao_denoise_spatial_enabled={:.6g}\n"
+      "ao_svgf_history={:.6g}\n"
+      "ao_svgf_iterations={:.6g}\n"
+      "ao_denoise_depth_sigma={:.6g}\n"
+      "ao_denoise_normal_power={:.6g}\n"
+      "ao_denoise_history_length={:.6g}\n"
+      "ao_denoise_depth_reject={:.6g}\n"
+      "ao_denoise_normal_reject={:.6g}\n",
+      static_cast<float>(falcom_wrv::EffectiveTier()),
+      falcom_wrv::g_gi_enabled,
+      falcom_wrv::g_ao_mode,
+      falcom_wrv::g_reflections,
+      falcom_extended_shadows::g_cube_enabled,
+      falcom_wrv::g_refl_intensity,
+      falcom_wrv::g_refl_roughness_scale,
+      falcom_wrv::g_refl_roughness_curve,
+      falcom_wrv::g_refl_mirror_threshold,
+      falcom_wrv::g_refl_fallback_start,
+      falcom_wrv::g_refl_fallback_width,
+      falcom_wrv::g_refl_apply_surfaces,
+      falcom_wrv::g_refl_apply_crystal,
+      falcom_wrv::g_refl_apply_planar,
+      falcom_wrv::g_refl_forward,
+      falcom_wrv::g_refl_forward_intensity,
+      falcom_wrv::g_refl_forward_roughness,
+      falcom_wrv::g_refl_forward_glass_opacity,
+      falcom_wrv::g_refl_forward_glass_roughness,
+      falcom_wrv::g_refl_forward_blur,
+      falcom_wrv::g_refl_forward_temporal,
+      falcom_wrv::g_refl_forward_sky_miss,
+      falcom_wrv::g_refl_forward_ssr,
+      falcom_wrv::g_refl_forward_max_draws,
+      falcom_wrv::g_refl_forward_half_res,
+      falcom_wrv::g_refl_miss_fallback,
+      falcom_wrv::g_refl_miss_strength,
+      falcom_wrv::g_refl_trace_resolution,
+      falcom_wrv::g_refl_temporal_strength,
+      falcom_wrv::g_refl_temporal_clamp,
+      falcom_wrv::g_refl_mirror_sharpness,
+      falcom_wrv::g_refl_denoiser,
+      falcom_wrv::g_refl_hit_reprojection,
+      falcom_wrv::g_refl_spatial_radius,
+      falcom_wrv::g_refl_blur_pass,
+      falcom_wrv::g_refl_ssr,
+      falcom_wrv::g_refl_ssr_colour_source,
+      falcom_wrv::g_refl_ssr_max_intersections,
+      falcom_wrv::g_refl_ssr_most_detailed_mip,
+      falcom_wrv::g_refl_ssr_depth_thickness,
+      falcom_wrv::g_refl_ssr_occluded_hits,
+      falcom_wrv::g_refl_ssr_max_ray_length,
+      falcom_wrv::g_refl_ssr_roughness_cutoff,
+      falcom_wrv::g_refl_ssr_roughness_fade,
+      falcom_wrv::g_refl_ssr_rays_per_quad,
+      falcom_wrv::g_refl_ssr_ray_mode,
+      falcom_wrv::g_refl_ssr_roughness_blur,
+      falcom_wrv::g_refl_ssr_variance_guided,
+      falcom_wrv::g_refl_ssr_variance_threshold,
+      falcom_wrv::g_refl_ssr_edge_fade,
+      falcom_wrv::g_refl_ssr_grazing_start,
+      falcom_wrv::g_refl_ssr_grazing_end,
+      falcom_wrv::g_refl_ssr_confidence_strength,
+      falcom_wrv::g_refl_cache,
+      falcom_wrv::g_refl_cache_size,
+      falcom_wrv::g_refl_cache_strength,
+      falcom_wrv::g_refl_cache_tolerance,
+      falcom_wrv::g_refl_cache_response,
+      falcom_wrv::g_refl_apply_water,
+      falcom_wrv::g_refl_water_intensity,
+      falcom_wrv::g_refl_water_roughness,
+      falcom_wrv::g_refl_water_roughness_value,
+      falcom_wrv::g_refl_water_confidence,
+      falcom_wrv::g_refl_water_occluded_fill,
+      falcom_wrv::g_refl_water_temporal,
+      falcom_wrv::g_refl_water_colour_source,
+      falcom_wrv::g_refl_water_edge_fade,
+      falcom_wrv::g_refl_water_insert,
+      falcom_wrv::g_refl_water_wave_strength,
+      falcom_wrv::g_refl_water_edge_feather,
+      falcom_wrv::g_refl_probe,
+      falcom_wrv::g_refl_probe_resolution,
+      falcom_wrv::g_refl_probe_range,
+      falcom_wrv::g_refl_probe_reanchor,
+      falcom_wrv::g_refl_probe_budget,
+      falcom_wrv::g_refl_probe_refresh_interval,
+      falcom_wrv::g_refl_probe_rotate_angle,
+      falcom_wrv::g_refl_probe_brightness,
+      falcom_wrv::g_refl_probe_steps,
+      falcom_wrv::g_refl_probe_thickness,
+      falcom_wrv::g_refl_probe_colour,
+      falcom_wrv::g_refl_probe_blur,
+      falcom_wrv::g_refl_probe_hole_fill,
+      falcom_wrv::g_refl_probe_height,
+      falcom_wrv::g_refl_probe_global_t17,
+      falcom_wrv::g_refl_probe_global_t17_strength,
+      falcom_wrv::g_wrv_static_mesh_cache,
+      falcom_wrv::g_wrv_static_mesh_cache_max,
+      falcom_wrv::g_wrv_unculled_instance_capture,
+      falcom_wrv::g_wrv_multi_probe_count,
+      falcom_wrv::g_wrv_multi_probe_spacing,
+      falcom_wrv::g_wrv_multi_probe_remote,
+      falcom_wrv::g_gi_quality,
+      falcom_wrv::g_gi_sh_resolution,
+      falcom_wrv::g_gi_temporal,
+      falcom_wrv::g_gi_sh_isfast,
+      falcom_wrv::g_gi_intensity,
+      falcom_wrv::g_gi_cone_aperture_scale,
+      falcom_wrv::g_gi_max_distance,
+      falcom_wrv::g_gi_sh_packing,
+      falcom_wrv::g_gi_downsample_mode,
+      falcom_wrv::g_gi_upscale_normal_power,
+      falcom_wrv::g_gi_upscale_depth_epsilon,
+      falcom_wrv::g_gi_sh_deringing,
+      falcom_wrv::g_gi_sh_calibration,
+      falcom_wrv::g_gi_svgf_history,
+      falcom_wrv::g_gi_svgf_history_length,
+      falcom_wrv::g_gi_svgf_depth_reject,
+      falcom_wrv::g_gi_svgf_normal_reject,
+      falcom_wrv::g_ao_quality,
+      falcom_wrv::g_ao_resolution,
+      falcom_wrv::g_ao_strength,
+      falcom_wrv::g_ao_radius,
+      falcom_wrv::g_ao_detail,
+      falcom_wrv::g_ao_detail_radius,
+      falcom_wrv::g_ao_falloff_power,
+      falcom_wrv::g_ao_cone_aperture_scale,
+      falcom_wrv::g_ao_isfast,
+      falcom_wrv::g_ao_exclude_foliage,
+      falcom_wrv::g_ao_foliage_value,
+      falcom_wrv::g_ao_sky_weight,
+      falcom_wrv::g_ao_denoise_spatial_enabled,
+      falcom_wrv::g_ao_svgf_history,
+      falcom_wrv::g_ao_svgf_iterations,
+      falcom_wrv::g_ao_denoise_depth_sigma,
+      falcom_wrv::g_ao_denoise_normal_power,
+      falcom_wrv::g_ao_denoise_history_length,
+      falcom_wrv::g_ao_denoise_depth_reject,
+      falcom_wrv::g_ao_denoise_normal_reject);
+}
+
+static bool QueryActiveCameraPose(float out_pos[3], float out_fwd[3]) {
+  const auto& render = falcom_wrv::internal::g_render;
+  if (!render.camera_valid) return false;
+  out_pos[0] = render.camera_pos[0];
+  out_pos[1] = render.camera_pos[1];
+  out_pos[2] = render.camera_pos[2];
+  const float fx = -render.camera_back[0];
+  const float fy = -render.camera_back[1];
+  const float fz = -render.camera_back[2];
+  const float len = std::sqrt((fx * fx) + (fy * fy) + (fz * fz));
+  if (len > 1e-5f) {
+    out_fwd[0] = fx / len;
+    out_fwd[1] = fy / len;
+    out_fwd[2] = fz / len;
+  } else {
+    out_fwd[0] = 0.f;
+    out_fwd[1] = 0.f;
+    out_fwd[2] = 1.f;
+  }
+  return true;
+}
+
 static void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
                       const reshade::api::rect*, const reshade::api::rect*,
                       uint32_t, const reshade::api::rect*) {
+  if (falcom_capture::trace::IsActive()) {
+    const falcom_capture::FrameDemand demand = falcom_capture::CurrentFrameDemand();
+    const falcom_capture::SharedFrameBudget budget = falcom_capture::SnapshotCurrentFrameBudget();
+    const auto& render = falcom_wrv::internal::g_render;
+    const auto& wrv = falcom_wrv::backend::g_backend;
+    falcom_capture::trace::OnPresent(falcom_capture::trace::TraceRow{
+        .frame = render.frame,
+        .need_ext_shadows = demand.need_ext_shadows ? 1u : 0u,
+        .ext_static_fill = demand.ext_static_fill_active ? 1u : 0u,
+        .need_voxels = demand.need_voxels ? 1u : 0u,
+        .need_refl_probe = demand.need_refl_probe ? 1u : 0u,
+        .refl_visible = demand.reflective_surface_visible ? 1u : 0u,
+        .need_static_cache = demand.need_static_cache ? 1u : 0u,
+        .need_unculled = demand.AnyNeedsUnculled() ? 1u : 0u,
+        .budget_ext_replays = budget.consumer_static_replays[static_cast<size_t>(falcom_capture::ReplayConsumer::EXT_SHADOWS)],
+        .budget_voxel_replays = budget.consumer_static_replays[static_cast<size_t>(falcom_capture::ReplayConsumer::WRV_VOXEL)],
+        .budget_probe_replays = budget.consumer_static_replays[static_cast<size_t>(falcom_capture::ReplayConsumer::WRV_PROBE)],
+        .budget_unculled_indirect = budget.unculled_indirect_draws,
+        .budget_unculled_instances = budget.unculled_instances,
+        .cam_x = render.camera_pos[0],
+        .cam_y = render.camera_pos[1],
+        .cam_z = render.camera_pos[2],
+        .probe_fill_active = wrv.probe_fill_active ? 1u : 0u,
+        .probe_remote_active = wrv.probe_fill_is_remote ? 1u : 0u,
+        .probe_captures = wrv.probe_frame_captures,
+        .probe_deferred = wrv.probe_frame_deferred,
+        .gpu_probe_capture_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::REFL_PROBE_CAPTURE),
+        .gpu_voxelize_shadow_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::VOXELIZE_SHADOW),
+        .gpu_voxelize_camera_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::VOXELIZE_CAMERA),
+        .gpu_refl_trace_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::REFL_TRACE),
+        .probe_cap_shadow = wrv.probe_frame_cap_shadow,
+        .probe_cap_camera = wrv.probe_frame_cap_camera,
+        .probe_cap_indirect = wrv.probe_frame_cap_indirect,
+        .probe_miss_new_geom = wrv.probe_frame_miss_new_geom,
+        .probe_miss_key_churn = wrv.probe_frame_miss_key_churn,
+        .probe_static_cache_replays = wrv.probe_frame_static_cache_replays,
+        .probe_tris = wrv.probe_frame_raw_tris,
+        .gpu_probe_cache_replay_ms = falcom_wrv::profiler::LastGpuRowMs(falcom_wrv::profiler::WrvGpuRow::REFL_PROBE_CACHE_REPLAY),
+    });
+  }
+  falcom_capture::AdvanceBudgetFrame();
   // One queued frame, independent of WRV: the game's own D3D11 swapchain is the only one acted on.
   falcom_frame_queue::Update(sc, g_limit_frame_queue >= 0.5f,
                              falcom_framegen::passthrough::DlssgRequested()
@@ -10074,6 +10461,21 @@ static bool OnBeforeSoraSSR2Draw(reshade::api::command_list* cmd_list) {
           reshade::api::descriptor_table_update{
               {}, kDynCubeHistPosRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &histPosSrv});
     }
+    if (dd->dyncube_worldbox_bounds_srv.handle) {
+      cmd_list->push_descriptors(
+          reshade::api::shader_stage::pixel,
+          reshade::api::pipeline_layout{0}, 0,
+          reshade::api::descriptor_table_update{
+              {}, kDynCubeWorldBoxRegister, 0, 1, reshade::api::descriptor_type::buffer_shader_resource_view, &dd->dyncube_worldbox_bounds_srv});
+    }
+    if (dd->dyncube_cam_srv[dd->dyncube_readSet].handle) {
+      auto captureCamSrv = dd->dyncube_cam_srv[dd->dyncube_readSet];
+      cmd_list->push_descriptors(
+          reshade::api::shader_stage::pixel,
+          reshade::api::pipeline_layout{0}, 0,
+          reshade::api::descriptor_table_update{
+              {}, kDynCubeCaptureCamRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &captureCamSrv});
+    }
     cmd_list->push_descriptors(
         reshade::api::shader_stage::pixel,
         reshade::api::pipeline_layout{0}, 0,
@@ -10226,6 +10628,21 @@ static bool OnBeforeSora1stSSRDraw(reshade::api::command_list* cmd_list) {
         reshade::api::pipeline_layout{0}, 0,
         reshade::api::descriptor_table_update{
             {}, kDynCubeHistPosRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &histPosSrv});
+  }
+  if (dd->dyncube_worldbox_bounds_srv.handle) {
+    cmd_list->push_descriptors(
+        reshade::api::shader_stage::pixel,
+        reshade::api::pipeline_layout{0}, 0,
+        reshade::api::descriptor_table_update{
+            {}, kDynCubeWorldBoxRegister, 0, 1, reshade::api::descriptor_type::buffer_shader_resource_view, &dd->dyncube_worldbox_bounds_srv});
+  }
+  if (dd->dyncube_cam_srv[dd->dyncube_readSet].handle) {
+    auto captureCamSrv = dd->dyncube_cam_srv[dd->dyncube_readSet];
+    cmd_list->push_descriptors(
+        reshade::api::shader_stage::pixel,
+        reshade::api::pipeline_layout{0}, 0,
+        reshade::api::descriptor_table_update{
+            {}, kDynCubeCaptureCamRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &captureCamSrv});
   }
   cmd_list->push_descriptors(
       reshade::api::shader_stage::pixel,
@@ -12239,6 +12656,21 @@ static bool OnBeforeKaiSSRDraw(reshade::api::command_list* cmd_list) {
         reshade::api::descriptor_table_update{
             {}, kDynCubeHistPosRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &histPosSrv});
   }
+  if (dd->dyncube_worldbox_bounds_srv.handle) {
+    cmd_list->push_descriptors(
+        reshade::api::shader_stage::pixel,
+        reshade::api::pipeline_layout{0}, 0,
+        reshade::api::descriptor_table_update{
+            {}, kDynCubeWorldBoxRegister, 0, 1, reshade::api::descriptor_type::buffer_shader_resource_view, &dd->dyncube_worldbox_bounds_srv});
+  }
+  if (dd->dyncube_cam_srv[dd->dyncube_readSet].handle) {
+    auto captureCamSrv = dd->dyncube_cam_srv[dd->dyncube_readSet];
+    cmd_list->push_descriptors(
+        reshade::api::shader_stage::pixel,
+        reshade::api::pipeline_layout{0}, 0,
+        reshade::api::descriptor_table_update{
+            {}, kDynCubeCaptureCamRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &captureCamSrv});
+  }
   cmd_list->push_descriptors(
       reshade::api::shader_stage::pixel,
       reshade::api::pipeline_layout{0}, 0,
@@ -13461,6 +13893,15 @@ static bool OnBeforeLightingShaderDraw(reshade::api::command_list* cmd_list) {
         cmd_list->push_descriptors(reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0,
                                    reshade::api::descriptor_table_update{{}, kDynCubeHistPosRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &histPosSrv});
       }
+    }
+    if (dd->dyncube_worldbox_bounds_srv.handle) {
+      cmd_list->push_descriptors(reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0,
+                                 reshade::api::descriptor_table_update{{}, kDynCubeWorldBoxRegister, 0, 1, reshade::api::descriptor_type::buffer_shader_resource_view, &dd->dyncube_worldbox_bounds_srv});
+    }
+    if (dd->dyncube_cam_srv[dd->dyncube_readSet].handle) {
+      reshade::api::resource_view captureCamSrv = dd->dyncube_cam_srv[dd->dyncube_readSet];
+      cmd_list->push_descriptors(reshade::api::shader_stage::pixel, reshade::api::pipeline_layout{0}, 0,
+                                 reshade::api::descriptor_table_update{{}, kDynCubeCaptureCamRegister, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &captureCamSrv});
     }
     // Bind the game's vanilla cubemap (t30) for the SSR -> Dynamic -> Vanilla fallback.
     if (dd->captured_vanilla_env_srv.handle) {
@@ -17993,9 +18434,9 @@ struct FeatureHookRegistrationState {
   bool framegen_census_hooks = false;
   bool framegen_inputs_hooks = false;
   bool framegen_camera_hooks = false;
-  bool ext_shadows_hooks = false;
-  bool wrv_report_hooks = false;
-  bool wrv_backend_hooks = false;
+  bool unified_draw_hooks = false;
+  bool wrv_report_dispatch_hook = false;
+  bool wrv_backend_dispatch_hook = false;
 };
 
 static FeatureHookRegistrationState g_feature_hook_state;
@@ -18149,58 +18590,49 @@ static void SyncFeatureHooks(bool force_disable) {
         reshade::unregister_event<reshade::addon_event::draw>(falcom_framegen::inputs::OnDraw);
         reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_framegen::inputs::OnDrawIndexed);
       });
+  const bool want_unified_draw = want_ext_shadows || want_wrv_report || want_wrv_backend;
+  falcom_capture::SetUnculledResolver(
+      want_wrv_backend ? falcom_wrv::instance_cull::TryResolveUnculledForDraw : nullptr);
+  falcom_capture::SetDrawConsumers(falcom_capture::DrawConsumers{
+      .ext_shadows = want_ext_shadows ? falcom_extended_shadows::OnObservedDraw : nullptr,
+      .wrv_report = want_wrv_report ? falcom_wrv::OnObservedDraw : nullptr,
+      .wrv_backend = want_wrv_backend ? falcom_wrv::backend::OnObservedDraw : nullptr,
+      .wrv_report_indirect_dispatch = want_wrv_report ? falcom_wrv::OnIndirectDispatch : nullptr,
+  });
   sync_group(
-      g_feature_hook_state.ext_shadows_hooks, want_ext_shadows,
+      g_feature_hook_state.unified_draw_hooks, want_unified_draw,
       []() {
-        reshade::register_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+        reshade::register_event<reshade::addon_event::draw>(falcom_capture::OnDraw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_capture::OnDrawIndexed);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_extended_shadows::OnDrawOrDispatchIndirect);
+            falcom_capture::OnDrawOrDispatchIndirect);
       },
       []() {
-        reshade::unregister_event<reshade::addon_event::draw>(falcom_extended_shadows::OnDraw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_extended_shadows::OnDrawIndexed);
+        reshade::unregister_event<reshade::addon_event::draw>(falcom_capture::OnDraw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_capture::OnDrawIndexed);
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_extended_shadows::OnDrawOrDispatchIndirect);
+            falcom_capture::OnDrawOrDispatchIndirect);
       });
   sync_group(
-      g_feature_hook_state.wrv_report_hooks, want_wrv_report,
-      []() {
-        reshade::register_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
-        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_wrv::OnDrawOrDispatchIndirect);
-        reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
-      },
-      []() {
-        reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::OnDraw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::OnDrawIndexed);
-        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_wrv::OnDrawOrDispatchIndirect);
-        reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch);
-      });
+      g_feature_hook_state.wrv_report_dispatch_hook, want_wrv_report,
+      []() { reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch); },
+      []() { reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::OnDispatch); });
   sync_group(
-      g_feature_hook_state.wrv_backend_hooks, want_wrv_backend,
+      g_feature_hook_state.wrv_backend_dispatch_hook, want_wrv_backend,
       []() {
-        reshade::register_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
         // WRV M2.7a: the Kai SSGI mini-render geometry is skipped from these; on other games the latch is never set.
         if (IsKai()) {
           reshade::register_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
           reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
         }
-        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_wrv::backend::OnDrawOrDispatchIndirect);
+        reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::backend::OnDispatch);
       },
       []() {
-        reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::backend::OnDraw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::backend::OnDrawIndexed);
         if (IsKai()) {
           reshade::unregister_event<reshade::addon_event::draw>(OnDrawKaiSsgiMiniRender);
           reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexedKaiSsgiMiniRender);
         }
-        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
-            falcom_wrv::backend::OnDrawOrDispatchIndirect);
+        reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::backend::OnDispatch);
       });
   sync_group(
       g_feature_hook_state.opt_timer_hooks, want_opt_timer,
@@ -18379,8 +18811,28 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
   // dispatches present subscribers in registration order.
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::register_event<reshade::addon_event::init_pipeline>(falcom_wrv::frame_capture::OnInitPipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::frame_capture::OnDestroyPipeline);
+  reshade::register_event<reshade::addon_event::clear_render_target_view>(falcom_wrv::frame_capture::OnClearRtv);
+  reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(falcom_wrv::frame_capture::OnClearDsv);
+  reshade::register_event<reshade::addon_event::copy_resource>(falcom_wrv::frame_capture::OnCopyResource);
+  reshade::register_event<reshade::addon_event::draw>(falcom_wrv::frame_capture::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(falcom_wrv::frame_capture::OnDrawIndexed);
+  reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_wrv::frame_capture::OnDrawOrDispatchIndirect);
+  reshade::register_event<reshade::addon_event::dispatch>(falcom_wrv::frame_capture::OnDispatch);
+  reshade::register_event<reshade::addon_event::present>(falcom_wrv::frame_capture::OnPresent);
+  reshade::register_event<reshade::addon_event::destroy_device>(falcom_wrv::frame_capture::OnDestroyDevice);
+  if (IsKai()) {
+    falcom_wrv::frame_capture::SetGameName("kai");
+  } else if (IsSora2nd()) {
+    falcom_wrv::frame_capture::SetGameName("sora2nd");
+  } else if (IsSora1st()) {
+    falcom_wrv::frame_capture::SetGameName("sora1st");
+  }
   reshade::register_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
   reshade::register_event<reshade::addon_event::destroy_resource>(falcom_wrv::OnForwardDestroyResource);
+  reshade::register_event<reshade::addon_event::destroy_resource>(falcom_wrv::backend::OnDestroyResource);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::register_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);
@@ -19766,6 +20218,122 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .is_visible = wrv_visible,
   });
   settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvDumpFullScene",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "WRV full 3D scene dump",
+      .section = "General WRV",
+      .on_draw = []() {
+        const falcom_wrv::scene_dump::DumpStatus status = falcom_wrv::scene_dump::GetStatus();
+        if (falcom_wrv::scene_dump::IsBusy(status.phase)) ImGui::BeginDisabled();
+        if (ImGui::Button("Dump Full 3D Scene")) falcom_wrv::scene_dump::RequestDump();
+        if (falcom_wrv::scene_dump::IsBusy(status.phase)) ImGui::EndDisabled();
+        switch (status.phase) {
+          case falcom_wrv::scene_dump::Phase::Armed:
+            ImGui::TextUnformatted("Armed: waiting for next frame...");
+            break;
+          case falcom_wrv::scene_dump::Phase::Capturing:
+            ImGui::TextUnformatted("Capturing 3D scene via Stream-Out...");
+            break;
+          case falcom_wrv::scene_dump::Phase::Done:
+            ImGui::Text("Dumped %u draws (%llu verts, %u textures) to %s", status.draw_count,
+                        static_cast<unsigned long long>(status.vertex_count), status.texture_count,
+                        status.output_directory.c_str());
+            break;
+          case falcom_wrv::scene_dump::Phase::Failed:
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Dump failed: %s", status.error.c_str());
+            break;
+          case falcom_wrv::scene_dump::Phase::Idle:
+            ImGui::TextDisabled("Captures 1 frame of world geometry, t0 textures, CBs, and GPU buffers.");
+            break;
+        }
+        return false;
+      },
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvDumpFrame1to1",
+      .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+      .can_reset = false,
+      .label = "WRV 1:1 D3D11 frame dump",
+      .section = "General WRV",
+      .on_draw = []() {
+        const falcom_wrv::frame_capture::CaptureStatus status = falcom_wrv::frame_capture::GetStatus();
+        if (falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::BeginDisabled();
+        if (ImGui::Button("Dump 1:1 D3D11 Frame")) {
+          falcom_wrv::frame_capture::SetSettingsDumpCallback(FormatActiveCaptureSettings);
+          falcom_wrv::frame_capture::RequestCapture();
+        }
+        if (falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::EndDisabled();
+        ImGui::SameLine();
+        const falcom_wrv::frame_capture::SeqStatus seq_status = falcom_wrv::frame_capture::GetSequenceStatus();
+        const bool seq_busy = (seq_status.phase == falcom_wrv::frame_capture::SeqPhase::Active);
+        if (seq_busy || falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::BeginDisabled();
+        if (ImGui::Button("Record 6-Angle Sequence")) {
+          falcom_wrv::frame_capture::SetSettingsDumpCallback(FormatActiveCaptureSettings);
+          falcom_wrv::frame_capture::SetCameraPoseCallback(QueryActiveCameraPose);
+          falcom_wrv::frame_capture::RequestSequenceCapture();
+        }
+        if (seq_busy || falcom_wrv::frame_capture::IsBusy(status.phase)) ImGui::EndDisabled();
+        ImGui::SameLine();
+        const falcom_capture::trace::TraceStatus trace_status = falcom_capture::trace::GetStatus();
+        const bool trace_busy = (trace_status.phase == falcom_capture::trace::Phase::Recording);
+        if (trace_busy) ImGui::BeginDisabled();
+        if (ImGui::Button("Record 5s Capture Trace")) {
+          falcom_capture::trace::RequestStart(FormatActiveCaptureSettings());
+        }
+        if (trace_busy) ImGui::EndDisabled();
+        switch (seq_status.phase) {
+          case falcom_wrv::frame_capture::SeqPhase::Active:
+            ImGui::Text("%s %u/%u...", seq_status.capturing_now ? "Capturing" : "Waiting",
+                        std::min(seq_status.captured_count + 1u, seq_status.target_count),
+                        seq_status.target_count);
+            break;
+          case falcom_wrv::frame_capture::SeqPhase::Done:
+            ImGui::Text("Done: wrv_seq (%u frames)", seq_status.captured_count);
+            break;
+          case falcom_wrv::frame_capture::SeqPhase::Failed:
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Sequence failed: %s", seq_status.error.c_str());
+            break;
+          case falcom_wrv::frame_capture::SeqPhase::Idle:
+            break;
+        }
+        switch (trace_status.phase) {
+          case falcom_capture::trace::Phase::Recording:
+            ImGui::Text("Recording %.1fs / 5.0s (%u frames)", trace_status.elapsed_s, trace_status.frame_count);
+            break;
+          case falcom_capture::trace::Phase::Done:
+            ImGui::Text("Saved: %s (%u frames)", trace_status.filename.c_str(), trace_status.frame_count);
+            break;
+          case falcom_capture::trace::Phase::Failed:
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Trace failed: %s", trace_status.error.c_str());
+            break;
+          case falcom_capture::trace::Phase::Idle:
+            break;
+        }
+        switch (status.phase) {
+          case falcom_wrv::frame_capture::Phase::Armed:
+            ImGui::TextUnformatted("Armed: waiting for next frame...");
+            break;
+          case falcom_wrv::frame_capture::Phase::Capturing:
+            ImGui::TextUnformatted("Capturing 1:1 D3D11 frame...");
+            break;
+          case falcom_wrv::frame_capture::Phase::Done:
+            ImGui::Text("Done: %u cmds, %u draws, %u resources (%s)", status.command_count, status.draw_count,
+                        status.resource_count, status.output_directory.c_str());
+            break;
+          case falcom_wrv::frame_capture::Phase::Failed:
+            ImGui::TextColored(ImVec4(1.f, 0.35f, 0.25f, 1.f), "Failed: %s", status.error.c_str());
+            break;
+          case falcom_wrv::frame_capture::Phase::Idle:
+            ImGui::TextDisabled("Captures 1 full frame of native D3D11 draws, shaders, resources, and backbuffer.");
+            break;
+        }
+        return false;
+      },
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
       .key = "OptShadowRaster",
       .binding = &falcom_opt::shadow_raster::g_mode_setting,
       .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -19972,6 +20540,88 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .is_visible = [wrv_visible]() {
         return wrv_visible()
             && (falcom_wrv::g_debug_log_enabled >= 0.5f || falcom_wrv::EffectiveTier() != 0u);
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvStaticMeshCache",
+      .binding = &falcom_wrv::g_wrv_static_mesh_cache,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "WRV Static Mesh Cache",
+      .section = "General WRV",
+      .tooltip = "Retains admitted static direct draws so probe fills and voxel capture waves replay frustum-culled "
+                 "world geometry even when off screen.",
+      .labels = {"Off", "On"},
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvStaticMeshCacheMax",
+      .binding = &falcom_wrv::g_wrv_static_mesh_cache_max,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 512.f,
+      .label = "Static Cache Max Meshes",
+      .section = "General WRV",
+      .tooltip = "Maximum number of static direct draws kept in the persistent WRV mesh cache.",
+      .min = 64.f,
+      .max = 2048.f,
+      .format = "%.0f",
+      .is_visible = [wrv_visible]() {
+        return wrv_visible() && falcom_wrv::g_wrv_static_mesh_cache >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvUnculledInstanceCapture",
+      .binding = &falcom_wrv::g_wrv_unculled_instance_capture,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "WRV Unculled Instance Capture",
+      .section = "General WRV",
+      .tooltip = "Captures the unculled source instance buffer from Falcom's instance-cull compute pass so WRV "
+                 "indirect replays include off-screen instances.",
+      .labels = {"Off", "On"},
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvMultiProbeCount",
+      .binding = &falcom_wrv::g_wrv_multi_probe_count,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 3.f,
+      .label = "WRV Multi-Probe Slots",
+      .section = "General WRV",
+      .tooltip = "Extra reflection probe cubes stored beyond the primary camera-anchored probe (0..4). Changing this "
+                 "rebuilds the probe array.",
+      .min = 0.f,
+      .max = 4.f,
+      .format = "%.0f",
+      .is_visible = wrv_visible,
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvMultiProbeSpacing",
+      .binding = &falcom_wrv::g_wrv_multi_probe_spacing,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 10.f,
+      .label = "Multi-Probe History Spacing (m)",
+      .section = "General WRV",
+      .tooltip = "Minimum distance in meters between saved history probe centres.",
+      .min = 4.f,
+      .max = 32.f,
+      .format = "%.0f m",
+      .is_visible = [wrv_visible]() {
+        return wrv_visible() && falcom_wrv::g_wrv_multi_probe_count >= 0.5f;
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvMultiProbeRemote",
+      .binding = &falcom_wrv::g_wrv_multi_probe_remote,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 1.f,
+      .label = "WRV Remote Overhang Probe",
+      .section = "General WRV",
+      .tooltip = "Reserves the last extra multi-probe slot for an asynchronously targeted probe placed at distant "
+                 "missed or occluded reflective pixels.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible]() {
+        return wrv_visible() && falcom_wrv::g_wrv_multi_probe_count >= 1.f;
       },
   });
   {
@@ -21314,7 +21964,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .section = "WRV Reflections",
       .tooltip = "Scales the traced forward reflection radiance before the delta replay applies it.",
       .min = 0.f,
-      .max = 2.f,
+      .max = 3.f,
       .format = "%.2f",
       .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::WrvForwardCharactersOn(); },
   });
@@ -21340,7 +21990,7 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .section = "WRV Reflections",
       .tooltip = "Scales the traced forward glass reflection radiance before the glass delta replay applies it.",
       .min = 0.f,
-      .max = 2.f,
+      .max = 3.f,
       .format = "%.2f",
       .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
   });
@@ -21352,6 +22002,45 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .label = "Forward Glass Roughness",
       .section = "WRV Reflections",
       .tooltip = "Multiplies the decoded forward glass export roughness; 1.0 keeps the game's mip fraction.",
+      .min = 0.f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardBlur",
+      .binding = &falcom_wrv::g_refl_forward_blur,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.35f,
+      .label = "Forward Spatial Blur",
+      .section = "WRV Reflections",
+      .tooltip = "0 = sharp (hole-fill only), 1 = full bilateral blur",
+      .min = 0.f,
+      .max = 1.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardTemporal",
+      .binding = &falcom_wrv::g_refl_forward_temporal,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.80f,
+      .label = "Forward Temporal Blend",
+      .section = "WRV Reflections",
+      .tooltip = "Temporal history weight for forward reflections; 0 disables temporal accumulation",
+      .min = 0.f,
+      .max = 0.95f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible]() { return wrv_visible() && falcom_wrv::g_refl_forward >= 0.5f; },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflForwardSkyMiss",
+      .binding = &falcom_wrv::g_refl_forward_sky_miss,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.25f,
+      .label = "Forward Sky Miss Strength",
+      .section = "WRV Reflections",
+      .tooltip = "Remembered sky fallback on forward probe misses; lower or 0 removes milky outdoor sky wash indoors",
       .min = 0.f,
       .max = 2.f,
       .format = "%.2f",
@@ -22017,11 +22706,11 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflProbeReanchor",
       .binding = &falcom_wrv::g_refl_probe_reanchor,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 2.f,
+      .default_value = 3.f,
       .label = "Probe Re-anchor Distance",
       .section = "WRV Reflections",
       .tooltip = "How far the camera may travel from the front probe's centre before a new cube is filled.",
-      .min = 0.5f,
+      .min = 0.2f,
       .max = 8.f,
       .format = "%.1f m",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
@@ -22032,13 +22721,58 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .key = "WrvReflProbeBudget",
       .binding = &falcom_wrv::g_refl_probe_budget,
       .value_type = renodx::utils::settings::SettingValueType::FLOAT,
-      .default_value = 48.f,
+      .default_value = 128.f,
       .label = "Probe Capture Budget",
       .section = "WRV Reflections",
       .tooltip = "Static draws replayed into the probe per frame while a fill runs.",
       .min = 8.f,
-      .max = 256.f,
+      .max = 512.f,
       .format = "%.0f",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeRefreshInterval",
+      .binding = &falcom_wrv::g_refl_probe_refresh_interval,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.f,
+      .label = "Probe Refresh Interval",
+      .section = "WRV Reflections",
+      .tooltip = "Automatically refresh the reflection probe every N frames. 0 disables periodic refresh.",
+      .min = 0.f,
+      .max = 120.f,
+      .format = "%.0f fr",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeRotateAngle",
+      .binding = &falcom_wrv::g_refl_probe_rotate_angle,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 0.f,
+      .label = "Probe Rotate Refresh Angle",
+      .section = "WRV Reflections",
+      .tooltip = "Camera rotation in degrees that triggers a probe refresh. 0 disables rotation refresh.",
+      .min = 0.f,
+      .max = 180.f,
+      .format = "%.0f deg",
+      .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeBrightness",
+      .binding = &falcom_wrv::g_refl_probe_brightness,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Probe Lit Brightness",
+      .section = "WRV Reflections",
+      .tooltip = "Brightness multiplier applied to direct-lit probe captures so probe exposure matches SSR.",
+      .min = 0.25f,
+      .max = 3.0f,
+      .format = "%.2f",
       .is_visible = [wrv_visible, wrv_advanced, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_advanced() && wrv_refl_probe_row_enabled();
       },
@@ -22104,6 +22838,35 @@ static __declspec(noinline) BOOL OnProcessAttach(HMODULE h_module) {
       .format = "%.2f",
       .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
         return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeGlobalT17",
+      .binding = &falcom_wrv::g_refl_probe_global_t17,
+      .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+      .default_value = 0.f,
+      .label = "WRV Probe Global t17",
+      .section = "WRV Reflections",
+      .tooltip = "Converts the live WRV reflection probe and remembered sky into a global t17 cubemap for forward "
+                 "shaders.",
+      .labels = {"Off", "On"},
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled();
+      },
+  });
+  settings.push_back(new renodx::utils::settings::Setting{
+      .key = "WrvReflProbeGlobalT17Strength",
+      .binding = &falcom_wrv::g_refl_probe_global_t17_strength,
+      .value_type = renodx::utils::settings::SettingValueType::FLOAT,
+      .default_value = 1.f,
+      .label = "Global t17 Strength",
+      .section = "WRV Reflections",
+      .tooltip = "Intensity scale applied to the global t17 WRV probe cubemap.",
+      .min = 0.25f,
+      .max = 2.f,
+      .format = "%.2f",
+      .is_visible = [wrv_visible, wrv_refl_probe_row_enabled]() {
+        return wrv_visible() && wrv_refl_probe_row_enabled() && falcom_wrv::g_refl_probe_global_t17 >= 0.5f;
       },
   });
   settings.push_back(new renodx::utils::settings::Setting{
@@ -22468,8 +23231,21 @@ static __declspec(noinline) void OnProcessDetach(HMODULE h_module, LPVOID lpv_re
   reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_extended_shadows::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::backend::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::OnPresent);
+  reshade::unregister_event<reshade::addon_event::init_pipeline>(falcom_wrv::frame_capture::OnInitPipeline);
+  reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_wrv::frame_capture::OnDestroyPipeline);
+  reshade::unregister_event<reshade::addon_event::clear_render_target_view>(falcom_wrv::frame_capture::OnClearRtv);
+  reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(falcom_wrv::frame_capture::OnClearDsv);
+  reshade::unregister_event<reshade::addon_event::copy_resource>(falcom_wrv::frame_capture::OnCopyResource);
+  reshade::unregister_event<reshade::addon_event::draw>(falcom_wrv::frame_capture::OnDraw);
+  reshade::unregister_event<reshade::addon_event::draw_indexed>(falcom_wrv::frame_capture::OnDrawIndexed);
+  reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(
+      falcom_wrv::frame_capture::OnDrawOrDispatchIndirect);
+  reshade::unregister_event<reshade::addon_event::dispatch>(falcom_wrv::frame_capture::OnDispatch);
+  reshade::unregister_event<reshade::addon_event::present>(falcom_wrv::frame_capture::OnPresent);
+  reshade::unregister_event<reshade::addon_event::destroy_device>(falcom_wrv::frame_capture::OnDestroyDevice);
   reshade::unregister_event<reshade::addon_event::map_buffer_region>(falcom_wrv::OnForwardMapBufferRegion);
   reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_wrv::OnForwardDestroyResource);
+  reshade::unregister_event<reshade::addon_event::destroy_resource>(falcom_wrv::backend::OnDestroyResource);
   reshade::unregister_event<reshade::addon_event::destroy_pipeline>(falcom_opt::shadow_raster::OnDestroyPipeline);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_raster::OnPresent);
   reshade::unregister_event<reshade::addon_event::present>(falcom_opt::shadow_timeslice::OnPresent);

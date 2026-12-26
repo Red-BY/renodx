@@ -92,12 +92,15 @@ Texture2D<float4> prevSSRTexture : register(t4);
 #define cmp -
 TextureCube<float4> texEnvMap_g : register(t17);
 TextureCube<float4> dynCubeHistPosTex : register(t29);
+StructuredBuffer<float4> dynCubeWorldBoxBounds : register(t54);  // persistent world-space AABB [0]=(min,valid) [1]=(max,spare)
+Texture2D<float4> dynCubeCaptureCamTex : register(t55);          // exact capture camera position (xyz, w=valid)
 TextureCube<float4> dynCubeVanillaTex : register(t30);
 Texture3D<float2> dynCubeIsfastNoiseTex : register(t5);  // IS-FAST volume (128x128x32 RG8), pushed when usable
 Texture2D<float4> wrvWaterTex : register(t52);  // WRV M3.4 water reflection, bound while wrv_water_bound
 
 #include "../../../shared.h"
 #include "../../../customshaders/dyncube/dyncube_sample.hlsli"
+#include "../../../customshaders/dyncube/dyncube_spatial.hlsli"
 #include "../../../customshaders/dyncube/dyncube_resolve.hlsli"
 
 // Static cube sampler (game binds no cube sampler on ssr draws):
@@ -432,7 +435,7 @@ void main(
      float kaiSampleMip;
      DynCubeSampleDynamic(
          texEnvMap_g, DynCubeCubeSampler,
-         kaiWaterR, kaiRough01,
+         DynCubeSpatialCorrectDir(dynCubeWorldBoxBounds, dynCubeCaptureCamTex, kaiWaterPos, kaiCamPos, kaiWaterR), kaiRough01,
          kaiDynCol, kaiFinalDir,
          kaiNumLevels, kaiSampleMip);
     dynCubeReflDir = kaiFinalDir;

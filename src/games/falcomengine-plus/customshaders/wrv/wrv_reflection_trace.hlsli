@@ -321,7 +321,15 @@ WrvSsrHit WrvSsrTraceHit(Texture2D<float> hiz, Texture2D<uint4> mrt0, Texture2D<
       const float2 history_uv = CustomTAA_Reproject(hit.xy, depth, point_sampler, motion, linear_sampler,
                                                     motion_texel_size, float2(1.0, 1.0), motion_pixels, depth_spread);
       if (all(history_uv >= 0.0) && all(history_uv <= 1.0)) {
-        radiance = max(scene.SampleLevel(linear_sampler, history_uv, lod).rgb, 0.0);
+        const float edge_keep = 1.0 - smoothstep(0.05, 0.25, depth_spread);
+        const float sample_lod = lod * edge_keep;
+        radiance = max(scene.SampleLevel(linear_sampler, history_uv, sample_lod).rgb, 0.0);
+        confidence *= edge_keep;
+        if (confidence <= 1e-4) {
+          confidence = 0.0;
+          reject = 8u;
+          result.occluded_hit = false;
+        }
       } else {
         confidence = 0.0;
         reject = 8u;
@@ -385,10 +393,10 @@ void WrvReflectionMissFallback(float3 direction, float tuned_roughness, Texture2
   float env_weight = 0.0;
   if ((mode == 0u || mode == 1u) && refl_miss.z > 0.0 && refl_miss.w > 0.0) {
     const float env_mip = saturate(tuned_roughness) * max(env_levels - 1.0, 0.0);
-    const float3 sampled = env_cube.SampleLevel(sky_sampler, float3(1.0, -1.0, -1.0) * direction, env_mip).rgb;
+    const float3 sampled = env_cube.SampleLevel(sky_sampler, float3(-1.0, 1.0, 1.0) * direction, env_mip).rgb;
     if (all(isfinite(sampled))) {
       env = max(sampled, 0.0);
-      env_weight = 1.0;
+      env_weight = dot(env, float3(1.0, 1.0, 1.0)) > 1e-4 ? 1.0 : 0.0;
     }
   }
   float3 sky_value = 0.0;
@@ -400,7 +408,7 @@ void WrvReflectionMissFallback(float3 direction, float tuned_roughness, Texture2
   float fallback_weight = 0.0;
   if (mode == 0u) {
     if (env_weight > 0.0) {
-      fallback = lerp(env, sky_value, sky_confidence);
+      fallback = env;
       fallback_weight = 1.0;
     } else if (sky_confidence > 0.0) {
       fallback = sky_value * sky_confidence;
@@ -533,7 +541,92 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
   float3 probe_hit = 0.0;
   float probe_distance = 0.0;
   float probe_lod = 0.0;
-  result.probe_result = WrvTraceProbe(position, normal, reflection_dir, probe_front, probe_hit, probe_distance);
+  float3 hit_probe_centre = wrv_probe_front_centre.xyz;
+  uint hit_probe_slice = 0u;
+  if (wrv_probe_multi.x == 0u) {
+    result.probe_result = WrvTraceProbe(position, normal, reflection_dir, probe_front, probe_hit, probe_distance);
+  } else {
+    // Floor-aware multi-probe ranking: penalize vertical separation across floors/ceilings so a lower-corridor probe
+    // on the same Y level beats an upstairs camera/history probe. Keep a slight 0.95 bias for Probe 0 when roughly tied.
+    uint best_slice_0 = 0u;
+    uint best_slice_1 = 0u;
+    uint best_slice_2 = 0u;
+    float3 best_centre_0 = 0.0;
+    float3 best_centre_1 = 0.0;
+    float3 best_centre_2 = 0.0;
+    float best_score_0 = kWrvSsrFloatMax;
+    float best_score_1 = kWrvSsrFloatMax;
+    float best_score_2 = kWrvSsrFloatMax;
+    if (wrv_probe_front_centre.w >= 0.5) {
+      const float3 d = position - wrv_probe_front_centre.xyz;
+      // On the same floor (|dy| <= 3.5 m), always try the live front probe first so stale history probes never cut a
+      // Voronoi seam across the room; history/remote probes still act as fallback on miss/thick-hit and take priority
+      // on different floors (|dy| > 3.5 m).
+      best_score_0 = (abs(d.y) <= 3.5) ? -1.0 : ((length(d.xz) + abs(d.y) * 4.0) * 0.95);
+      best_centre_0 = wrv_probe_front_centre.xyz;
+      best_slice_0 = 0u;
+    }
+    const uint extra_count = min(wrv_probe_multi.x, 4u);
+    [loop]
+    for (uint k = 1u; k <= extra_count; ++k) {
+      const float4 extra = wrv_probe_extra_centres[k - 1u];
+      if (extra.w < 0.5) continue;
+      const float3 d = position - extra.xyz;
+      const float score = length(d.xz) + abs(d.y) * 4.0;
+      const uint slice = k * 6u;
+      if (score < best_score_0) {
+        best_score_2 = best_score_1;
+        best_centre_2 = best_centre_1;
+        best_slice_2 = best_slice_1;
+        best_score_1 = best_score_0;
+        best_centre_1 = best_centre_0;
+        best_slice_1 = best_slice_0;
+        best_score_0 = score;
+        best_centre_0 = extra.xyz;
+        best_slice_0 = slice;
+      } else if (score < best_score_1) {
+        best_score_2 = best_score_1;
+        best_centre_2 = best_centre_1;
+        best_slice_2 = best_slice_1;
+        best_score_1 = score;
+        best_centre_1 = extra.xyz;
+        best_slice_1 = slice;
+      } else if (score < best_score_2) {
+        best_score_2 = score;
+        best_centre_2 = extra.xyz;
+        best_slice_2 = slice;
+      }
+    }
+    [loop]
+    for (uint candidate = 0u; candidate < 3u; ++candidate) {
+      const float candidate_score = candidate == 0u ? best_score_0
+          : (candidate == 1u ? best_score_1 : best_score_2);
+      if (candidate_score >= kWrvSsrFloatMax) break;
+      const float3 candidate_centre = candidate == 0u ? best_centre_0
+          : (candidate == 1u ? best_centre_1 : best_centre_2);
+      const uint candidate_slice = candidate == 0u ? best_slice_0
+          : (candidate == 1u ? best_slice_1 : best_slice_2);
+      float3 candidate_hit = 0.0;
+      float candidate_distance = 0.0;
+      const uint candidate_result = WrvTraceProbeAt(position, normal, reflection_dir, probe_front, candidate_centre,
+                                                    candidate_slice, candidate_hit, candidate_distance);
+      if (candidate == 0u) {
+        result.probe_result = candidate_result;
+        probe_hit = candidate_hit;
+        probe_distance = candidate_distance;
+        hit_probe_centre = candidate_centre;
+        hit_probe_slice = candidate_slice;
+      }
+      if (candidate_result == 3u) {
+        result.probe_result = 3u;
+        probe_hit = candidate_hit;
+        probe_distance = candidate_distance;
+        hit_probe_centre = candidate_centre;
+        hit_probe_slice = candidate_slice;
+        break;
+      }
+    }
+  }
   if (result.probe_result == 3u) {
     // Exact hit: the exact position names the surface, the march distance is the hit distance the denoiser reprojects
     // with, and the colour is the probe's colour at the footprint this surface's roughness spans. That LOD is the same one
@@ -542,19 +635,21 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
     if (probe_colour_on) {
       const float half_angle = tuned_roughness > 0.0 ? WrvReflectionHalfAngle(tuned_roughness) : 0.0;
       const float footprint_texels = 2.0 * tan(half_angle) * probe_distance
-          / max(length(probe_hit - wrv_probe_front_centre.xyz) * wrv_probe_trace.z, 1e-6);
+          / max(length(probe_hit - hit_probe_centre) * wrv_probe_trace.z, 1e-6);
       uint colour_w = 0u;
       uint colour_h = 0u;
       uint colour_faces = 0u;
       uint colour_levels = 1u;
       probe_colour.GetDimensions(0u, colour_w, colour_h, colour_faces, colour_levels);
       probe_lod = clamp(log2(max(footprint_texels, 1.0)) * max(wrv_probe_params.w, 0.0), 0.0,
-                        (float)max(colour_levels, 1u) - 1.0);
+                        min((float)max(colour_levels, 1u) - 1.0, 3.0));
     }
     result.hit_distance = probe_distance;
     result.hit = 1.0;
     float3 fill = 0.0;
-    if (probe_colour_on && WrvProbeColourFill(probe_hit, probe_colour, sky_sampler, probe_lod, fill)) {
+    if (probe_colour_on
+        && WrvProbeColourFillAt(probe_hit, probe_colour, sky_sampler, probe_lod, hit_probe_centre, hit_probe_slice,
+                                fill)) {
       result.radiance = fill;
       result.occlusion = 1.0;
       result.fill_source = 1u;
@@ -563,9 +658,24 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
                                 result.occlusion);
       result.fill_source = 2u;
     }
+  } else if (result.probe_result == 2u && wrv_probe_trace.w >= 0.5f && reflection_dir.y <= 0.05) {
+    // Thick-hit occlusion nook: sample the probe colour cube along the reflection direction at a coarse mip before
+    // falling back to sky (which is near-black indoors). Keep probe_result == 2u so hole-fill still runs cleanly.
+    float3 fill = 0.0;
+    const float3 dir_point = hit_probe_centre + reflection_dir * max(wrv_probe_params.x * 0.5, 1.0);
+    if (WrvProbeColourFillAt(dir_point, probe_colour, sky_sampler, max(probe_lod, 2.0), hit_probe_centre,
+                             hit_probe_slice, fill)) {
+      result.radiance = fill;
+      result.occlusion = 1.0;
+      result.fill_source = 1u;
+    } else {
+      WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, result.radiance,
+                                result.occlusion);
+    }
   } else {
-    // Miss, thick hit or unavailable probe: a thick hit means the probe cannot see that space, so its candidate surface
-    // is an occluder's and the reflection shows no hit, no hit distance and no hit point to recolour.
+    // Miss, thick hit (with probe colour off) or unavailable probe: a thick hit means the probe cannot see that space,
+    // so its candidate surface is an occluder's and the reflection shows no hit, no hit distance and no hit point to
+    // recolour.
     WrvReflectionMissFallback(reflection_dir, tuned_roughness, sky, env_cube, sky_sampler, result.radiance,
                               result.occlusion);
   }
@@ -585,9 +695,10 @@ WrvReflectionResult WrvTraceReflection(float3 position, float3 normal, float3 re
   // Mirror SSR ray takes from the scene copy, so the SSR -> probe switch keeps its blur.
   if (result.probe_result == 3u && wrv_probe_trace.w >= 0.5f) {
     float3 probe_value = 0.0;
-    if (WrvProbeColour(probe_hit, probe_front, probe_colour, sky_sampler, probe_lod, probe_value,
-                       result.probe_colour_weight)) {
-      result.radiance = lerp(result.radiance, probe_value, saturate(result.probe_colour_weight));
+    if (WrvProbeColourAt(probe_hit, probe_front, probe_colour, sky_sampler, probe_lod, hit_probe_centre, hit_probe_slice,
+                         probe_value, result.probe_colour_weight)) {
+      result.radiance = probe_value;
+      result.probe_colour_weight = 1.0;
     }
   }
   return result;
