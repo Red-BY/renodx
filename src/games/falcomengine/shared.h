@@ -96,6 +96,9 @@ struct ShaderInjectData {
   // final shader skips its own tonemap when this is 1 (scene was already
   // tonemapped before UI was composited).
   float scene_already_tonemapped;
+
+  // Multiplier on UI Brightness that offsets the scene tone mapper. 1 = none.
+  float ui_white_compensation;
 };
 
 #ifndef __cplusplus

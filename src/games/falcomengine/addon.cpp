@@ -9,6 +9,10 @@
 
 #define RENODX_MODS_SWAPCHAIN_VERSION 2
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
@@ -24,7 +28,7 @@
 
 namespace {
 
-ShaderInjectData shader_injection;
+ShaderInjectData shader_injection = {.ui_white_compensation = 1.f};
 
 
 #define UpgradeRTVShader(value)              \
@@ -234,6 +238,19 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 };
 
 float current_settings_mode = 0;
+float ui_brightness_compensation = 1.f;
+
+bool HasTonemappedUI() {
+  // Only these games tone map the UI together with the scene.
+  static const bool has_tonemapped_ui = []() {
+    const auto process_name = renodx::utils::platform::GetCurrentProcessPath().filename().string();
+    for (const char* name : {"kai.exe", "kuro.exe", "kuro2.exe"}) {
+      if (_stricmp(process_name.c_str(), name) == 0) return true;
+    }
+    return false;
+  }();
+  return has_tonemapped_ui;
+}
 
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
@@ -361,6 +378,18 @@ renodx::utils::settings::Settings settings = {
         .min = 48.f,
         .max = 500.f,
         // .is_visible = []() { return false; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapUICompensation",
+        .binding = &ui_brightness_compensation,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "UI Brightness Compensation",
+        .section = "Tone Mapping",
+        .tooltip = "Keeps white UI at the UI Brightness value.",
+        .labels = {"Off", "On"},
+        .is_enabled = []() { return shader_injection.tone_map_type >= 1; },
+        .is_visible = []() { return current_settings_mode >= 1 && HasTonemappedUI(); },
     },
     
     
@@ -497,6 +526,109 @@ void OnPresent(
     uint32_t /*dirty_rect_count*/,
     const reshade::api::rect* /*dirty_rects*/) {
   shader_injection.scene_already_tonemapped = 0.f;
+
+  if (!HasTonemappedUI()) return;
+
+  // Vibrancy and Dechroma do not change neutral colors.
+  const std::array<float, 8> inputs = {
+      shader_injection.tone_map_type,
+      shader_injection.renodrt_tone_map_type,
+      shader_injection.gamma_correction,
+      shader_injection.peak_white_nits,
+      shader_injection.diffuse_white_nits,
+      shader_injection.graphics_white_nits,
+      shader_injection.tone_map_lms_contrast,
+      ui_brightness_compensation,
+  };
+  static std::array<float, 8> previous_inputs = {};
+  if (inputs == previous_inputs) return;
+  previous_inputs = inputs;
+
+  if (shader_injection.tone_map_type == 0.f || ui_brightness_compensation == 0.f) {
+    shader_injection.ui_white_compensation = 1.f;
+    return;
+  }
+
+  // Same order as the Gamma Correction labels.
+  static constexpr std::array<float, 4> GAMMAS = {0.f, 2.2f, 2.4f, 2.3f};
+  const float gamma = GAMMAS[static_cast<size_t>(shader_injection.gamma_correction)];
+  // renodx::color::correct::Gamma(value, true, gamma)
+  const auto remove_gamma = [gamma](float value) {
+    if (gamma == 0.f) return value;
+    const float encoded = std::pow(value, 1.f / gamma);
+    return (encoded <= 0.04045f) ? (encoded / 12.92f) : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+  };
+
+  const float ui_ratio = shader_injection.graphics_white_nits / shader_injection.diffuse_white_nits;
+  const float target = remove_gamma(ui_ratio);
+  const float peak = remove_gamma(shader_injection.peak_white_nits / shader_injection.diffuse_white_nits);
+  const float clip = std::max(100.f, peak);
+  const float contrast = shader_injection.tone_map_lms_contrast;
+
+  // The bounds limit how far darker UI grays move along with white.
+  float low = 0.5f;
+  float high = 1.5f;
+  for (int i = 0; i < 20; ++i) {
+    const float scale = 0.5f * (low + high);
+    const float white = remove_gamma(ui_ratio * scale);
+    float tonemapped;
+
+    if (shader_injection.tone_map_type == 1.f) {
+      // PsychoV: NakaRushton in naka_rushton.hlsl
+      const float contrasted = 0.18f * std::pow(white / 0.18f, contrast * peak / (peak - 0.18f));
+      tonemapped = peak * contrasted / (contrasted + peak - 0.18f);
+    } else if (shader_injection.tone_map_type == 3.f) {
+      // Prism: ApplyReinhardCInfinityShoulder in prism.hlsl
+      tonemapped = 0.18f * std::pow(white / 0.18f, contrast);
+      if (tonemapped > 0.18f) {
+        const float range = std::max(peak - 0.18f, 1e-6f);
+        const float length = clip - 0.18f;
+        const float distance = tonemapped - 0.18f;
+        const float t = std::min(distance / length, 1.f);
+        const float warp = 1.f + std::exp2((2.f * t - 1.f) / (t * (1.f - t)));
+        const float reinhard = range / (1.f + range / (distance * warp));
+        const float position = std::min(distance / std::min(range / 16.f, length * 0.25f), 1.f);
+        const float start = 1.f / (1.f + std::exp2((1.f - 2.f * position) / (position * (1.f - position))));
+        tonemapped = 0.18f + std::lerp(distance, reinhard, start);
+      }
+    } else {
+      // RenoDRT: LMS_Vibrancy contrast, then the selected method in reno_drt.hlsl
+      const float graded = 0.177828f * std::pow(white / 0.177828f, contrast);
+      if (shader_injection.renodrt_tone_map_type == 0.f) {
+        // daniele::ToneMap
+        const float hit = (128.f + 128.f * std::log(peak) / std::log(100.f)) / peak;
+        const float offset = peak * (hit + 1.f) / hit - 0.18f;
+        tonemapped = graded / (graded + offset) * peak * (hit + offset / peak) / hit;
+      } else if (shader_injection.renodrt_tone_map_type == 1.f) {
+        // ReinhardScalableExtended
+        const float a = 0.18f * clip * clip - 0.0324f * peak;
+        const float b = 0.18f * (peak - 0.18f);
+        tonemapped = peak * (graded * a + graded * graded * b) / (graded * a + clip * clip * b);
+      } else {
+        // HermiteSplineLuminanceRolloff
+        const float clip_log2 = std::log2(clip);
+        const float peak_level = std::log2(peak) / clip_log2;
+        const float knee = 1.5f * peak_level - 0.5f;
+        float level = std::log2(graded) / clip_log2;
+        if (level >= knee) {
+          const float t = (level - knee) / (1.f - knee);
+          const float t2 = t * t;
+          const float t3 = t2 * t;
+          level = (2.f * t3 - 3.f * t2 + 1.f) * knee
+                  + (t3 - 2.f * t2 + t) * (1.f - knee)
+                  + (3.f * t2 - 2.f * t3) * peak_level;
+        }
+        tonemapped = std::exp2(level * clip_log2);
+      }
+    }
+
+    if (std::min(tonemapped, peak) < target) {
+      low = scale;
+    } else {
+      high = scale;
+    }
+  }
+  shader_injection.ui_white_compensation = 0.5f * (low + high);
 }
 
 }  // namespace
