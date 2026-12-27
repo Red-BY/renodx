@@ -10,14 +10,15 @@
 
 #include <algorithm>
 #include <array>
-#include <compare>
 #include <cstdint>
 #include <cstring>
 #include <format>
-#include <map>
 #include <span>
 #include <unordered_map>
 #include <vector>
+
+#include <gtl/phmap.hpp>
+#include <gtl/phmap_utils.hpp>
 
 #include <include/reshade.hpp>
 
@@ -36,6 +37,7 @@ constexpr uint32_t MAX_MOTION_DRAWS = 4096u;
 constexpr uint32_t MATRIX_RING_SEGMENTS = 4u;
 // The current and the previous matrix.
 constexpr uint32_t DRAW_CONSTANTS_SIZE = 128u;
+constexpr uint32_t NO_RECORD = UINT32_MAX;
 
 using Matrix = std::array<float, 16u>;  // Row-major storage for column vectors.
 
@@ -53,11 +55,84 @@ struct DrawKey {
   uint64_t texture;
   uint32_t index_count;
   uint32_t first_index;
-  auto operator<=>(const DrawKey&) const = default;
+  bool operator==(const DrawKey&) const = default;
+  friend size_t hash_value(const DrawKey& key) {
+    return gtl::HashState::combine(0u, key.vertex_shader_hash, key.pixel_shader_hash, key.texture, key.index_count,
+                                   key.first_index);
+  }
 };
 
 struct DrawRecord {
   Matrix matrix;
+  // The next draw of the frame with the same key.
+  uint32_t next_record = NO_RECORD;
+};
+
+struct DrawSequence {
+  uint32_t first_record;
+  uint32_t last_record;
+  // The record in the previous frame that belongs to the next draw of this key.
+  uint32_t next_previous_record;
+};
+
+// Clearing keeps the memory for the next frame.
+struct FrameRecords {
+  std::vector<DrawRecord> records;
+  gtl::flat_hash_map<DrawKey, DrawSequence> sequences;
+
+  void Clear() {
+    records.clear();
+    sequences.clear();
+  }
+};
+
+// Facts that stay the same as long as the buffer exists.
+struct BufferInfo {
+  uint64_t size = 0u;
+  D3D12_GPU_VIRTUAL_ADDRESS gpu_address = 0u;
+  bool is_upload_heap = false;
+  bool is_cpu_visible = false;
+  // Null until the buffer is mapped.
+  uint8_t* data = nullptr;
+};
+
+// By the handle of the game's buffer. A destroyed buffer must be erased, because a new one can get the same handle. A
+// buffer that is being destroyed must not be unmapped, so erasing leaves that out.
+struct BufferTable {
+  gtl::flat_hash_map<uint64_t, BufferInfo> buffers;
+
+  BufferTable() = default;
+  BufferTable(const BufferTable&) = delete;
+  BufferTable& operator=(const BufferTable&) = delete;
+  ~BufferTable() { Clear(); }
+
+  // The result is null when the heap is unknown, and valid until the next call.
+  BufferInfo* Find(uint64_t handle) {
+    const auto found = buffers.find(handle);
+    if (found != buffers.end()) return &found->second;
+    auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(handle));
+    D3D12_HEAP_PROPERTIES heap = {};
+    if (FAILED(buffer->GetHeapProperties(&heap, nullptr))) return nullptr;
+    const BufferInfo info = {
+        .size = buffer->GetDesc().Width,
+        .gpu_address = buffer->GetGPUVirtualAddress(),
+        .is_upload_heap = heap.Type == D3D12_HEAP_TYPE_UPLOAD,
+        .is_cpu_visible = heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK
+                          || (heap.Type == D3D12_HEAP_TYPE_CUSTOM
+                              && (heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+                                  || heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)),
+    };
+    return &buffers.emplace(handle, info).first->second;
+  }
+
+  void Clear() {
+    for (const auto& [handle, info] : buffers) {
+      if (info.data == nullptr) continue;
+      const D3D12_RANGE written_range = {};
+      reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(handle))->Unmap(0u, &written_range);
+    }
+    buffers.clear();
+  }
 };
 
 // The matrices of the last fixed function draw.
@@ -67,6 +142,10 @@ struct CachedMatrices {
   // The parts of the constants that show whether the matrices changed.
   std::array<Matrix, 2u> check_rows = {};
   std::array<Matrix, 3u> matrices = {};
+  // The matrix from object space to pixels, and the viewport size it was made for.
+  Matrix pixel_matrix = {};
+  float viewport_width = 0.f;  // 0 when it was not made yet.
+  float viewport_height = 0.f;
 };
 
 struct MotionTimingWindow {
@@ -80,10 +159,12 @@ struct MotionTimingWindow {
 
 struct ObjectMotion {
   // Draws with equal keys pair up by their order in the frame.
-  std::map<DrawKey, std::vector<DrawRecord>> current;
-  std::map<DrawKey, std::vector<DrawRecord>> previous;
+  FrameRecords current;
+  FrameRecords previous;
   // By the handle of the game's pipeline. The owner destroys the pipelines.
   std::unordered_map<uint64_t, MotionPipeline> pipelines;
+  // Empty unless motion is being recorded, because only then destroyed buffers are erased.
+  BufferTable buffers;
 
   // An upload buffer that stays mapped.
   Microsoft::WRL::ComPtr<ID3D12Resource> matrix_ring;

@@ -343,6 +343,9 @@ static void RetireActiveSlot(SplitState* state, ListTracking* list) {
 
 static void ReleaseQueue(SplitState* state) {
   if (state->resources != nullptr) {
+    if (state->resources->object_motion != nullptr) {
+      state->resources->object_motion->buffers.Clear();
+    }
     // The watchdog releases any queue wait on the helper before it exits, so join it before waiting for the GPU.
     const bool has_failed = (ffxi_helper_bridge::bridge_state.status == ffxi_helper_bridge::SessionStatus::FAILED);
     ffxi_helper_bridge::Stop(has_failed ? ffxi_helper_bridge::SessionStatus::FAILED
@@ -521,11 +524,20 @@ static void OnInitResource(reshade::api::device* device,
 }
 
 static void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
-  if (!split_state.is_tracking_depth.load(std::memory_order_relaxed)
-      || split_state.depth_buffer_usages.erase(resource.handle) == 0u) {
+  const bool is_depth_buffer = split_state.is_tracking_depth.load(std::memory_order_relaxed)
+                               && split_state.depth_buffer_usages.erase(resource.handle) != 0u;
+  if (!is_depth_buffer
+      && split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF) {
     return;
   }
   const std::unique_lock lock(split_state.mutex);
+  if (split_state.resources != nullptr && split_state.resources->object_motion != nullptr) {
+    auto& motion = *split_state.resources->object_motion;
+    motion.buffers.buffers.erase(resource.handle);
+    if (motion.cached_matrices.buffer == resource.handle) {
+      motion.cached_matrices.buffer = 0u;
+    }
+  }
   if (split_state.depth_buffer_handle == resource.handle) {
     split_state.depth_buffer_handle = 0u;
   }
@@ -678,10 +690,12 @@ static bool OnClearDepthStencilView(reshade::api::command_list* cmd_list,
 }
 
 // False when the buffer is too small or not readable by the CPU. Reads four rows from each of the first rows. Upload
-// heaps are not cached by the CPU, so each 64 bytes take about 0.25 us even with streaming loads.
+// heaps are not cached by the CPU, so each 64 bytes take about 0.25 us even with streaming loads. The table keeps the
+// buffer mapped.
 __attribute__((target("sse4.1"))) static bool ReadVertexConstants(
     const std::optional<reshade::api::buffer_range>& constants,
     std::span<const uint32_t> first_rows,
+    ffxi_motion::BufferTable* buffers,
     std::span<std::array<float, 16u>> matrices) {
   constexpr uint32_t MATRIX_SIZE = 4u * ROW_SIZE;
   const uint64_t constants_end = (first_rows.back() * ROW_SIZE) + MATRIX_SIZE;
@@ -689,24 +703,19 @@ __attribute__((target("sse4.1"))) static bool ReadVertexConstants(
       || constants->offset % ROW_SIZE != 0u) {
     return false;
   }
-  auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(constants->buffer.handle));
-  const uint64_t buffer_size = buffer->GetDesc().Width;
-  if (constants->offset > buffer_size || buffer_size - constants->offset < constants_end) return false;
-  D3D12_HEAP_PROPERTIES heap = {};
-  if (FAILED(buffer->GetHeapProperties(&heap, nullptr))) return false;
-  const bool is_cpu_visible = heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK
-                              || (heap.Type == D3D12_HEAP_TYPE_CUSTOM
-                                  && (heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
-                                      || heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK));
-  if (!is_cpu_visible) return false;
-
-  const D3D12_RANGE read_range = {
-      .Begin = static_cast<SIZE_T>(constants->offset + (first_rows.front() * ROW_SIZE)),
-      .End = static_cast<SIZE_T>(constants->offset + constants_end),
-  };
-  void* data = nullptr;
-  if (FAILED(buffer->Map(0u, &read_range, &data))) return false;
-  auto* rows = reinterpret_cast<__m128i*>(static_cast<uint8_t*>(data) + constants->offset);
+  auto* info = buffers->Find(constants->buffer.handle);
+  if (info == nullptr || constants->offset > info->size || info->size - constants->offset < constants_end
+      || !info->is_cpu_visible) {
+    return false;
+  }
+  if (info->data == nullptr) {
+    auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(constants->buffer.handle));
+    const D3D12_RANGE read_range = {.Begin = 0u, .End = static_cast<SIZE_T>(info->size)};
+    void* data = nullptr;
+    if (FAILED(buffer->Map(0u, &read_range, &data))) return false;
+    info->data = static_cast<uint8_t*>(data);
+  }
+  auto* rows = reinterpret_cast<__m128i*>(info->data + constants->offset);
   // Streaming loads can otherwise return data from before the game's last write.
   _mm_mfence();
   for (size_t i = 0u; i < first_rows.size(); ++i) {
@@ -715,8 +724,6 @@ __attribute__((target("sse4.1"))) static bool ReadVertexConstants(
                        _mm_stream_load_si128(rows + first_rows[i] + row));
     }
   }
-  const D3D12_RANGE written_range = {};
-  buffer->Unmap(0u, &written_range);
   return true;
 }
 
@@ -734,7 +741,8 @@ static void CaptureCamera(reshade::api::command_list* cmd_list) {
   std::array<std::array<float, 16u>, 2u> matrices = {};
   const auto constants =
       renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 0u, 0u);
-  if (!ReadVertexConstants(constants, FIRST_ROWS, matrices)) return;
+  ffxi_motion::BufferTable buffers;
+  if (!ReadVertexConstants(constants, FIRST_ROWS, &buffers, matrices)) return;
   const auto& [view, projection] = matrices;
 
   const auto is_finite = [](float value) { return std::isfinite(value); };
@@ -816,11 +824,11 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
       return false;
     }
     // The game writes the vertices of animated models to upload heaps in each frame.
-    auto* vertex_buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(list.vertex_buffer.handle));
-    D3D12_HEAP_PROPERTIES heap = {};
-    if (FAILED(vertex_buffer->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_UPLOAD) return false;
-    const uint64_t vertex_buffer_size = vertex_buffer->GetDesc().Width;
-    if (list.vertex_buffer_offset >= vertex_buffer_size) return false;
+    const auto* found_buffer = motion.buffers.Find(list.vertex_buffer.handle);
+    if (found_buffer == nullptr || !found_buffer->is_upload_heap || list.vertex_buffer_offset >= found_buffer->size) {
+      return false;
+    }
+    const auto vertex_buffer = *found_buffer;
 
     auto found_pipeline = motion.pipelines.find(pipeline_info->pipeline.handle);
     if (found_pipeline == motion.pipelines.end()) {
@@ -832,8 +840,29 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
     const auto& motion_pipeline = found_pipeline->second;
     if (motion_pipeline.pipeline.handle == 0u) return false;
 
-    std::array<ffxi_motion::Matrix, 3u> matrices = {};
-    uint32_t matrix_count = 0u;
+    const auto make_pixel_matrix = [&viewport](std::span<const ffxi_motion::Matrix> matrices) {
+      // From clip space to pixels. z becomes w - z, which keeps its precision far away.
+      std::array<double, 16u> transform = {
+          0.5 * viewport.width, 0., 0., 0.,
+          0., -0.5 * viewport.height, 0., 0.,
+          0., 0., -1., 1.,
+          0., 0., 0., 1.,
+      };
+      for (size_t matrix_count = matrices.size(); matrix_count != 0u; --matrix_count) {
+        const auto& right = matrices[matrix_count - 1u];
+        const auto left = transform;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+          const uint32_t column = i % 4u;
+          const uint32_t row = i - column;
+          transform[i] = (left[row] * right[column]) + (left[row + 1u] * right[column + 4u])
+                         + (left[row + 2u] * right[column + 8u]) + (left[row + 3u] * right[column + 12u]);
+        }
+      }
+      ffxi_motion::Matrix result;
+      std::ranges::transform(transform, result.begin(), [](double value) { return static_cast<float>(value); });
+      return result;
+    };
+    ffxi_motion::DrawRecord record;
     if (motion_pipeline.position_source == ffxi_motion::PositionSource::FIXED_FUNCTION) {
       // Animated models nearly always share their matrices, and checking for a change costs less than reading them all.
       const auto constants =
@@ -844,47 +873,34 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
         // Both are 64-byte aligned, and hold the last three rows of the matrix and a row that belongs to something else.
         constexpr std::array CHECK_ROWS = {WORLD_FIRST_ROW + 1u, VIEW_FIRST_ROW + 1u};
         std::array<ffxi_motion::Matrix, 2u> check_rows = {};
-        if (!ReadVertexConstants(constants, CHECK_ROWS, check_rows)) return false;
+        if (!ReadVertexConstants(constants, CHECK_ROWS, &motion.buffers, check_rows)) return false;
         for (auto& rows : check_rows) {
           std::fill(rows.begin() + 12u, rows.end(), 0.f);
         }
         if (cached.buffer == 0u || cached.check_rows != check_rows) {
           cached.buffer = 0u;
           constexpr std::array FIRST_ROWS = {WORLD_FIRST_ROW, VIEW_FIRST_ROW, PROJECTION_FIRST_ROW};
-          if (!ReadVertexConstants(constants, FIRST_ROWS, cached.matrices)) return false;
+          if (!ReadVertexConstants(constants, FIRST_ROWS, &motion.buffers, cached.matrices)) return false;
           cached.check_rows = check_rows;
+          cached.viewport_width = 0.f;
         }
         cached.buffer = constants->buffer.handle;
         cached.offset = constants->offset;
       }
-      matrices = cached.matrices;
-      matrix_count = 3u;
+      if (cached.viewport_width != viewport.width || cached.viewport_height != viewport.height) {
+        cached.pixel_matrix = make_pixel_matrix(cached.matrices);
+        cached.viewport_width = viewport.width;
+        cached.viewport_height = viewport.height;
+      }
+      record.matrix = cached.pixel_matrix;
     } else {
       constexpr std::array FIRST_ROWS = {0u};
       const auto constants =
           renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 4u, 2u);
-      if (!ReadVertexConstants(constants, FIRST_ROWS, matrices)) return false;
-      matrix_count = 1u;
+      std::array<ffxi_motion::Matrix, 1u> matrices = {};
+      if (!ReadVertexConstants(constants, FIRST_ROWS, &motion.buffers, matrices)) return false;
+      record.matrix = make_pixel_matrix(matrices);
     }
-    // From clip space to pixels. z becomes w - z, which keeps its precision far away.
-    std::array<double, 16u> transform = {
-        0.5 * viewport.width, 0., 0., 0.,
-        0., -0.5 * viewport.height, 0., 0.,
-        0., 0., -1., 1.,
-        0., 0., 0., 1.,
-    };
-    while (matrix_count != 0u) {
-      const auto& right = matrices[--matrix_count];
-      const auto left = transform;
-      for (uint32_t i = 0u; i < 16u; ++i) {
-        const uint32_t column = i % 4u;
-        const uint32_t row = i - column;
-        transform[i] = (left[row] * right[column]) + (left[row + 1u] * right[column + 4u])
-                       + (left[row + 2u] * right[column + 8u]) + (left[row + 3u] * right[column + 12u]);
-      }
-    }
-    ffxi_motion::DrawRecord record;
-    std::ranges::transform(transform, record.matrix.begin(), [](double value) { return static_cast<float>(value); });
     if (!std::ranges::all_of(record.matrix, [](float value) { return std::isfinite(value); })) return false;
     ++motion.timing.draws;
 
@@ -897,11 +913,23 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
         .index_count = draw->index_count,
         .first_index = draw->first_index,
     };
-    auto& records = motion.current[key];
-    const size_t record_index = records.size();
-    records.push_back(record);
-    const auto found_previous = motion.previous.find(key);
-    if (found_previous == motion.previous.end() || record_index >= found_previous->second.size()) return false;
+    const auto record_index = static_cast<uint32_t>(motion.current.records.size());
+    motion.current.records.push_back(record);
+    const auto [found_sequence, is_first_draw] = motion.current.sequences.try_emplace(
+        key, ffxi_motion::DrawSequence{record_index, record_index, ffxi_motion::NO_RECORD});
+    auto& sequence = found_sequence->second;
+    if (is_first_draw) {
+      const auto found_previous = motion.previous.sequences.find(key);
+      if (found_previous != motion.previous.sequences.end()) {
+        sequence.next_previous_record = found_previous->second.first_record;
+      }
+    } else {
+      motion.current.records[sequence.last_record].next_record = record_index;
+      sequence.last_record = record_index;
+    }
+    if (sequence.next_previous_record == ffxi_motion::NO_RECORD) return false;
+    const auto& previous_record = motion.previous.records[sequence.next_previous_record];
+    sequence.next_previous_record = previous_record.next_record;
     ++motion.timing.matched;
     if (motion.draw_count >= ffxi_motion::MAX_MOTION_DRAWS) return false;
 
@@ -926,14 +954,14 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
 
     const uint32_t constants_offset = ((motion.segment_index * ffxi_motion::MAX_MOTION_DRAWS) + motion.draw_count)
                                       * ffxi_motion::DRAW_CONSTANTS_SIZE;
-    const std::array constants = {record.matrix, found_previous->second[record_index].matrix};
+    const std::array constants = {record.matrix, previous_record.matrix};
     static_assert(sizeof(constants) == ffxi_motion::DRAW_CONSTANTS_SIZE);
     std::memcpy(motion.matrix_data + constants_offset, constants.data(), sizeof(constants));
     static_assert(ffxi_motion::MOTION_MATRIX_SLOT == ffxi_motion::PREVIOUS_POSITION_SLOT + 1u);
     const std::array<D3D12_VERTEX_BUFFER_VIEW, 2u> vertex_buffers = {{
         {
-            .BufferLocation = vertex_buffer->GetGPUVirtualAddress() + list.vertex_buffer_offset,
-            .SizeInBytes = static_cast<UINT>(vertex_buffer_size - list.vertex_buffer_offset),
+            .BufferLocation = vertex_buffer.gpu_address + list.vertex_buffer_offset,
+            .SizeInBytes = static_cast<UINT>(vertex_buffer.size - list.vertex_buffer_offset),
             .StrideInBytes = list.vertex_stride,
         },
         {
@@ -1050,11 +1078,12 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
       motion->draw_count = 0u;
     }
     motion->cached_matrices.buffer = 0u;
-    motion->previous.clear();
+    motion->buffers.Clear();
+    motion->previous.Clear();
     if (split_state.has_submitted_since_present) {
       std::swap(motion->current, motion->previous);
     } else {
-      motion->current.clear();
+      motion->current.Clear();
     }
     ++motion->timing.frames;
     motion->timing.cpu_total_ms += motion->frame_cpu_ms;
@@ -1416,7 +1445,11 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       frame.flags |= ffxi_helper::FRAME_FLAG_HAS_OBJECT_MOTION;
     }
   } else if (motion != nullptr) {
-    motion->current.clear();
+    motion->current.Clear();
+  }
+  if (motion != nullptr) {
+    // Destroyed buffers are no longer erased once the status is OFF.
+    motion->buffers.Clear();
   }
   // The split list gets the game's own state back below. Other lists can still have the motion state.
   const bool has_other_motion_list = std::ranges::any_of(split_state.lists, [&list](const auto& entry) {
