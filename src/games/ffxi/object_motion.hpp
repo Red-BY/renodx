@@ -14,7 +14,9 @@
 #include <cstring>
 #include <format>
 #include <span>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <gtl/phmap.hpp>
@@ -38,6 +40,10 @@ constexpr uint32_t MATRIX_RING_SEGMENTS = 4u;
 // The current and the previous matrix.
 constexpr uint32_t DRAW_CONSTANTS_SIZE = 128u;
 constexpr uint32_t NO_RECORD = UINT32_MAX;
+constexpr uint64_t VERTEX_COPY_SIZE = 16u * 1024u * 1024u;
+constexpr uint64_t VERTEX_COPY_ALIGNMENT = 16u;
+// Scene draws use 16-bit indices, which cannot reach more vertices.
+constexpr uint64_t MAX_DRAW_VERTICES = 65536u;
 
 using Matrix = std::array<float, 16u>;  // Row-major storage for column vectors.
 
@@ -64,6 +70,11 @@ struct DrawKey {
 
 struct DrawRecord {
   Matrix matrix;
+  // Where the game had the vertices. Used only until they are copied, or null when the buffer was destroyed before that.
+  ID3D12Resource* vertex_buffer = nullptr;
+  uint64_t vertex_offset = 0u;
+  // The addon's own copy of the vertices. The address is 0 when there is no complete copy.
+  D3D12_VERTEX_BUFFER_VIEW vertex_copy = {};
   // The next draw of the frame with the same key.
   uint32_t next_record = NO_RECORD;
 };
@@ -86,10 +97,18 @@ struct FrameRecords {
   }
 };
 
+// A part of one of the game's vertex buffers that must be copied.
+struct VertexInterval {
+  ID3D12Resource* buffer;
+  uint64_t begin;
+  uint64_t end;
+  // The start in the addon's buffer. Set when the copy is recorded.
+  uint64_t destination = 0u;
+};
+
 // Facts that stay the same as long as the buffer exists.
 struct BufferInfo {
   uint64_t size = 0u;
-  D3D12_GPU_VIRTUAL_ADDRESS gpu_address = 0u;
   bool is_upload_heap = false;
   bool is_cpu_visible = false;
   // Null until the buffer is mapped.
@@ -115,7 +134,6 @@ struct BufferTable {
     if (FAILED(buffer->GetHeapProperties(&heap, nullptr))) return nullptr;
     const BufferInfo info = {
         .size = buffer->GetDesc().Width,
-        .gpu_address = buffer->GetGPUVirtualAddress(),
         .is_upload_heap = heap.Type == D3D12_HEAP_TYPE_UPLOAD,
         .is_cpu_visible = heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK
                           || (heap.Type == D3D12_HEAP_TYPE_CUSTOM
@@ -153,6 +171,9 @@ struct MotionTimingWindow {
   uint32_t draws = 0u;
   uint32_t matched = 0u;
   uint32_t patched = 0u;
+  // Draws whose vertices did not fit in the copy.
+  uint32_t clipped = 0u;
+  uint64_t copied_size = 0u;
   double cpu_total_ms = 0.;
   double cpu_max_ms = 0.;
 };
@@ -172,6 +193,18 @@ struct ObjectMotion {
   uint32_t segment_index = 0u;
   std::array<uint64_t, MATRIX_RING_SEGMENTS> segment_fence_values = {};
 
+  // The vertices of the records in current and previous. Both are in COMMON between submissions.
+  Microsoft::WRL::ComPtr<ID3D12Resource> current_vertices;
+  Microsoft::WRL::ComPtr<ID3D12Resource> previous_vertices;
+  // The used part of current_vertices.
+  uint64_t copied_size = 0u;
+  // The vertices of the records from first_pending_record on, whose copies are not recorded yet. The copies belong on
+  // the list that has the draws, because that is as long as the game keeps its buffers.
+  std::vector<VertexInterval> pending_copies;
+  reshade::api::command_list* pending_list = nullptr;
+  size_t first_pending_record = 0u;
+  bool has_logged_copy_limit = false;
+
   // Valid for one frame, because the game reuses the memory.
   CachedMatrices cached_matrices;
 
@@ -179,7 +212,70 @@ struct ObjectMotion {
   uint32_t draw_count = 0u;
   double frame_cpu_ms = 0.;
   MotionTimingWindow timing;
+
+  // Records without a copy are not matched in the next frame.
+  void DropPendingCopies() {
+    pending_copies.clear();
+    pending_list = nullptr;
+    first_pending_record = current.records.size();
+  }
 };
+
+// Records the pending copies on the list that has their draws. Needs no barriers: a buffer is promoted from COMMON by
+// its first use in a submission and decays after it, and no list reads and writes the same one.
+static void FlushVertexCopies(ObjectMotion* motion, ID3D12GraphicsCommandList* cmd_list) {
+  auto& intervals = motion->pending_copies;
+  std::ranges::sort(intervals, {}, [](const VertexInterval& interval) {
+    return std::tuple(interval.buffer, interval.begin);
+  });
+  size_t joined_count = 0u;
+  for (const auto& interval : intervals) {
+    if (joined_count != 0u) {
+      auto& last = intervals[joined_count - 1u];
+      if (last.buffer == interval.buffer && interval.begin <= last.end) {
+        last.end = std::max(last.end, interval.end);
+        continue;
+      }
+    }
+    intervals[joined_count] = interval;
+    ++joined_count;
+  }
+  intervals.erase(intervals.begin() + static_cast<ptrdiff_t>(joined_count), intervals.end());
+
+  for (auto& interval : intervals) {
+    interval.destination = motion->copied_size;
+    const uint64_t size = std::min(interval.end - interval.begin, VERTEX_COPY_SIZE - motion->copied_size);
+    if (size != interval.end - interval.begin && !std::exchange(motion->has_logged_copy_limit, true)) {
+      renodx::utils::log::w("ffxi_motion: Too many vertices in one frame. Some models only have camera motion.");
+    }
+    if (size == 0u) continue;
+    cmd_list->CopyBufferRegion(motion->current_vertices.Get(), interval.destination, interval.buffer, interval.begin,
+                               size);
+    motion->copied_size += (size + VERTEX_COPY_ALIGNMENT - 1u) / VERTEX_COPY_ALIGNMENT * VERTEX_COPY_ALIGNMENT;
+    motion->timing.copied_size += size;
+  }
+
+  const D3D12_GPU_VIRTUAL_ADDRESS address = motion->current_vertices->GetGPUVirtualAddress();
+  for (size_t i = motion->first_pending_record; i < motion->current.records.size(); ++i) {
+    auto& record = motion->current.records[i];
+    if (record.vertex_buffer == nullptr) continue;
+    // The last interval that starts at or before the draw's vertices.
+    const auto& interval = *std::prev(std::ranges::upper_bound(
+        intervals, std::tuple(record.vertex_buffer, record.vertex_offset), {}, [](const VertexInterval& candidate) {
+          return std::tuple(candidate.buffer, candidate.begin);
+        }));
+    const uint64_t record_end =
+        std::min(record.vertex_offset + (MAX_DRAW_VERTICES * record.vertex_copy.StrideInBytes), interval.end);
+    const uint64_t copy_end =
+        std::min(interval.end, interval.begin + VERTEX_COPY_SIZE - interval.destination);
+    if (record_end > copy_end) {
+      ++motion->timing.clipped;
+      continue;
+    }
+    record.vertex_copy.BufferLocation = address + interval.destination + (record.vertex_offset - interval.begin);
+    record.vertex_copy.SizeInBytes = static_cast<UINT>(copy_end - record.vertex_offset);
+  }
+}
 
 // Logs the result once. The caller keeps refused results, so that it does not try again.
 static MotionPipeline CreateMotionPipeline(reshade::api::device* device,

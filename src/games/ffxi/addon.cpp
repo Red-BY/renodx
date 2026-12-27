@@ -95,7 +95,7 @@ auto* helper_mode_setting = new renodx::utils::settings::Setting{
     .tooltip = "Developer test. Selects what the helper returns.\n"
                "Copy returns the 3D scene unchanged.\n"
                "Depth Debug shows the scene depth. The farthest depth is magenta.\n"
-               "Motion Debug shows camera motion. The color is the direction and the brightness is the speed.\n"
+               "Motion Debug shows camera and character motion. The color is the direction and the brightness is the speed.\n"
                "DLAA anti-aliases the 3D scene. It needs an NVIDIA RTX GPU and nvngx_dlss.dll beside the helper.\n"
                "Needs [Dev] Helper Round Trip.",
     .labels = {"Copy", "Depth Debug", "Motion Debug", "DLAA"},
@@ -131,7 +131,7 @@ auto* object_motion_setting = new renodx::utils::settings::Setting{
     .can_reset = false,
     .label = "[Dev] Object Motion Vectors",
     .section = "Graphics",
-    .tooltip = "Developer test. Records how characters move. The image should not change.\n"
+    .tooltip = "Developer test. Lets DLAA and Motion Debug follow how characters move.\n"
                "Needs [Dev] Helper Mode at Motion Debug or DLAA.",
     .is_enabled = []() {
       const float helper_mode = helper_mode_setting->GetValue();
