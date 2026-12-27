@@ -53,6 +53,7 @@ enum DescriptorIndex : uint32_t {
   DESCRIPTOR_INDEX_INPUT_SRV,
   DESCRIPTOR_INDEX_DLSS_INPUT_UAV,
   DESCRIPTOR_INDEX_DLSS_OUTPUT_SRV,
+  DESCRIPTOR_INDEX_OBJECT_MOTION_SRV,
   DESCRIPTOR_INDEX_COUNT,
 };
 
@@ -76,8 +77,10 @@ struct ShaderConstants {
   std::array<float, 16u> reproj;
   std::array<float, 2u> size;
   std::array<float, 2u> jitter;
+  uint32_t use_object_motion;
+  std::array<uint32_t, 3u> padding;
 };
-static_assert(sizeof(ShaderConstants) == 80u);
+static_assert(sizeof(ShaderConstants) == 96u);
 
 }  // namespace
 
@@ -164,6 +167,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   ComPtr<ID3D12Resource> depth_texture;
   result = open_shared(init.depth_texture, depth_texture.GetAddressOf());
   if (FAILED(result)) return fail("Opening the depth texture", result);
+  // Written by the game's scene draws.
+  ComPtr<ID3D12Resource> object_motion_texture;
+  result = open_shared(init.motion_texture, object_motion_texture.GetAddressOf());
+  if (FAILED(result)) return fail("Opening the object motion texture", result);
 
   const auto texture_desc = input_texture->GetDesc();
   const auto width = static_cast<uint32_t>(texture_desc.Width);
@@ -221,6 +228,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                                     get_cpu_descriptor(DESCRIPTOR_INDEX_DLSS_INPUT_UAV));
   device->CreateShaderResourceView(dlss_output_texture.Get(), nullptr,
                                    get_cpu_descriptor(DESCRIPTOR_INDEX_DLSS_OUTPUT_SRV));
+  device->CreateShaderResourceView(object_motion_texture.Get(), nullptr,
+                                   get_cpu_descriptor(DESCRIPTOR_INDEX_OBJECT_MOTION_SRV));
 
   const D3D12_DESCRIPTOR_RANGE srv_range = {
       .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -571,6 +580,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
       }
       Matrix reproj = IDENTITY;
       if (!is_reset) {
+        constants.use_object_motion = ((frame.flags & ffxi_helper::FRAME_FLAG_HAS_OBJECT_MOTION) != 0u ? 1u : 0u);
         // Joining the views first cancels large world coordinates.
         const Matrix view_to_previous_view = multiply(previous_camera->view, camera.view_inverse);
         reproj = multiply(previous_camera->projection, multiply(view_to_previous_view, invert(camera.projection)));
@@ -605,14 +615,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     } else {
       bind_compute_state(constants);
       if (mode == ffxi_helper::HelperMode::DLAA) {
-        std::array<D3D12_RESOURCE_BARRIER, 3u> input_barriers = {
+        std::array<D3D12_RESOURCE_BARRIER, 4u> input_barriers = {
             make_transition(motion_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             make_transition(dlss_input_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            make_transition(object_motion_texture, D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             make_transition(input_texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
         };
         list->ResourceBarrier(static_cast<UINT>(input_barriers.size()), input_barriers.data());
+        list->SetComputeRootDescriptorTable(3u, get_gpu_descriptor(DESCRIPTOR_INDEX_OBJECT_MOTION_SRV));
         dispatch(motion_vectors_pipeline, DESCRIPTOR_INDEX_DEPTH_SRV, DESCRIPTOR_INDEX_MOTION_UAV);
         dispatch(srgb_decode_pipeline, DESCRIPTOR_INDEX_INPUT_SRV, DESCRIPTOR_INDEX_DLSS_INPUT_UAV);
         for (auto& barrier : input_barriers) {
@@ -650,12 +663,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         const std::array<D3D12_RESOURCE_BARRIER, 2u> end_barriers = {dlss_output_barrier, input_barriers.back()};
         list->ResourceBarrier(static_cast<UINT>(end_barriers.size()), end_barriers.data());
       } else if (mode == ffxi_helper::HelperMode::DEBUG_MOTION) {
-        auto motion_barrier = make_transition(motion_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        list->ResourceBarrier(1u, &motion_barrier);
+        std::array<D3D12_RESOURCE_BARRIER, 2u> motion_barriers = {
+            make_transition(motion_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            make_transition(object_motion_texture, D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        };
+        list->ResourceBarrier(static_cast<UINT>(motion_barriers.size()), motion_barriers.data());
+        list->SetComputeRootDescriptorTable(3u, get_gpu_descriptor(DESCRIPTOR_INDEX_OBJECT_MOTION_SRV));
         dispatch(motion_vectors_pipeline, DESCRIPTOR_INDEX_DEPTH_SRV, DESCRIPTOR_INDEX_MOTION_UAV);
-        std::swap(motion_barrier.Transition.StateBefore, motion_barrier.Transition.StateAfter);
-        list->ResourceBarrier(1u, &motion_barrier);
+        for (auto& barrier : motion_barriers) {
+          std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        }
+        list->ResourceBarrier(static_cast<UINT>(motion_barriers.size()), motion_barriers.data());
         dispatch(debug_motion_pipeline, DESCRIPTOR_INDEX_MOTION_SRV, DESCRIPTOR_INDEX_OUTPUT_UAV);
       } else {
         dispatch(debug_depth_pipeline, DESCRIPTOR_INDEX_DEPTH_SRV, DESCRIPTOR_INDEX_OUTPUT_UAV);

@@ -404,6 +404,9 @@ static bool PrepareFrame(ID3D12Device* device, uint32_t width, uint32_t height) 
     result = share_with_helper(session->depth_texture.Get(), &init.depth_texture);
   }
   if (SUCCEEDED(result)) {
+    result = share_with_helper(session->motion_texture.Get(), &init.motion_texture);
+  }
+  if (SUCCEEDED(result)) {
     result = share_with_helper(session->input_fence.Get(), &init.input_fence);
   }
   if (SUCCEEDED(result)) {

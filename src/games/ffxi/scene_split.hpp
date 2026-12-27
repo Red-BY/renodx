@@ -1409,6 +1409,15 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   }
   // The split is certain from here on. The rest of this frame has no jitter.
   split_state.jitter = {};
+  // Recording ends at the first split of a frame. The motion target and the records do not belong to a later split.
+  auto* motion = resources.object_motion;
+  if (split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::RECORDING) {
+    if (use_helper && motion->draw_count != 0u) {
+      frame.flags |= ffxi_helper::FRAME_FLAG_HAS_OBJECT_MOTION;
+    }
+  } else if (motion != nullptr) {
+    motion->current.clear();
+  }
   // The split list gets the game's own state back below. Other lists can still have the motion state.
   const bool has_other_motion_list = std::ranges::any_of(split_state.lists, [&list](const auto& entry) {
     const auto& other = entry.second;

@@ -15,6 +15,7 @@ cbuffer Constants : register(b0) {
   row_major float4x4 reproj;
   float2 size;
   float2 jitter;
+  uint use_object_motion;
 };
 
 // A viewport that moved left or up leaves the last column or row undrawn. Their pixels use the closest drawn one.
@@ -25,14 +26,23 @@ uint2 GetDrawnPixel(uint2 pixel) {
 
 constexpr char MOTION_VECTORS_CS[] = R"(
 Texture2D<float> depth_texture : register(t0);
+Texture2D<float4> object_motion_texture : register(t1);
 RWTexture2D<float2> motion_texture : register(u0);
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+  const int3 drawn_pixel = int3(GetDrawnPixel(id.xy), 0);
+  const float depth = depth_texture.Load(drawn_pixel);
+  const float4 object_motion = object_motion_texture.Load(drawn_pixel);
+  // z is 1 - depth of the surface that wrote the motion. A later surface in front of it has only camera motion.
+  if (use_object_motion != 0u && all(isfinite(object_motion)) && object_motion.z > 0.f
+      && abs((1.f - depth) - object_motion.z) <= 0.01f * object_motion.z) {
+    motion_texture[id.xy] = object_motion.xy;
+    return;
+  }
   const float2 current_pixel = float2(id.xy) + 0.5f - jitter;
   const float2 current_uv = current_pixel / size;
-  const float4 current_clip = float4(2.f * current_uv.x - 1.f, 1.f - 2.f * current_uv.y,
-                                     depth_texture.Load(int3(GetDrawnPixel(id.xy), 0)), 1.f);
+  const float4 current_clip = float4(2.f * current_uv.x - 1.f, 1.f - 2.f * current_uv.y, depth, 1.f);
   const float4 previous_clip = mul(reproj, current_clip);
   float2 motion;
   if (previous_clip.w <= 1e-6f) {

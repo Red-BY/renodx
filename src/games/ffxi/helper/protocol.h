@@ -12,7 +12,7 @@
 // then one FrameMessage per frame. Closing the pipe asks the helper to exit.
 namespace ffxi_helper {
 
-constexpr uint32_t PROTOCOL_VERSION = 2u;
+constexpr uint32_t PROTOCOL_VERSION = 3u;
 constexpr wchar_t EXECUTABLE_NAME[] = L"renodx-ffxi-helper.exe";
 constexpr wchar_t LOG_NAME[] = L"renodx-ffxi-helper.log";
 
@@ -33,6 +33,7 @@ enum FrameFlags : uint32_t {
   FRAME_FLAG_HAS_CAMERA = 1u << 0u,
   FRAME_FLAG_HAS_DEPTH = 1u << 1u,
   FRAME_FLAG_RESET_HISTORY = 1u << 2u,
+  FRAME_FLAG_HAS_OBJECT_MOTION = 1u << 3u,
 };
 
 struct InitMessage {
@@ -44,11 +45,12 @@ struct InitMessage {
   uint64_t input_texture;
   uint64_t output_texture;
   uint64_t depth_texture;
+  uint64_t motion_texture;
   uint64_t input_fence;
   uint64_t output_fence;
 };
 
-static_assert(sizeof(InitMessage) == 56u);
+static_assert(sizeof(InitMessage) == 64u);
 static_assert(offsetof(InitMessage, version) == 0u);
 static_assert(offsetof(InitMessage, adapter_luid_low) == 4u);
 static_assert(offsetof(InitMessage, adapter_luid_high) == 8u);
@@ -56,8 +58,9 @@ static_assert(offsetof(InitMessage, padding) == 12u);
 static_assert(offsetof(InitMessage, input_texture) == 16u);
 static_assert(offsetof(InitMessage, output_texture) == 24u);
 static_assert(offsetof(InitMessage, depth_texture) == 32u);
-static_assert(offsetof(InitMessage, input_fence) == 40u);
-static_assert(offsetof(InitMessage, output_fence) == 48u);
+static_assert(offsetof(InitMessage, motion_texture) == 40u);
+static_assert(offsetof(InitMessage, input_fence) == 48u);
+static_assert(offsetof(InitMessage, output_fence) == 56u);
 
 struct FrameMessage {
   uint64_t frame_value;

@@ -32,7 +32,7 @@ namespace ffxi_motion {
 
 constexpr uint32_t PREVIOUS_POSITION_SLOT = 30u;
 constexpr uint32_t MOTION_MATRIX_SLOT = 31u;
-constexpr uint32_t MAX_MOTION_DRAWS = 1024u;
+constexpr uint32_t MAX_MOTION_DRAWS = 4096u;
 constexpr uint32_t MATRIX_RING_SEGMENTS = 4u;
 // The current and the previous matrix.
 constexpr uint32_t DRAW_CONSTANTS_SIZE = 128u;
