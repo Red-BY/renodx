@@ -44,6 +44,9 @@ constexpr uint32_t NO_RECORD = UINT32_MAX;
 constexpr uint64_t VERTEX_COPY_SIZE = 8u * 1024u * 1024u;
 constexpr uint64_t VERTEX_COPY_ALIGNMENT = 16u;
 constexpr uint64_t INDEX_READ_SIZE = 512u * 1024u;
+// Copied for draws whose vertex count is not known, so that they have motion too. In the busiest recording, a slice is
+// at most 48 KB, with stride 12.
+constexpr uint32_t ASSUMED_VERTEX_COUNT = 4096u;
 // For each index buffer.
 constexpr size_t MAX_VERTEX_COUNTS = 65536u;
 
@@ -79,7 +82,7 @@ struct DrawRecord {
   // Where the game had the vertices. Used only until they are copied. Null when they are not copied.
   ID3D12Resource* vertex_buffer = nullptr;
   uint64_t vertex_offset = 0u;
-  uint32_t vertex_count = 0u;  // 0 when unknown.
+  uint32_t vertex_count = 0u;  // ASSUMED_VERTEX_COUNT when unknown.
   // The addon's own copy of the vertices. The address is 0 when there is no complete copy.
   D3D12_VERTEX_BUFFER_VIEW vertex_copy = {};
   // The next draw of the frame with the same key.
@@ -198,7 +201,7 @@ struct MotionTimingWindow {
   // Draws whose vertices did not fit in the copy.
   uint32_t clipped = 0u;
   uint64_t copied_size = 0u;
-  // Draws whose vertex count is not known yet.
+  // Draws whose vertex count is not known, so that ASSUMED_VERTEX_COUNT is copied.
   uint32_t uncounted = 0u;
   // Index ranges that were read, and counts that were discarded because the game changed or destroyed the buffer.
   uint32_t counted = 0u;

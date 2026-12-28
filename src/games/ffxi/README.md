@@ -52,7 +52,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 - **Prism and in-world text**: Prism compresses highlights earlier than `RenoDRT` Neutwo, so damage numbers and name plates end up further below UI Brightness.
 - **Prism Output Gamut**: With `Display P3` or `BT2020`, colors outside BT.709 are stored as negative values. While **Text Glow Fix** is on, the `MAX` blend clips them to BT.709 inside text areas, so very saturated colors can look slightly different there.
 - **Names behind scenery in DLAA**: Names are drawn without jitter but are tested against the jittered scene depth. Names partly behind scenery can shimmer slightly at the edge that hides them.
-- **Object motion for one frame**: A character has only camera motion in its first few frames. When the number of identical models changes, some of them can have wrong motion for one frame.
+- **Object motion for one frame**: A character has only camera motion in its first frame, and sometimes for one more frame when the game changes its index buffer. When the number of identical models changes, some of them can have wrong motion for one frame.
 - **Draws after scene text in DLAA**: Anything drawn into the Scene Buffer after the first name plate or damage number is not anti-aliased. `ReShade.log` has one `misses DLAA` line for each different shader pair if this happens. Effect particles (`0x0705E76E` with `0xA468F74B`) are known to do this in combat.
 
 ## Prism
@@ -174,7 +174,7 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 
 - `Motion vectors for vertex shader ... with pixel shader ...`: a shader pair that writes motion vectors, once per pipeline.
 - `No motion vectors for vertex shader ... with pixel shader ...`: a pair that keeps the game's own shaders, with the reason.
-- `draws=... matched=... patched=... cpu_avg=... cpu_max=... clipped=... copied_avg=... uncounted=... counted=... dropped=...`: totals since the last such line, after every 120 splits. `draws` can have their own motion, `matched` were also found in the frame before, and `patched` wrote motion vectors. `clipped` have only camera motion in the next frame, because their vertices did not fit in the copy. `uncounted` have only camera motion, because their vertex count is not known yet. `counted` are the index ranges that were read, and `dropped` are the counts discarded because the game changed or destroyed the index buffer. The CPU times and the copied vertices are per frame.
+- `draws=... matched=... patched=... cpu_avg=... cpu_max=... clipped=... copied_avg=... uncounted=... counted=... dropped=...`: totals since the last such line, after every 120 splits. `draws` can have their own motion, `matched` were also found in the frame before, and `patched` wrote motion vectors. `clipped` have only camera motion in the next frame, because their vertices did not fit in the copy. `uncounted` have no known vertex count, so 4096 vertices are copied for each of them. They still have their own motion, but it would be wrong for a model that uses more vertices. `counted` are the index ranges that were read, and `dropped` are the counts discarded because the game changed or destroyed the index buffer. The CPU times and the copied vertices are per frame.
 
 The addon reads the view and projection matrices from the first scene draw that has a complete camera, and copies the scene depth buffer to a texture shared with the helper. A frame without a camera or without depth is shown unchanged. This is expected on the first frames.
 
@@ -199,4 +199,4 @@ The addon reads the view and projection matrices from the first scene draw that 
 19. In `Motion Debug` with the setting on, run with your own character and follow it with the camera. Confirm it is close to dark gray and the ground has color.
 20. In `DLAA`, watch walking and fighting characters with the setting off and on. Confirm they smear less with it on, do not flicker, and that scenery looks the same.
 21. With the setting on, repeat step 10 and end the helper as in step 11. Confirm no wrong motion or old picture stays.
-22. Confirm the `ffxi_motion` lines have `patched` above 0, `matched` close to `draws` while standing in town, `clipped=0`, and `uncounted` near 0 while standing still. Note `cpu_avg`, `copied_avg`, and `gpu_gap_avg` with the setting off and on.
+22. Confirm the `ffxi_motion` lines have `patched` above 0, `matched` close to `draws` while standing in town, and `clipped=0`, also while `uncounted` is above 0. Note `cpu_avg`, `copied_avg`, and `gpu_gap_avg` with the setting off and on.

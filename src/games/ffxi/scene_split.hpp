@@ -1014,45 +1014,45 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
           motion.index_requests.push_back({.buffer = list.index_buffer.handle, .range = index_range});
         }
       }
-    } else {
-      auto& copies = motion.pending_copies;
-      ffxi_motion::VertexInterval interval = {
-          .buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(list.vertex_buffer.handle)),
-          .begin = record.vertex_offset,
-          .end = std::min(record.vertex_offset + (uint64_t{record.vertex_count} * list.vertex_stride),
-                          vertex_buffer_size),
-      };
-      // The run of intervals that overlap or touch the new one. Their ends are sorted like their begins.
-      const auto first_joined = std::ranges::lower_bound(
-          copies, std::tuple(interval.buffer, interval.begin), {}, [](const ffxi_motion::VertexInterval& candidate) {
-            return std::tuple(candidate.buffer, candidate.end);
-          });
-      auto last_joined = first_joined;
-      uint64_t pending_size = motion.pending_size;
-      for (; last_joined != copies.end() && last_joined->buffer == interval.buffer
-             && last_joined->begin <= interval.end;
-           ++last_joined) {
-        pending_size -= ffxi_motion::AlignCopySize(last_joined->end - last_joined->begin);
-        interval.begin = std::min(interval.begin, last_joined->begin);
-        interval.end = std::max(interval.end, last_joined->end);
+      record.vertex_count = ffxi_motion::ASSUMED_VERTEX_COUNT;
+    }
+    auto& copies = motion.pending_copies;
+    ffxi_motion::VertexInterval interval = {
+        .buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(list.vertex_buffer.handle)),
+        .begin = record.vertex_offset,
+        .end = std::min(record.vertex_offset + (uint64_t{record.vertex_count} * list.vertex_stride),
+                        vertex_buffer_size),
+    };
+    // The run of intervals that overlap or touch the new one. Their ends are sorted like their begins.
+    const auto first_joined = std::ranges::lower_bound(
+        copies, std::tuple(interval.buffer, interval.begin), {}, [](const ffxi_motion::VertexInterval& candidate) {
+          return std::tuple(candidate.buffer, candidate.end);
+        });
+    auto last_joined = first_joined;
+    uint64_t pending_size = motion.pending_size;
+    for (; last_joined != copies.end() && last_joined->buffer == interval.buffer
+           && last_joined->begin <= interval.end;
+         ++last_joined) {
+      pending_size -= ffxi_motion::AlignCopySize(last_joined->end - last_joined->begin);
+      interval.begin = std::min(interval.begin, last_joined->begin);
+      interval.end = std::max(interval.end, last_joined->end);
+    }
+    pending_size += ffxi_motion::AlignCopySize(interval.end - interval.begin);
+    if (motion.copied_size + pending_size > ffxi_motion::VERTEX_COPY_SIZE) {
+      ++motion.timing.clipped;
+      if (!std::exchange(motion.has_logged_copy_limit, true)) {
+        renodx::utils::log::w("ffxi_motion: Too many vertices in one frame. Some models only have camera motion.");
       }
-      pending_size += ffxi_motion::AlignCopySize(interval.end - interval.begin);
-      if (motion.copied_size + pending_size > ffxi_motion::VERTEX_COPY_SIZE) {
-        ++motion.timing.clipped;
-        if (!std::exchange(motion.has_logged_copy_limit, true)) {
-          renodx::utils::log::w("ffxi_motion: Too many vertices in one frame. Some models only have camera motion.");
-        }
+    } else {
+      record.vertex_buffer = interval.buffer;
+      motion.pending_list = cmd_list;
+      motion.pending_size = pending_size;
+      if (first_joined == last_joined) {
+        copies.insert(first_joined, interval);
       } else {
-        record.vertex_buffer = interval.buffer;
-        motion.pending_list = cmd_list;
-        motion.pending_size = pending_size;
-        if (first_joined == last_joined) {
-          copies.insert(first_joined, interval);
-        } else {
-          // Moves nothing when only one interval is joined, as for most draws.
-          *first_joined = interval;
-          copies.erase(first_joined + 1, last_joined);
-        }
+        // Moves nothing when only one interval is joined, as for most draws.
+        *first_joined = interval;
+        copies.erase(first_joined + 1, last_joined);
       }
     }
     // Also without a copy, or later draws of the same key pair with the wrong one.
@@ -1074,7 +1074,7 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
     const auto& previous_record = motion.previous.records[sequence.next_previous_record];
     sequence.next_previous_record = previous_record.next_record;
     // A smaller previous slice does not have all vertices, and missing ones read as 0.
-    if (record.vertex_count == 0u || previous_record.vertex_copy.BufferLocation == 0u
+    if (previous_record.vertex_copy.BufferLocation == 0u
         || previous_record.vertex_count < record.vertex_count) {
       return false;
     }
