@@ -32,6 +32,7 @@
 #include "../../mods/swapchain.hpp"
 #include "../../utils/bitwise.hpp"
 #include "../../utils/command_action.hpp"
+#include "../../utils/constants.hpp"
 #include "../../utils/data.hpp"
 #include "../../utils/descriptor.hpp"
 #include "../../utils/hash.hpp"
@@ -93,13 +94,29 @@ struct InterfaceCompositePipelines {
   reshade::api::device* device = nullptr;
   std::array<reshade::api::pipeline, 2u> pipelines = {};  // MIN, then MAX. 0 when creation failed.
 };
+// Stands in for the display buffer while the game draws the interface straight onto it.
+struct DisplayCopy {
+  reshade::api::resource display = {0u};
+  reshade::api::resource_view display_rtv = {0u};
+  reshade::api::resource_view display_srv = {0u};
+  InterfaceBuffer buffer;
+};
+struct DisplayCopyPipelines {
+  reshade::api::device* device = nullptr;
+  reshade::api::pipeline fill = {0u};
+  std::array<reshade::api::pipeline, 2u> composite = {};  // MIN, then MAX.
+  reshade::api::sampler sampler = {0u};
+};
 std::mutex interface_mutex;
 // By the handle of the game's UI buffer.
 std::unordered_map<uint64_t, InterfaceBuffer> interface_buffers;
 // By the handle of the game's pipeline.
 std::unordered_map<uint64_t, InterfaceCompositePipelines> interface_composite_pipelines;
+std::unordered_map<uint64_t, DisplayCopy> display_copies;                   // By the display buffer.
+std::unordered_map<uint64_t, DisplayCopyPipelines> display_copy_pipelines;  // By the pipeline layout.
 // Set for the session when a blend or composite pipeline cannot work with headroom.
 std::atomic<bool> is_ui_headroom_blocked = false;
+std::atomic<bool> is_display_copy_blocked = false;  // For the session, after a failed composite.
 // Counts down after an unsupported draw writes the redirected UI buffer.
 std::atomic<uint32_t> ui_headroom_pause_frames = 0u;
 std::atomic<bool> has_logged_unsupported_interface_draw = false;
@@ -118,6 +135,12 @@ void DestroyInterfaceBuffer(const InterfaceBuffer& buffer) {
   if (buffer.resource.handle != 0u) buffer.device->destroy_resource(buffer.resource);
 }
 
+void DestroyDisplayCopy(const DisplayCopy& copy) {
+  if (copy.display_rtv.handle != 0u) copy.buffer.device->destroy_resource_view(copy.display_rtv);
+  if (copy.display_srv.handle != 0u) copy.buffer.device->destroy_resource_view(copy.display_srv);
+  DestroyInterfaceBuffer(copy.buffer);
+}
+
 // Interface state of one command list, so a layer draw needs no lock and no resource lookup.
 struct __declspec(uuid("5f0c1a52-3b7e-4d1c-9a86-0e7c2d94b8f1")) InterfaceListState {
   reshade::api::resource target = {0u};        // The game's only render target, or 0.
@@ -125,6 +148,14 @@ struct __declspec(uuid("5f0c1a52-3b7e-4d1c-9a86-0e7c2d94b8f1")) InterfaceListSta
   bool is_redirected = false;                  // The addon's buffer is bound in its place.
   bool is_scaled = false;                      // That buffer holds RGB divided by UI_HEADROOM.
   bool needs_scene_copy = false;               // Slice 0 holds the scene copy and has not been copied to slice 1 yet.
+  bool has_copy_failed = false;                // Not tried again until the next bind.
+  std::optional<DisplayCopy> display_copy;     // Open from the first layer to the next other draw.
+  // The game's state, to restore after the addon's own draws.
+  bool has_viewport = false;
+  reshade::api::viewport viewport = {};
+  bool has_scissor_rect = false;
+  reshade::api::rect scissor_rect = {};
+  reshade::api::primitive_topology topology = reshade::api::primitive_topology::undefined;
 };
 
 void CopySceneSlice(reshade::api::command_list* cmd_list, InterfaceListState* list) {
@@ -163,26 +194,30 @@ void CopySceneSlice(reshade::api::command_list* cmd_list, InterfaceListState* li
 
 // Gives the addon's buffer the size of the game's. The only place that sets the size.
 bool CreateInterfaceBuffer(reshade::api::device* device, reshade::api::resource game_resource,
-                           InterfaceBuffer* buffer) {
+                           uint16_t slice_count, InterfaceBuffer* buffer) {
   constexpr auto FORMAT = reshade::api::format::r16g16b16a16_unorm;
   const auto game_desc = device->get_resource_desc(game_resource);
   const reshade::api::resource_desc desc(
-      game_desc.texture.width, game_desc.texture.height, 2u, 1u, FORMAT, 1u, reshade::api::memory_heap::gpu_only,
+      game_desc.texture.width, game_desc.texture.height, slice_count, 1u, FORMAT, 1u,
+      reshade::api::memory_heap::gpu_only,
       reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource
           | reshade::api::resource_usage::copy_source | reshade::api::resource_usage::copy_dest);
-  const reshade::api::resource_view_desc rtv_desc(
-      reshade::api::resource_view_type::texture_2d_array, FORMAT, 0u, 1u, 0u, 1u);
+  const reshade::api::resource_view_desc rtv_desc =
+      (slice_count > 1u)
+          ? reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d_array, FORMAT, 0u, 1u, 0u, 1u)
+          : reshade::api::resource_view_desc(FORMAT);
   const reshade::api::resource_view_desc srv_desc(FORMAT);
   const reshade::api::resource_view_desc array_srv_desc(
-      reshade::api::resource_view_type::texture_2d_array, FORMAT, 0u, 1u, 0u, 2u);
+      reshade::api::resource_view_type::texture_2d_array, FORMAT, 0u, 1u, 0u, slice_count);
   buffer->device = device;
   if (device->create_resource(desc, nullptr, reshade::api::resource_usage::render_target, &buffer->resource)
       && device->create_resource_view(buffer->resource, reshade::api::resource_usage::render_target, rtv_desc,
                                       &buffer->rtv)
       && device->create_resource_view(buffer->resource, reshade::api::resource_usage::shader_resource, srv_desc,
                                       &buffer->srv)
-      && device->create_resource_view(buffer->resource, reshade::api::resource_usage::shader_resource, array_srv_desc,
-                                      &buffer->array_srv)) {
+      && (slice_count < 2u
+          || device->create_resource_view(buffer->resource, reshade::api::resource_usage::shader_resource,
+                                          array_srv_desc, &buffer->array_srv))) {
     return true;
   }
   DestroyInterfaceBuffer(*buffer);
@@ -316,8 +351,262 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   return true;
 }
 
+struct TextureSlot {
+  uint32_t parameter = 0u;
+  uint32_t binding = 0u;
+  reshade::api::descriptor_table table = {0u};
+};
+
+// Finds the descriptor of t0 in the game's tables.
+std::optional<TextureSlot> FindTextureSlot(const renodx::utils::state::BoundDescriptorTables& tables) {
+  std::optional<TextureSlot> slot;
+  renodx::utils::pipeline_layout::GetPipelineLayoutData(tables.layout, [&](const auto* layout_data) {
+    for (const auto& [parameter, table] : tables.tables.entries()) {
+      if (parameter >= layout_data->params.size() || table.handle == 0u) continue;
+      const auto& param = layout_data->params[parameter];
+      if (param.type != reshade::api::pipeline_layout_param_type::descriptor_table) continue;
+      for (const auto& range : std::span(param.descriptor_table.ranges, param.descriptor_table.count)) {
+        if (range.type != reshade::api::descriptor_type::shader_resource_view
+            || !renodx::utils::bitwise::HasAnyFlag(range.visibility, reshade::api::shader_stage::pixel)
+            || range.dx_register_space != 0u || range.dx_register_index != 0u) {
+          continue;
+        }
+        slot = {.parameter = static_cast<uint32_t>(parameter), .binding = range.binding, .table = table};
+      }
+    }
+  });
+  return slot;
+}
+
+// Fills the addon's buffer from the display, or composites it back. Restores the game's state except the render target.
+// Returns false before any change when the list has no usable state.
+bool DrawDisplayCopy(reshade::api::command_list* cmd_list, const InterfaceListState& list, const DisplayCopy& copy,
+                     bool is_fill) {
+  auto* device = cmd_list->get_device();
+  const auto tables = renodx::utils::state::CopyBoundDescriptorTables(
+      cmd_list, renodx::utils::state::PipelineBindPoint::GRAPHICS);
+  if (!tables.has_value() || !tables->known) return false;
+  const auto slot = FindTextureSlot(*tables);
+  const auto* layout_data = renodx::utils::pipeline_layout::GetPipelineLayoutData(tables->layout);
+  const auto game_pipeline = renodx::utils::state::GetBoundShaderPipeline(
+      cmd_list, reshade::api::pipeline_stage::pixel_shader);
+  // Another layout would drop every root argument of the game.
+  if (!slot.has_value() || layout_data == nullptr || layout_data->injection_index < 0
+      || layout_data->injection_layout.handle != tables->layout.handle || game_pipeline.handle == 0u
+      || !list.has_viewport || !list.has_scissor_rect
+      || list.topology == reshade::api::primitive_topology::undefined) {
+    return false;
+  }
+
+  struct DescriptorTablePush {
+    uint32_t parameter = 0u;
+    uint32_t binding = 0u;
+    reshade::api::descriptor_type type = reshade::api::descriptor_type::sampler;
+  };
+  std::vector<DescriptorTablePush> other_tables;
+  for (const auto& [parameter, table] : tables->tables.entries()) {
+    if (table.handle == 0u || parameter == slot->parameter) continue;
+    if (parameter >= layout_data->params.size()) return false;
+    const auto& param = layout_data->params[parameter];
+    if (param.type != reshade::api::pipeline_layout_param_type::descriptor_table
+        || param.descriptor_table.count == 0u || param.descriptor_table.ranges == nullptr) {
+      return false;
+    }
+    const auto& range = param.descriptor_table.ranges[0];
+    if (range.type == reshade::api::descriptor_type::shader_resource_view
+        || range.type == reshade::api::descriptor_type::texture_shader_resource_view) {
+      other_tables.push_back({.parameter = static_cast<uint32_t>(parameter),
+                              .binding = range.binding,
+                              .type = reshade::api::descriptor_type::texture_shader_resource_view});
+    } else if (range.type == reshade::api::descriptor_type::sampler) {
+      other_tables.push_back({.parameter = static_cast<uint32_t>(parameter),
+                              .binding = range.binding,
+                              .type = reshade::api::descriptor_type::sampler});
+    } else {
+      return false;
+    }
+  }
+
+  DisplayCopyPipelines pipelines;
+  {
+    const std::scoped_lock lock(interface_mutex);
+    const auto [entry, is_new] = display_copy_pipelines.try_emplace(tables->layout.handle);
+    if (is_new) {
+      entry->second.device = device;
+      const auto create = [&](std::span<const uint8_t> pixel_shader, reshade::api::format format,
+                              std::optional<reshade::api::blend_op> color_op) {
+        renodx::utils::pipeline::PipelineSubobjects options = {
+            .vertex_shader = __swap_chain_proxy_vertex_shader_dx12,
+            .pixel_shader = pixel_shader,
+        };
+        options.render_target_formats = {format};
+        if (color_op.has_value()) {
+          auto& blend = options.blend_states[0];
+          blend.blend_enable[0] = true;
+          blend.source_color_blend_factor[0] = reshade::api::blend_factor::one;
+          blend.dest_color_blend_factor[0] = reshade::api::blend_factor::one;
+          blend.color_blend_op[0] = *color_op;
+          // Alpha is replaced.
+          blend.source_alpha_blend_factor[0] = reshade::api::blend_factor::one;
+          blend.dest_alpha_blend_factor[0] = reshade::api::blend_factor::zero;
+          blend.alpha_blend_op[0] = reshade::api::blend_op::add;
+        }
+        return renodx::utils::pipeline::CreateRenderPipeline(device, tables->layout, options);
+      };
+      entry->second.fill = create(__interface_fill, reshade::api::format::r16g16b16a16_unorm, std::nullopt);
+      entry->second.composite = {
+          create(__interface_display_min, reshade::api::format::r16g16b16a16_float, reshade::api::blend_op::min),
+          create(__interface_display_max, reshade::api::format::r16g16b16a16_float, reshade::api::blend_op::max),
+      };
+      device->create_sampler(
+          reshade::api::sampler_desc{.filter = reshade::api::filter_mode::min_mag_linear_mip_point},
+          &entry->second.sampler);
+    }
+    pipelines = entry->second;
+  }
+  if (pipelines.fill.handle == 0u || pipelines.composite[0].handle == 0u || pipelines.composite[1].handle == 0u
+      || pipelines.sampler.handle == 0u) {
+    return false;
+  }
+
+  const auto source = is_fill ? copy.display : copy.buffer.resource;
+  const auto& source_view = is_fill ? copy.display_srv : copy.buffer.srv;
+  const auto& target_view = is_fill ? copy.buffer.rtv : copy.display_rtv;
+  cmd_list->barrier(source, reshade::api::resource_usage::render_target,
+                    reshade::api::resource_usage::shader_resource_pixel);
+  cmd_list->bind_render_targets_and_depth_stencil(1u, &target_view, {0u});
+
+  shader_injection.custom_is_scene_blit = copy.buffer.is_scaled ? SCENE_BLIT_MODE_UI_SCALED : SCENE_BLIT_MODE_NONE;
+  renodx::utils::constants::PushShaderInjections(
+      cmd_list, tables->layout, static_cast<uint32_t>(layout_data->injection_index), false,
+      {reinterpret_cast<float*>(&shader_injection), sizeof(shader_injection) / sizeof(float)},
+      layout_data->injection_constant_buffer_offset);
+  // Uses ReShade's own descriptor heaps. The game's table belongs to a game draw and must not change.
+  cmd_list->push_descriptors(reshade::api::shader_stage::all_graphics, tables->layout, slot->parameter,
+                             {.binding = slot->binding,
+                              .count = 1u,
+                              .type = reshade::api::descriptor_type::texture_shader_resource_view,
+                              .descriptors = &source_view});
+  // Keep every other bound table in ReShade's current heaps too, so no table points into the game's heap.
+  for (const auto& table_push : other_tables) {
+    const void* descriptor = (table_push.type == reshade::api::descriptor_type::sampler)
+                                 ? static_cast<const void*>(&pipelines.sampler)
+                                 : static_cast<const void*>(&source_view);
+    cmd_list->push_descriptors(reshade::api::shader_stage::all_graphics, tables->layout, table_push.parameter,
+                               {.binding = table_push.binding,
+                                .count = 1u,
+                                .type = table_push.type,
+                                .descriptors = descriptor});
+  }
+
+  const auto desc = device->get_resource_desc(copy.display);
+  const reshade::api::viewport viewport = {
+      .width = static_cast<float>(desc.texture.width),
+      .height = static_cast<float>(desc.texture.height),
+      .max_depth = 1.f,
+  };
+  const reshade::api::rect scissor_rect = {
+      .right = static_cast<int32_t>(desc.texture.width),
+      .bottom = static_cast<int32_t>(desc.texture.height),
+  };
+  const auto set_topology = [&](reshade::api::primitive_topology topology) {
+    const auto state = reshade::api::dynamic_state::primitive_topology;
+    const auto value = static_cast<uint32_t>(topology);
+    cmd_list->bind_pipeline_states(1u, &state, &value);
+  };
+  // ReShade's bind_pipeline would also change the blend factor.
+  auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
+  const auto set_pipeline = [&](reshade::api::pipeline pipeline) {
+    native_list->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(static_cast<uintptr_t>(pipeline.handle)));
+  };
+
+  cmd_list->bind_viewports(0u, 1u, &viewport);
+  cmd_list->bind_scissor_rects(0u, 1u, &scissor_rect);
+  set_topology(reshade::api::primitive_topology::triangle_list);
+  if (is_fill) {
+    set_pipeline(pipelines.fill);
+    cmd_list->draw(3u, 1u, 0u, 0u);
+  } else {
+    for (const auto& pipeline : pipelines.composite) {
+      set_pipeline(pipeline);
+      cmd_list->draw(3u, 1u, 0u, 0u);
+    }
+  }
+
+  set_pipeline(game_pipeline);
+  set_topology(list.topology);
+  cmd_list->bind_viewports(0u, 1u, &list.viewport);
+  cmd_list->bind_scissor_rects(0u, 1u, &list.scissor_rect);
+  // Also brings back the game's descriptor heaps.
+  for (const auto& [parameter, table] : tables->tables.entries()) {
+    if (table.handle == 0u) continue;
+    cmd_list->bind_descriptor_tables(reshade::api::shader_stage::all_graphics, tables->layout,
+                                     static_cast<uint32_t>(parameter), 1u, &table);
+  }
+  cmd_list->barrier(source, reshade::api::resource_usage::shader_resource_pixel,
+                    reshade::api::resource_usage::render_target);
+  return true;
+}
+
 bool OnInterfaceLayer(reshade::api::command_list* cmd_list) {
-  const auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
+  auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
+  if (list != nullptr && !list->is_redirected && !list->has_copy_failed && list->target.handle != 0u
+      && list->target.handle == display_buffer_handle.load(std::memory_order_relaxed)) {
+    list->has_copy_failed = true;
+    // Without scaling, the copy clips the whole screen at UI white. Only Preset Off guarantees display <= 1.
+    const bool is_scaled = renodx::utils::settings::preset_index != 0;
+    // Without headroom, the copy would clip highlights on the whole screen.
+    if (!is_display_copy_blocked.load(std::memory_order_relaxed)
+        && (!is_scaled
+            || (!is_ui_headroom_blocked.load(std::memory_order_relaxed)
+                && ui_headroom_pause_frames.load(std::memory_order_relaxed) == 0u))
+        && list->has_viewport && list->has_scissor_rect
+        && list->topology != reshade::api::primitive_topology::undefined) {
+      bool is_supported = false;
+      renodx::utils::resource::GetLiveResourceInfo(
+          list->target, [&](const renodx::utils::resource::ResourceInfo& info) {
+            is_supported = info.upgraded && info.desc.texture.samples == 1u
+                           && info.desc.texture.format == reshade::api::format::r16g16b16a16_typeless;
+          });
+      if (is_supported) {
+        auto* device = cmd_list->get_device();
+        DisplayCopy copy;
+        bool has_copy = false;
+        {
+          const std::scoped_lock lock(interface_mutex);
+          const auto [entry, is_new] = display_copies.try_emplace(list->target.handle);
+          auto& known = entry->second;
+          if (is_new) {
+            known.display = list->target;
+            const reshade::api::resource_view_desc view_desc(reshade::api::format::r16g16b16a16_float);
+            if (CreateInterfaceBuffer(device, known.display, 1u, &known.buffer)
+                && (!device->create_resource_view(known.display, reshade::api::resource_usage::render_target, view_desc,
+                                                  &known.display_rtv)
+                    || !device->create_resource_view(known.display, reshade::api::resource_usage::shader_resource,
+                                                     view_desc, &known.display_srv))) {
+              known.buffer.has_failed = true;
+            }
+          }
+          if (!known.buffer.has_failed) {
+            copy = known;
+            has_copy = true;
+          }
+        }
+        if (has_copy) {
+          copy.buffer.is_scaled = is_scaled;
+          if (DrawDisplayCopy(cmd_list, *list, copy, true)) {
+            cmd_list->bind_render_targets_and_depth_stencil(1u, &copy.buffer.rtv,
+                                                            renodx::utils::swapchain::GetDepthStencil(cmd_list));
+            list->display_copy = copy;
+            list->addon_buffer = copy.buffer.resource;
+            list->is_redirected = true;
+            list->is_scaled = is_scaled;
+            list->has_copy_failed = false;
+          }
+        }
+      }
+    }
+  }
   shader_injection.custom_is_scene_blit =
       (list != nullptr && list->is_scaled) ? SCENE_BLIT_MODE_UI_SCALED : SCENE_BLIT_MODE_NONE;
   return true;
@@ -375,7 +664,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
           const auto found = interface_buffers.find(target.handle);
           if (found != interface_buffers.end() && !found->second.has_failed) {
             auto& buffer = found->second;
-            if (buffer.resource.handle == 0u && CreateInterfaceBuffer(device, target, &buffer)) {
+            if (buffer.resource.handle == 0u && CreateInterfaceBuffer(device, target, 2u, &buffer)) {
               // Later binds go through OnBindRenderTargets.
               cmd_list->bind_render_targets_and_depth_stencil(
                   1u, &buffer.rtv, renodx::utils::swapchain::GetDepthStencil(cmd_list));
@@ -1025,8 +1314,17 @@ void OnBindRenderTargets(reshade::api::command_list* cmd_list, uint32_t count, c
   list->addon_buffer = {0u};
   list->is_redirected = false;
   list->is_scaled = false;
+  list->has_copy_failed = false;
   if (count != 1u || rtvs[0].handle == 0u) return;
   list->target = renodx::utils::resource::GetResourceFromView(cmd_list->get_device(), rtvs[0]);
+  if (list->display_copy.has_value() && list->display_copy->display.handle == list->target.handle) {
+    const auto& buffer = list->display_copy->buffer;
+    cmd_list->bind_render_targets_and_depth_stencil(1u, &buffer.rtv, dsv);
+    list->addon_buffer = buffer.resource;
+    list->is_redirected = true;
+    list->is_scaled = buffer.is_scaled;
+    return;
+  }
   const auto buffer = GetInterfaceBuffer(list->target);
   if (!buffer.has_value() || buffer->resource.handle == 0u) return;
   // Keeps the game's viewport and scissor.
@@ -1036,9 +1334,30 @@ void OnBindRenderTargets(reshade::api::command_list* cmd_list, uint32_t count, c
   list->is_scaled = buffer->is_scaled;
 }
 
+// The display buffer must be in the render target state.
+void CloseDisplayCopy(reshade::api::command_list* cmd_list, InterfaceListState* list) {
+  const auto copy = *std::exchange(list->display_copy, std::nullopt);
+  if (!DrawDisplayCopy(cmd_list, *list, copy, false)) {
+    is_display_copy_blocked.store(true, std::memory_order_relaxed);
+    reshade::log::message(reshade::log::level::error, "Failed to draw the interface back to the display buffer.");
+  }
+  const auto& rtvs = renodx::utils::swapchain::GetRenderTargets(cmd_list);
+  const auto dsv = renodx::utils::swapchain::GetDepthStencil(cmd_list);
+  cmd_list->bind_render_targets_and_depth_stencil(static_cast<uint32_t>(rtvs.size()), rtvs.data(), dsv);
+  // ReShade calls raise no events, so redirect again when the game's target is a UI buffer.
+  OnBindRenderTargets(cmd_list, static_cast<uint32_t>(rtvs.size()), rtvs.data(), dsv);
+}
+
 bool OnClearRenderTargetView(reshade::api::command_list* cmd_list, reshade::api::resource_view rtv,
                              const float color[4], uint32_t rect_count, const reshade::api::rect* rects) {
-  const auto buffer = GetInterfaceBuffer(renodx::utils::resource::GetResourceFromView(cmd_list->get_device(), rtv));
+  const auto resource = renodx::utils::resource::GetResourceFromView(cmd_list->get_device(), rtv);
+  std::optional<InterfaceBuffer> buffer;
+  if (const auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
+      list != nullptr && list->display_copy.has_value() && list->display_copy->display.handle == resource.handle) {
+    buffer = list->display_copy->buffer;
+  } else {
+    buffer = GetInterfaceBuffer(resource);
+  }
   if (!buffer.has_value() || buffer->resource.handle == 0u) return false;
   const float divisor = buffer->is_scaled ? UI_HEADROOM : 1.f;
   const float clear_color[4] = {color[0] / divisor, color[1] / divisor, color[2] / divisor, color[3]};
@@ -1046,17 +1365,74 @@ bool OnClearRenderTargetView(reshade::api::command_list* cmd_list, reshade::api:
   return true;
 }
 
+void OnBarrier(reshade::api::command_list* cmd_list, uint32_t count, const reshade::api::resource* resources,
+               const reshade::api::resource_usage* old_states, const reshade::api::resource_usage* new_states) {
+  auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
+  if (list == nullptr || !list->display_copy.has_value()) return;
+  const auto display = list->display_copy->display;
+  for (uint32_t i = 0u; i < count; ++i) {
+    if (resources[i].handle != display.handle || new_states[i] == reshade::api::resource_usage::render_target) continue;
+    // The game's barrier is already recorded.
+    cmd_list->barrier(display, new_states[i], reshade::api::resource_usage::render_target);
+    CloseDisplayCopy(cmd_list, list);
+    cmd_list->barrier(display, reshade::api::resource_usage::render_target, new_states[i]);
+    return;
+  }
+}
+
+void OnCloseCommandList(reshade::api::command_list* cmd_list) {
+  auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
+  if (list != nullptr && list->display_copy.has_value()) CloseDisplayCopy(cmd_list, list);
+}
+
+void OnBindViewports(reshade::api::command_list* cmd_list, uint32_t first, uint32_t count,
+                     const reshade::api::viewport* viewports) {
+  if (first != 0u || count == 0u) return;
+  auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
+  if (list == nullptr) return;
+  list->viewport = viewports[0];
+  list->has_viewport = true;
+}
+
+void OnBindScissorRects(reshade::api::command_list* cmd_list, uint32_t first, uint32_t count,
+                        const reshade::api::rect* rects) {
+  if (first != 0u || count == 0u) return;
+  auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
+  if (list == nullptr) return;
+  list->scissor_rect = rects[0];
+  list->has_scissor_rect = true;
+}
+
+void OnBindPipelineStates(reshade::api::command_list* cmd_list, uint32_t count,
+                          const reshade::api::dynamic_state* states, const uint32_t* values) {
+  auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
+  if (list == nullptr) return;
+  for (uint32_t i = 0u; i < count; ++i) {
+    if (states[i] == reshade::api::dynamic_state::primitive_topology) {
+      list->topology = static_cast<reshade::api::primitive_topology>(values[i]);
+    }
+  }
+}
+
 void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
   InterfaceBuffer buffer;
+  DisplayCopy display_copy;
   {
     const std::scoped_lock lock(interface_mutex);
-    const auto found = interface_buffers.find(resource.handle);
-    if (found == interface_buffers.end() || found->second.device != device) return;
-    buffer = found->second;
-    interface_buffers.erase(found);
+    const auto found_ui = interface_buffers.find(resource.handle);
+    if (found_ui != interface_buffers.end() && found_ui->second.device == device) {
+      buffer = found_ui->second;
+      interface_buffers.erase(found_ui);
+    }
+    const auto found_display = display_copies.find(resource.handle);
+    if (found_display != display_copies.end() && found_display->second.buffer.device == device) {
+      display_copy = found_display->second;
+      display_copies.erase(found_display);
+    }
   }
   // The game's buffer is unused by now, and ours was used only in the same frames.
   DestroyInterfaceBuffer(buffer);
+  DestroyDisplayCopy(display_copy);
 }
 
 void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeline pipeline) {
@@ -1073,9 +1449,27 @@ void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeline pipe
   }
 }
 
+void OnDestroyPipelineLayout(reshade::api::device* device, reshade::api::pipeline_layout layout) {
+  DisplayCopyPipelines copy_pipelines;
+  {
+    const std::scoped_lock lock(interface_mutex);
+    const auto found = display_copy_pipelines.find(layout.handle);
+    if (found == display_copy_pipelines.end() || found->second.device != device) return;
+    copy_pipelines = found->second;
+    display_copy_pipelines.erase(found);
+  }
+  if (copy_pipelines.fill.handle != 0u) device->destroy_pipeline(copy_pipelines.fill);
+  for (const auto& pipeline : copy_pipelines.composite) {
+    if (pipeline.handle != 0u) device->destroy_pipeline(pipeline);
+  }
+  if (copy_pipelines.sampler.handle != 0u) device->destroy_sampler(copy_pipelines.sampler);
+}
+
 void OnDestroyDevice(reshade::api::device* device) {
   std::vector<InterfaceBuffer> buffers;
+  std::vector<DisplayCopy> copies;
   std::vector<reshade::api::pipeline> pipelines;
+  std::vector<reshade::api::sampler> samplers;
   {
     const std::scoped_lock lock(interface_mutex);
     std::erase_if(interface_buffers, [&](const auto& entry) {
@@ -1083,21 +1477,40 @@ void OnDestroyDevice(reshade::api::device* device) {
       buffers.push_back(entry.second);
       return true;
     });
+    std::erase_if(display_copies, [&](const auto& entry) {
+      if (entry.second.buffer.device != device) return false;
+      copies.push_back(entry.second);
+      return true;
+    });
     std::erase_if(interface_composite_pipelines, [&](const auto& entry) {
       if (entry.second.device != device) return false;
       pipelines.insert(pipelines.end(), entry.second.pipelines.begin(), entry.second.pipelines.end());
+      return true;
+    });
+    std::erase_if(display_copy_pipelines, [&](const auto& entry) {
+      if (entry.second.device != device) return false;
+      pipelines.push_back(entry.second.fill);
+      pipelines.insert(pipelines.end(), entry.second.composite.begin(), entry.second.composite.end());
+      samplers.push_back(entry.second.sampler);
       return true;
     });
   }
   for (const auto& buffer : buffers) {
     DestroyInterfaceBuffer(buffer);
   }
+  for (const auto& copy : copies) {
+    DestroyDisplayCopy(copy);
+  }
   for (const auto& pipeline : pipelines) {
     if (pipeline.handle != 0u) device->destroy_pipeline(pipeline);
   }
+  for (const auto& sampler : samplers) {
+    if (sampler.handle != 0u) device->destroy_sampler(sampler);
+  }
 }
 
-// Pauses headroom while an unknown shader writes the redirected UI buffer.
+// Pauses headroom while an unknown shader writes the redirected UI buffer, and closes an open display copy before
+// any other shader draws onto the display.
 constexpr auto ON_INTERFACE_DRAW = []<typename Context>
   requires(std::is_same_v<typename Context::ArgumentType, renodx::utils::command_action::DrawArguments>
            || std::is_same_v<typename Context::ArgumentType, renodx::utils::command_action::DrawIndexedArguments>)
@@ -1109,6 +1522,26 @@ constexpr auto ON_INTERFACE_DRAW = []<typename Context>
   if (list == nullptr || !list->is_redirected) return {};
   const uint32_t pixel_shader_hash = renodx::utils::state::GetCurrentShaderHash(
       cmd_list, reshade::api::pipeline_stage::pixel_shader, &context.bound_state_cache);
+
+  const auto is_supported_interface_fill = [&] {
+    if (pixel_shader_hash != INTERFACE_FILL_PS_HASH) return false;
+    const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
+        cmd_list, reshade::api::pipeline_stage::pixel_shader, &context.bound_state_cache);
+    if (pipeline_info == nullptr) return false;
+    for (const auto& subobject : pipeline_info->details.subobjects) {
+      if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
+      const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
+      return blend_desc == nullptr || !blend_desc->blend_enable[0] || !HasColorBlendFactor(*blend_desc);
+    }
+    return true;
+  };
+
+  if (list->display_copy.has_value() && list->display_copy->display.handle == list->target.handle) {
+    if (pixel_shader_hash == INTERFACE_PS_HASH || is_supported_interface_fill()) return {};
+    CloseDisplayCopy(cmd_list, list);
+    return {};
+  }
+
   if (pixel_shader_hash == SCENE_BLIT_PS_HASH) {
     const auto source = renodx::utils::resource::GetResourceFromView(
         cmd_list->get_device(), renodx::utils::state::GetBoundResourceView(
@@ -1117,24 +1550,8 @@ constexpr auto ON_INTERFACE_DRAW = []<typename Context>
     if (source.handle == scene_buffer_handle.load(std::memory_order_relaxed)) return {};
   }
   CopySceneSlice(cmd_list, list);
-  if (pixel_shader_hash == INTERFACE_PS_HASH) return {};
+  if (pixel_shader_hash == INTERFACE_PS_HASH || is_supported_interface_fill()) return {};
 
-  if (pixel_shader_hash == INTERFACE_FILL_PS_HASH) {
-    const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
-        cmd_list, reshade::api::pipeline_stage::pixel_shader, &context.bound_state_cache);
-    if (pipeline_info != nullptr) {
-      bool is_supported = true;
-      for (const auto& subobject : pipeline_info->details.subobjects) {
-        if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
-        const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
-        if (blend_desc != nullptr && blend_desc->blend_enable[0] && HasColorBlendFactor(*blend_desc)) {
-          is_supported = false;
-        }
-        break;
-      }
-      if (is_supported) return {};
-    }
-  }
   ui_headroom_pause_frames.store(UI_HEADROOM_PAUSE_FRAMES, std::memory_order_relaxed);
   if (list->is_scaled && !has_logged_unsupported_interface_draw.exchange(true, std::memory_order_relaxed)) {
     renodx::utils::log::w(std::format(
@@ -1143,33 +1560,6 @@ constexpr auto ON_INTERFACE_DRAW = []<typename Context>
   }
   return {};
 };
-
-struct TextureSlot {
-  uint32_t parameter = 0u;
-  uint32_t binding = 0u;
-  reshade::api::descriptor_table table = {0u};
-};
-
-// Finds the descriptor of t0 in the game's tables.
-std::optional<TextureSlot> FindTextureSlot(const renodx::utils::state::BoundDescriptorTables& tables) {
-  std::optional<TextureSlot> slot;
-  renodx::utils::pipeline_layout::GetPipelineLayoutData(tables.layout, [&](const auto* layout_data) {
-    for (const auto& [parameter, table] : tables.tables.entries()) {
-      if (parameter >= layout_data->params.size() || table.handle == 0u) continue;
-      const auto& param = layout_data->params[parameter];
-      if (param.type != reshade::api::pipeline_layout_param_type::descriptor_table) continue;
-      for (const auto& range : std::span(param.descriptor_table.ranges, param.descriptor_table.count)) {
-        if (range.type != reshade::api::descriptor_type::shader_resource_view
-            || !renodx::utils::bitwise::HasAnyFlag(range.visibility, reshade::api::shader_stage::pixel)
-            || range.dx_register_space != 0u || range.dx_register_index != 0u) {
-          continue;
-        }
-        slot = {.parameter = static_cast<uint32_t>(parameter), .binding = range.binding, .table = table};
-      }
-    }
-  });
-  return slot;
-}
 
 // Reads the addon's UI buffer instead of the game's. With headroom, two draws replace the game's and give
 // min(interface, max(display, 1)): MIN with the interface, then MAX with the interface clamped to UI white.
@@ -1338,9 +1728,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         // dgVoodoo2 Default3DRenderFormat=argb16161616 allocates 64-bit r16g16b16a16_typeless
         // resources with r16g16b16a16_unorm views. Upgrade full-size display buffers and 3D scene
         // buffers (>= 1024x720) to r16g16b16a16_float so tiny dynamic textures are left untouched.
-        // A UI buffer of this size is upgraded too, so the interface is drawn into the addon's own
-        // UNORM16 buffer instead. Using min_dimensions instead of BACK_BUFFER also handles
-        // dgVoodoo2 creating the display buffer before the final swapchain resize completes.
+        // Large UI buffers and direct interface draws onto the display buffer are redirected to the
+        // addon's own UNORM16 buffer instead. Using min_dimensions instead of BACK_BUFFER also
+        // handles dgVoodoo2 creating the display buffer before the final swapchain resize completes.
         renodx::mods::swapchain::resource_upgrade_infos.push_back({
             .old_format = reshade::api::format::r16g16b16a16_typeless,
             .new_format = reshade::api::format::r16g16b16a16_typeless,
@@ -1373,10 +1763,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         reshade::register_event<reshade::addon_event::init_command_list>(OnInitCommandList);
         reshade::register_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
         reshade::register_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
+        reshade::register_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
         reshade::register_event<reshade::addon_event::clear_render_target_view>(OnClearRenderTargetView);
+        reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
+        reshade::register_event<reshade::addon_event::bind_viewports>(OnBindViewports);
+        reshade::register_event<reshade::addon_event::bind_scissor_rects>(OnBindScissorRects);
+        reshade::register_event<reshade::addon_event::bind_pipeline_states>(OnBindPipelineStates);
         reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
+        reshade::register_event<reshade::addon_event::destroy_pipeline_layout>(OnDestroyPipelineLayout);
         reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
         initialized = true;
       }
@@ -1389,10 +1785,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::init_command_list>(OnInitCommandList);
       reshade::unregister_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
       reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
+      reshade::unregister_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
       reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
       reshade::unregister_event<reshade::addon_event::clear_render_target_view>(OnClearRenderTargetView);
+      reshade::unregister_event<reshade::addon_event::barrier>(OnBarrier);
+      reshade::unregister_event<reshade::addon_event::bind_viewports>(OnBindViewports);
+      reshade::unregister_event<reshade::addon_event::bind_scissor_rects>(OnBindScissorRects);
+      reshade::unregister_event<reshade::addon_event::bind_pipeline_states>(OnBindPipelineStates);
       reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
       reshade::unregister_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
+      reshade::unregister_event<reshade::addon_event::destroy_pipeline_layout>(OnDestroyPipelineLayout);
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_addon(h_module);
       break;
