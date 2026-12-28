@@ -13,7 +13,7 @@ float4 main(
   float4 r1 = r0 * r2;
 
   // Set per draw by the 0x8C5BA69F callback in addon.cpp: 0 = scene draw, 1 = display blit, 2 = SDR draw,
-  // 3 = scene copy behind the interface.
+  // 3 = scene copy behind the interface, 4 = the same, for a UI buffer with headroom.
   const bool is_display_blit = (shader_injection.custom_is_scene_blit > 0.5f)
                                && (shader_injection.custom_is_scene_blit < 1.5f);
   const bool is_sdr_draw = (shader_injection.custom_is_scene_blit >= 1.5f)
@@ -72,8 +72,8 @@ float4 main(
       tonemapped = renodx::draw::ToneMapPass(linear_color);
     }
     float3 encoded = renodx::draw::RenderIntermediatePass(tonemapped);
-    // The UI buffer is normally UNORM.
-    if (is_ui_background) encoded = saturate(encoded);
+    // The UI buffer is UNORM. Without headroom, highlights clip at UI white.
+    if (is_ui_background) encoded = saturate(IsUiScaled() ? (encoded / UI_HEADROOM) : encoded);
     return float4(encoded, saturate(r1.a));
   }
 

@@ -18,6 +18,11 @@ bool IsUnclamped() {
   return RENODX_TONE_MAP_TYPE > 0.f;
 }
 
+// addon.cpp sets this before every draw of each shader that reads it.
+bool IsUiScaled() {
+  return shader_injection.custom_is_scene_blit > 3.5f;
+}
+
 // addon.cpp sets custom_scene_text_mode before every draw of each shader that reads it:
 // 0 = world draw, 1 = scene text, 2 = scene text with MAX blend.
 bool IsSceneText() {
@@ -47,6 +52,15 @@ void AlphaTest(float alpha) {
   if (asuint(cb3[8].z) >= alpha_u8) {
     discard;
   }
+}
+
+// The original 0x41CE20BC, for a UI buffer that holds RGB divided by UI_HEADROOM.
+float4 ComputeInterfaceComposite(float2 uv, float3 specular, bool unclamp) {
+  float4 color = t0[0].Sample(s0[0], uv);
+  color.rgb = ClampColor(color.rgb * UI_HEADROOM, unclamp);
+  color.rgb = ApplySpecular(color.rgb, specular, unclamp);
+  AlphaTest(color.a);
+  return color;
 }
 
 float3 ApplyFog(float3 color, float fog_factor) {
