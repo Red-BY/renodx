@@ -49,6 +49,9 @@ constexpr uint32_t TIMING_LOG_INTERVAL_SPLITS = 120u;
 // dgVoodoo2 vertex shaders of 3D scene draws.
 constexpr uint32_t SCENE_VS_HASH_A = 0x89A3DD61u;
 constexpr uint32_t SCENE_VS_HASH_B = 0x4CE3AA3Bu;
+// In all recordings, their view is the scene camera whenever it has a translation: scenery, characters and grass. Other
+// shaders, such as 0xB1D8C4D3, 0xD4FE0554 and 0x0705E76E, have valid cameras that are not the scene's.
+constexpr std::array CAMERA_VS_HASHES = {SCENE_VS_HASH_A, SCENE_VS_HASH_B, 0x402259D6u, 0xC145B22Au, 0x08CF9157u};
 // Shared by scene text, the final blit and other screen-space draws.
 constexpr uint32_t SCREEN_SPACE_VS_HASH = 0x150A0E4Cu;
 constexpr uint32_t NAME_PLATE_PS_HASH = 0x020AB888u;
@@ -202,6 +205,7 @@ struct TimingWindow {
   uint32_t gpu_gaps = 0u;
   double gpu_gap_total_ms = 0.;
   double gpu_gap_max_ms = 0.;
+  uint32_t frames_without_camera = 0u;
 };
 
 // What the draws since the last blit or present showed.
@@ -842,7 +846,7 @@ static void CaptureCamera(reshade::api::command_list* cmd_list) {
   if (!split_state.is_camera_wanted.load(std::memory_order_relaxed)) return;
   const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
       cmd_list, reshade::api::pipeline_stage::vertex_shader);
-  if (vertex_shader_hash != SCENE_VS_HASH_A && vertex_shader_hash != SCENE_VS_HASH_B) return;
+  if (std::ranges::find(CAMERA_VS_HASHES, vertex_shader_hash) == CAMERA_VS_HASHES.end()) return;
   const auto target = renodx::utils::resource::GetResourceFromView(
       cmd_list->get_device(), renodx::utils::state::GetRenderTarget(cmd_list, 0u));
   if (target.handle == 0u || target.handle != split_state.scene_buffer_handle.load(std::memory_order_relaxed)) return;
@@ -1634,6 +1638,8 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       frame.flags |= ffxi_helper::FRAME_FLAG_HAS_CAMERA;
       std::ranges::copy(inputs.view, frame.view);
       std::ranges::copy(inputs.projection, frame.projection);
+    } else {
+      ++split_state.timing.frames_without_camera;
     }
     if (inputs.depth_buffer_handle != 0u) {
       auto* depth_buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(inputs.depth_buffer_handle));
@@ -1784,9 +1790,11 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   timing.cpu_max_ms = std::max(timing.cpu_max_ms, cpu_ms);
   if (timing.splits >= TIMING_LOG_INTERVAL_SPLITS) {
     renodx::utils::log::i(std::format(
-        "ffxi_split: splits={} skips={} cpu_avg={:.3f}ms cpu_max={:.3f}ms gpu_gap_avg={:.3f}ms gpu_gap_max={:.3f}ms",
+        "ffxi_split: splits={} skips={} cpu_avg={:.3f}ms cpu_max={:.3f}ms gpu_gap_avg={:.3f}ms gpu_gap_max={:.3f}ms "
+        "no_camera={}",
         timing.splits, timing.skips, timing.cpu_total_ms / timing.splits, timing.cpu_max_ms,
-        timing.gpu_gap_total_ms / std::max(timing.gpu_gaps, 1u), timing.gpu_gap_max_ms));
+        timing.gpu_gap_total_ms / std::max(timing.gpu_gaps, 1u), timing.gpu_gap_max_ms,
+        timing.frames_without_camera));
     timing = {};
     if (split_state.resources != nullptr && split_state.resources->object_motion != nullptr) {
       auto& motion_timing = split_state.resources->object_motion->timing;
