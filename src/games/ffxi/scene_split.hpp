@@ -434,6 +434,9 @@ static void DropPendingCopies(SplitState* state, reshade::api::command_list* cmd
   if (motion.pending_list == cmd_list) {
     motion.DropPendingCopies();
   }
+  if (motion.index_request_list == cmd_list) {
+    motion.index_requests.clear();
+  }
 }
 
 static void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
@@ -465,6 +468,40 @@ static void OnCloseCommandList(reshade::api::command_list* cmd_list) {
   ffxi_motion::FlushVertexCopies(
       &motion, reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd_list->get_native())));
   motion.DropPendingCopies();
+}
+
+// Call right before the list is submitted. Reads the index ranges that its draws need, in a submission of their own so
+// that the buffers are in COMMON. The game keeps the buffers until its list is finished, which is after these copies.
+static void SubmitIndexReads(SplitState* state, reshade::api::command_list* cmd_list) {
+  if (state->disabled || state->resources == nullptr || state->resources->object_motion == nullptr) return;
+  auto& motion = *state->resources->object_motion;
+  if (motion.index_fence_value != 0u
+      && state->resources->retire_fence->GetCompletedValue() >= motion.index_fence_value) {
+    ffxi_motion::FinishIndexReads(&motion);
+  }
+  if (motion.index_requests.empty() || motion.index_request_list != cmd_list) return;
+  HRESULT result = ffxi_motion::RecordIndexReads(&motion);
+  motion.index_requests.clear();
+  if (FAILED(result)) {
+    DisableSession(state, "Index read recording", result);
+    return;
+  }
+  if (result != S_OK) return;
+  ID3D12CommandList* const index_lists[] = {motion.index_list.Get()};
+  state->native_queue->ExecuteCommandLists(1u, index_lists);
+  result = SignalRetireFence(state);
+  if (FAILED(result)) {
+    DisableSession(state, "Fence signal", result);
+  }
+  motion.index_fence_value = state->resources->last_fence_value;
+}
+
+// ReShade raises this before the native call.
+static void OnExecuteCommandList(reshade::api::command_queue* queue, reshade::api::command_list* cmd_list) {
+  if (!split_state.has_vertex_counts.load(std::memory_order_relaxed)) return;
+  const std::unique_lock lock(split_state.mutex);
+  if (split_state.queue != queue) return;
+  SubmitIndexReads(&split_state, cmd_list);
 }
 
 static bool OnBeginQuery(reshade::api::command_list* cmd_list,
@@ -997,22 +1034,33 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
         .offset = list.index_buffer_offset + (draw->first_index * uint64_t{sizeof(uint16_t)}),
         .index_count = draw->index_count,
     };
-    if (const auto found_counts = motion.vertex_counts.find(list.index_buffer.handle);
-        found_counts != motion.vertex_counts.end()) {
-      const auto found_count = found_counts->second.find(index_range);
-      if (found_count != found_counts->second.end()) {
-        record.vertex_count = found_count->second;
+    const ffxi_motion::IndexRangeInfo* range_info = nullptr;
+    if (const auto found_ranges = motion.vertex_counts.find(list.index_buffer.handle);
+        found_ranges != motion.vertex_counts.end()) {
+      const auto found_range = found_ranges->second.find(index_range);
+      if (found_range != found_ranges->second.end()) {
+        range_info = &found_range->second;
+        record.vertex_count = range_info->vertex_count;
       }
     }
     if (record.vertex_count == 0u) {
       ++motion.timing.uncounted;
-      if (motion.index_fence_value == 0u) {
+      if (range_info == nullptr) {
+        const uint64_t range_size = draw->index_count * uint64_t{sizeof(uint16_t)};
         const auto* index_buffer = motion.buffers.Find(list.index_buffer.handle);
-        if (index_buffer != nullptr && !index_buffer->is_cpu_visible
-            && index_range.offset + (draw->index_count * uint64_t{sizeof(uint16_t)}) <= index_buffer->size) {
-          motion.pending_list = cmd_list;
-          motion.index_requests.push_back({.buffer = list.index_buffer.handle, .range = index_range});
+        if (index_buffer != nullptr && !index_buffer->is_cpu_visible && range_size <= ffxi_motion::INDEX_READ_SIZE
+            && index_range.offset + range_size <= index_buffer->size) {
+          auto& ranges = motion.vertex_counts[list.index_buffer.handle];
+          if (ranges.size() >= ffxi_motion::MAX_VERTEX_COUNTS) {
+            ranges.clear();
+          }
+          ranges.emplace(index_range, ffxi_motion::IndexRangeInfo{.first_frame = motion.frame_index});
         }
+      } else if (range_info->first_frame != motion.frame_index && motion.index_fence_value == 0u
+                 && (motion.index_requests.empty() || motion.index_request_list == cmd_list)) {
+        // The read runs before this list, so the indices must be from an earlier frame.
+        motion.index_request_list = cmd_list;
+        motion.index_requests.push_back({.buffer = list.index_buffer.handle, .range = index_range});
       }
       record.vertex_count = ffxi_motion::ASSUMED_VERTEX_COUNT;
     }
@@ -1233,10 +1281,8 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
     }
     motion->copied_size = 0u;
     motion->DropPendingCopies();
-    if (motion->index_fence_value != 0u
-        && split_state.resources->retire_fence->GetCompletedValue() >= motion->index_fence_value) {
-      ffxi_motion::FinishIndexReads(motion);
-    }
+    motion->index_requests.clear();
+    ++motion->frame_index;
     ++motion->timing.frames;
     motion->timing.cpu_total_ms += motion->frame_cpu_ms;
     motion->timing.cpu_max_ms = std::max(motion->timing.cpu_max_ms, motion->frame_cpu_ms);
@@ -1653,15 +1699,10 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   if (resources.timestamp_heap != nullptr) {
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp);
   }
-  HRESULT index_result = S_FALSE;
   if (motion != nullptr) {
     // Without the helper, nothing uses this frame's motion.
     if (use_helper && motion->pending_list == cmd_list) {
       ffxi_motion::FlushVertexCopies(motion, native_list);
-      index_result = ffxi_motion::RecordIndexReads(motion);
-      if (FAILED(index_result)) {
-        DisableSession(&split_state, "Index read recording", index_result);
-      }
     }
     motion->DropPendingCopies();
   }
@@ -1677,20 +1718,10 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
 
   // Do not flush ReShade's immediate list here: an addon cannot take the queue lock that protects it.
   ID3D12CommandList* const submitted_lists[] = {native_list};
+  SubmitIndexReads(&split_state, cmd_list);
   split_state.native_queue->ExecuteCommandLists(1u, submitted_lists);
   // A second split before a reset has just submitted the work recorded on the previous slot.
   RetireActiveSlot(&split_state, &list);
-  if (index_result == S_OK) {
-    // In its own call, because the game's buffers return to COMMON only at the end of the call before. The game still
-    // keeps them, because its list is not finished.
-    ID3D12CommandList* const index_lists[] = {motion->index_list.Get()};
-    split_state.native_queue->ExecuteCommandLists(1u, index_lists);
-    result = SignalRetireFence(&split_state);
-    if (FAILED(result)) {
-      DisableSession(&split_state, "Fence signal", result);
-    }
-    motion->index_fence_value = resources.last_fence_value;
-  }
   const bool is_frame_submitted = use_helper && ffxi_helper_bridge::SubmitFrame(split_state.native_queue, frame);
   split_state.has_submitted_since_present = is_frame_submitted;
   split_state.helper_mode = mode;
@@ -1792,6 +1823,7 @@ static void Use(DWORD fdw_reason) {
       if (renodx::utils::state::use_snapshot) {
         reshade::register_event<reshade::addon_event::init_resource>(OnInitResource);
         reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+        reshade::register_event<reshade::addon_event::execute_command_list>(OnExecuteCommandList);
         reshade::register_event<reshade::addon_event::copy_buffer_region>(OnCopyBufferRegion);
         reshade::register_event<reshade::addon_event::copy_resource>(OnCopyResource);
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
@@ -1822,6 +1854,7 @@ static void Use(DWORD fdw_reason) {
       if (renodx::utils::state::use_snapshot) {
         reshade::unregister_event<reshade::addon_event::init_resource>(OnInitResource);
         reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+        reshade::unregister_event<reshade::addon_event::execute_command_list>(OnExecuteCommandList);
         reshade::unregister_event<reshade::addon_event::copy_buffer_region>(OnCopyBufferRegion);
         reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResource);
         reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(

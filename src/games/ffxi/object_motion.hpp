@@ -126,6 +126,12 @@ struct IndexRange {
   }
 };
 
+struct IndexRangeInfo {
+  uint32_t vertex_count = 0u;  // 0 until the indices are read.
+  // The frame of the first draw since the game last changed the indices.
+  uint32_t first_frame = 0u;
+};
+
 struct IndexRead {
   uint64_t buffer;
   IndexRange range;
@@ -242,9 +248,10 @@ struct ObjectMotion {
 
   // How many vertices each index range can reach, by the handle of the game's index buffer. An entry must go away when
   // the game changes or destroys that part of the buffer.
-  gtl::flat_hash_map<uint64_t, gtl::flat_hash_map<IndexRange, uint32_t>> vertex_counts;
-  // The unknown ranges of the draws on pending_list. The game keeps their buffers only as long as that list.
+  gtl::flat_hash_map<uint64_t, gtl::flat_hash_map<IndexRange, IndexRangeInfo>> vertex_counts;
+  // The unknown ranges of the draws on index_request_list. Only one list at a time has requests.
   std::vector<IndexRead> index_requests;
+  reshade::api::command_list* index_request_list = nullptr;
   // The ranges that the GPU is copying, and the fence value after the copies. The value is 0 when there are none.
   std::vector<IndexRead> index_reads;
   uint64_t index_fence_value = 0u;
@@ -257,6 +264,7 @@ struct ObjectMotion {
   // Valid for one frame, because the game reuses the memory.
   CachedMatrices cached_matrices;
 
+  uint32_t frame_index = 0u;
   // Patched draws of this frame.
   uint32_t draw_count = 0u;
   double frame_cpu_ms = 0.;
@@ -266,7 +274,6 @@ struct ObjectMotion {
   void DropPendingCopies() {
     pending_copies.clear();
     pending_size = 0u;
-    index_requests.clear();
     pending_list = nullptr;
     first_pending_record = current.records.size();
   }
@@ -282,8 +289,13 @@ struct ObjectMotion {
     std::erase_if(index_reads, is_dropped);
     const auto found = vertex_counts.find(buffer);
     if (found == vertex_counts.end()) return;
-    timing.dropped += static_cast<uint32_t>(
-        gtl::erase_if(found->second, [&](const auto& entry) { return overlaps(entry.first); }));
+    gtl::erase_if(found->second, [&](const auto& entry) {
+      if (!overlaps(entry.first)) return false;
+      if (entry.second.vertex_count != 0u) {
+        ++timing.dropped;
+      }
+      return true;
+    });
     if (found->second.empty()) {
       vertex_counts.erase(found);
     }
@@ -317,9 +329,7 @@ static void FlushVertexCopies(ObjectMotion* motion, ID3D12GraphicsCommandList* c
   }
 }
 
-// Records copies of the requested index ranges on the addon's own list. Submit it on its own, after the list that has
-// the draws: the game's buffers are then back in COMMON, and the game still keeps them. Returns S_FALSE when there is
-// nothing to submit.
+// Records copies of the requested index ranges on the addon's own list. Returns S_FALSE when there is nothing to submit.
 static HRESULT RecordIndexReads(ObjectMotion* motion) {
   auto& requests = motion->index_requests;
   if (requests.empty() || motion->index_fence_value != 0u) return S_FALSE;
@@ -356,7 +366,7 @@ static void FinishIndexReads(ObjectMotion* motion) {
     }
     const std::span indices(reinterpret_cast<const uint16_t*>(motion->index_data + read.destination),
                             read.range.index_count);
-    counts[read.range] = std::ranges::max(indices) + 1u;
+    counts[read.range].vertex_count = std::ranges::max(indices) + 1u;
   }
   motion->timing.counted += static_cast<uint32_t>(motion->index_reads.size());
   motion->index_reads.clear();
