@@ -49,6 +49,12 @@ constexpr uint64_t INDEX_READ_SIZE = 512u * 1024u;
 constexpr uint32_t ASSUMED_VERTEX_COUNT = 4096u;
 // For each index buffer.
 constexpr size_t MAX_VERTEX_COUNTS = 65536u;
+// Vertex shaders of scenery that can move by itself: windmills, big wheels and their second pass.
+constexpr std::array MOVING_SCENERY_VS_HASHES = {0xE0CE7F02u, 0x0826ED04u};
+// Recorded views have at most 18.
+constexpr uint32_t MAX_SCENERY_DRAWS = 64u;
+// In world units per frame.
+constexpr double MAX_SCENERY_MOVE = 1.;
 
 using Matrix = std::array<float, 16u>;  // Row-major storage for column vectors.
 
@@ -61,6 +67,8 @@ struct MotionPipeline {
   PositionSource position_source = PositionSource::FIXED_FUNCTION;
   uint32_t vertex_shader_hash = 0u;
   uint32_t pixel_shader_hash = 0u;
+  // True when blending keeps all of the picture behind the draw, which has its own motion.
+  bool keeps_background = false;
 };
 
 struct DrawKey {
@@ -68,6 +76,7 @@ struct DrawKey {
   uint32_t pixel_shader_hash;
   // The resource bound to t0.
   uint64_t texture;
+  // Vertices for a draw without indices.
   uint32_t index_count;
   uint32_t first_index;
   bool operator==(const DrawKey&) const = default;
@@ -96,14 +105,31 @@ struct DrawSequence {
   uint32_t next_previous_record;
 };
 
+struct SceneryKey {
+  DrawKey draw;
+  uint64_t buffer;
+  uint64_t buffer_offset;
+  bool operator==(const SceneryKey&) const = default;
+};
+
+struct SceneryRecord {
+  SceneryKey key;
+  // From object space to pixels.
+  Matrix matrix;
+  // The object's origin in the world.
+  std::array<double, 3u> position;
+};
+
 // Clearing keeps the memory for the next frame.
 struct FrameRecords {
   std::vector<DrawRecord> records;
   gtl::flat_hash_map<DrawKey, DrawSequence> sequences;
+  std::vector<SceneryRecord> scenery;
 
   void Clear() {
     records.clear();
     sequences.clear();
+    scenery.clear();
   }
 };
 
@@ -212,6 +238,10 @@ struct MotionTimingWindow {
   // Index ranges that were read, and counts that were discarded because the game changed or destroyed the buffer.
   uint32_t counted = 0u;
   uint32_t dropped = 0u;
+  // Scenery that can move, the part without a certain match in the last frame, and the part with its own motion.
+  uint32_t scenery_draws = 0u;
+  uint32_t scenery_new = 0u;
+  uint32_t scenery_patched = 0u;
   double cpu_total_ms = 0.;
   double cpu_max_ms = 0.;
 };
@@ -249,6 +279,9 @@ struct ObjectMotion {
   // How many vertices each index range can reach, by the handle of the game's index buffer. An entry must go away when
   // the game changes or destroys that part of the buffer.
   gtl::flat_hash_map<uint64_t, gtl::flat_hash_map<IndexRange, IndexRangeInfo>> vertex_counts;
+  // Buffers that the game wrote or destroyed in this frame and in the last one. Their handles or contents can be new.
+  gtl::flat_hash_set<uint64_t> changed_buffers;
+  gtl::flat_hash_set<uint64_t> previously_changed_buffers;
   // The unknown ranges of the draws on index_request_list. Only one list at a time has requests.
   std::vector<IndexRead> index_requests;
   reshade::api::command_list* index_request_list = nullptr;
@@ -429,6 +462,9 @@ static MotionPipeline CreateMotionPipeline(reshade::api::device* device,
 
   auto blend_desc = *static_cast<const reshade::api::blend_desc*>(blend_state->data);
   if (blend_desc.logic_op_enable[0]) return refuse("uses a logic operation");
+  result.keeps_background =
+      blend_desc.blend_enable[0] && blend_desc.dest_color_blend_factor[0] != reshade::api::blend_factor::zero
+      && blend_desc.dest_color_blend_factor[0] != reshade::api::blend_factor::one_minus_source_alpha;
   for (const auto factor : {blend_desc.source_color_blend_factor[0], blend_desc.dest_color_blend_factor[0],
                             blend_desc.source_alpha_blend_factor[0], blend_desc.dest_alpha_blend_factor[0]}) {
     if (factor == reshade::api::blend_factor::source1_color

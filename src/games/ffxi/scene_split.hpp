@@ -159,12 +159,13 @@ struct ListTracking {
   ID3D12Resource* read_vertices = nullptr;
 };
 
-struct IndexedDraw {
-  uint32_t index_count;
+struct DrawCall {
+  uint32_t count;
   uint32_t instance_count;
-  uint32_t first_index;
+  uint32_t first;
   int32_t vertex_offset;
   uint32_t first_instance;
+  bool is_indexed;
 };
 
 struct AllocatorSlot {
@@ -607,6 +608,7 @@ static void OnDestroyResource(reshade::api::device* device, reshade::api::resour
     auto& motion = *split_state.resources->object_motion;
     motion.buffers.buffers.erase(resource.handle);
     motion.DropVertexCounts(resource.handle, 0u, UINT64_MAX);
+    motion.changed_buffers.insert(resource.handle);
     if (motion.cached_matrices.buffer == resource.handle) {
       motion.cached_matrices.buffer = 0u;
     }
@@ -643,6 +645,7 @@ static bool OnCopyBufferRegion(reshade::api::command_list* cmd_list,
   const std::unique_lock lock(split_state.mutex);
   if (split_state.resources != nullptr && split_state.resources->object_motion != nullptr) {
     split_state.resources->object_motion->DropVertexCounts(dest.handle, dest_offset, dest_offset + size);
+    split_state.resources->object_motion->changed_buffers.insert(dest.handle);
   }
   return false;
 }
@@ -654,6 +657,7 @@ static bool OnCopyResource(reshade::api::command_list* cmd_list,
   const std::unique_lock lock(split_state.mutex);
   if (split_state.resources != nullptr && split_state.resources->object_motion != nullptr) {
     split_state.resources->object_motion->DropVertexCounts(dest.handle, 0u, UINT64_MAX);
+    split_state.resources->object_motion->changed_buffers.insert(dest.handle);
   }
   return false;
 }
@@ -909,9 +913,9 @@ static void CheckLateSceneDraw(reshade::api::command_list* cmd_list, uint32_t ve
 }
 
 // Call before every draw. Gives a draw that can have its own motion the motion pipeline and the second render target,
-// and gives every other draw the game's own state. draw is null for a draw without indices. The native calls raise no
-// addon events, so utils::state only sees the game's state.
-static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const IndexedDraw* draw) {
+// and gives every other draw the game's own state. The native calls raise no addon events, so utils::state only sees the
+// game's state.
+static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const DrawCall& draw) {
   if (split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF) return;
   const auto cpu_start = std::chrono::steady_clock::now();
   const std::unique_lock lock(split_state.mutex);
@@ -926,11 +930,11 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
 
   // Returns false when the draw must use the game's own state.
   const auto bind_motion_state = [&]() -> bool {
-    if (status != ObjectMotionStatus::RECORDING || draw == nullptr || pipeline_info == nullptr) return false;
+    if (status != ObjectMotionStatus::RECORDING || pipeline_info == nullptr) return false;
     if (!list.is_scene_buffer_bound || list.render_target_count != 1u || list.dsv.handle == 0u) return false;
-    if (draw->instance_count != 1u || draw->first_instance != 0u || draw->vertex_offset != 0) return false;
-    if (draw->index_count == 0u || list.index_buffer.handle == 0u) return false;
-    if (list.index_size != 2u || list.viewport_count != 1u || list.vertex_buffer.handle == 0u) return false;
+    if (draw.instance_count != 1u || draw.first_instance != 0u || draw.vertex_offset != 0) return false;
+    if (draw.count == 0u || list.viewport_count != 1u || list.vertex_buffer.handle == 0u) return false;
+    if (draw.is_indexed && (list.index_buffer.handle == 0u || list.index_size != 2u)) return false;
     if (list.vertex_stride == 0u || list.read_vertices == motion.current_vertices.Get()
         || (motion.pending_list != nullptr && motion.pending_list != cmd_list)) {
       return false;
@@ -942,12 +946,23 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
         || viewport.min_depth != 0.f || viewport.max_depth != 1.f) {
       return false;
     }
-    // The game writes the vertices of animated models to upload heaps in each frame.
     const auto* found_buffer = motion.buffers.Find(list.vertex_buffer.handle);
-    if (found_buffer == nullptr || !found_buffer->is_upload_heap || list.vertex_buffer_offset >= found_buffer->size) {
+    if (found_buffer == nullptr || list.vertex_buffer_offset >= found_buffer->size) return false;
+    const uint64_t vertex_buffer_size = found_buffer->size;
+    // The game writes the vertices of animated models to upload heaps in each frame. Scenery stays in default heaps.
+    const bool is_scenery = !found_buffer->is_upload_heap;
+    if (is_scenery) {
+      if (found_buffer->is_cpu_visible
+          || std::ranges::none_of(pipeline_info->shader_details, [](const auto& shader) {
+               return shader.stage == reshade::api::pipeline_stage::vertex_shader
+                      && std::ranges::find(ffxi_motion::MOVING_SCENERY_VS_HASHES, shader.shader_hash)
+                             != ffxi_motion::MOVING_SCENERY_VS_HASHES.end();
+             })) {
+        return false;
+      }
+    } else if (!draw.is_indexed) {
       return false;
     }
-    const uint64_t vertex_buffer_size = found_buffer->size;
 
     auto found_pipeline = motion.pipelines.find(pipeline_info->pipeline.handle);
     if (found_pipeline == motion.pipelines.end()) {
@@ -958,6 +973,16 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
     }
     const auto& motion_pipeline = found_pipeline->second;
     if (motion_pipeline.pipeline.handle == 0u) return false;
+
+    const auto texture_view = renodx::utils::state::GetBoundResourceView(
+        cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
+    const ffxi_motion::DrawKey key = {
+        .vertex_shader_hash = motion_pipeline.vertex_shader_hash,
+        .pixel_shader_hash = motion_pipeline.pixel_shader_hash,
+        .texture = renodx::utils::resource::GetResourceFromView(split_state.device, texture_view).handle,
+        .index_count = draw.count,
+        .first_index = draw.first,
+    };
 
     const auto make_pixel_matrix = [&viewport](std::span<const ffxi_motion::Matrix> matrices) {
       // From clip space to pixels. z becomes w - z, which keeps its precision far away.
@@ -981,6 +1006,128 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
       std::ranges::transform(transform, result.begin(), [](double value) { return static_cast<float>(value); });
       return result;
     };
+    const auto bind_patched_draw = [&](const std::array<ffxi_motion::Matrix, 2u>& matrices,
+                                       const D3D12_VERTEX_BUFFER_VIEW& previous_positions) -> bool {
+      if (motion.draw_count >= ffxi_motion::MAX_MOTION_DRAWS) return false;
+
+      const auto motion_rtv = session->motion_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+      if (motion.draw_count == 0u) {
+        if (!std::exchange(session->is_motion_target_open, true)) {
+          const auto barrier = ffxi_helper_bridge::MakeTransition(
+              session->motion_texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+          native_list->ResourceBarrier(1u, &barrier);
+        }
+        constexpr std::array<float, 4u> NO_MOTION = {};
+        native_list->ClearRenderTargetView(motion_rtv, NO_MOTION.data(), 0u, nullptr);
+      }
+      if (!list.is_motion_target_bound) {
+        const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2u> rtvs = {{
+            {.ptr = static_cast<SIZE_T>(list.rtv.handle)},
+            motion_rtv,
+        }};
+        const D3D12_CPU_DESCRIPTOR_HANDLE dsv = {.ptr = static_cast<SIZE_T>(list.dsv.handle)};
+        native_list->OMSetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), FALSE, &dsv);
+      }
+
+      const uint32_t constants_offset = ((motion.segment_index * ffxi_motion::MAX_MOTION_DRAWS) + motion.draw_count)
+                                        * ffxi_motion::DRAW_CONSTANTS_SIZE;
+      static_assert(sizeof(matrices) == ffxi_motion::DRAW_CONSTANTS_SIZE);
+      std::memcpy(motion.matrix_data + constants_offset, matrices.data(), sizeof(matrices));
+      static_assert(ffxi_motion::MOTION_MATRIX_SLOT == ffxi_motion::PREVIOUS_POSITION_SLOT + 1u);
+      const std::array<D3D12_VERTEX_BUFFER_VIEW, 2u> vertex_buffers = {{
+          previous_positions,
+          {
+              .BufferLocation = motion.matrix_ring->GetGPUVirtualAddress() + constants_offset,
+              .SizeInBytes = ffxi_motion::DRAW_CONSTANTS_SIZE,
+              .StrideInBytes = ffxi_motion::DRAW_CONSTANTS_SIZE,
+          },
+      }};
+      native_list->IASetVertexBuffers(ffxi_motion::PREVIOUS_POSITION_SLOT, static_cast<UINT>(vertex_buffers.size()),
+                                      vertex_buffers.data());
+      if (list.motion_pipeline != motion_pipeline.pipeline) {
+        native_list->SetPipelineState(
+            reinterpret_cast<ID3D12PipelineState*>(static_cast<uintptr_t>(motion_pipeline.pipeline.handle)));
+      }
+      list.motion_pipeline = motion_pipeline.pipeline;
+      list.is_motion_target_bound = true;
+      list.read_vertices = motion.previous_vertices.Get();
+      list.uses_helper_objects = true;
+      ++motion.draw_count;
+      ++motion.timing.patched;
+      return true;
+    };
+
+    if (is_scenery) {
+      const auto& camera = split_state.frame_inputs;
+      auto& current_scenery = motion.current.scenery;
+      if (motion_pipeline.position_source != ffxi_motion::PositionSource::FIXED_FUNCTION
+          || motion_pipeline.keeps_background || !camera.has_camera
+          || current_scenery.size() >= ffxi_motion::MAX_SCENERY_DRAWS) {
+        return false;
+      }
+      constexpr std::array FIRST_ROWS = {WORLD_FIRST_ROW, VIEW_FIRST_ROW, PROJECTION_FIRST_ROW};
+      std::array<ffxi_motion::Matrix, 3u> matrices = {};
+      const auto constants =
+          renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 0u, 0u);
+      if (!ReadVertexConstants(constants, FIRST_ROWS, &motion.buffers, matrices)) return false;
+      ffxi_motion::SceneryRecord scenery = {
+          .key = {
+              .draw = key,
+              .buffer = list.vertex_buffer.handle,
+              .buffer_offset = list.vertex_buffer_offset,
+          },
+          .matrix = make_pixel_matrix(matrices),
+      };
+      if (!std::ranges::all_of(scenery.matrix, [](float value) { return std::isfinite(value); })) return false;
+      ++motion.timing.scenery_draws;
+
+      // Windmills have the camera in their world matrix and no view. Only the product of both has a known meaning.
+      const auto& [world, view, projection] = matrices;
+      std::array<double, 3u> camera_to_object;
+      for (uint32_t i = 0u; i < 3u; ++i) {
+        const uint32_t row = 4u * i;
+        camera_to_object[i] = (double{view[row]} * world[3]) + (double{view[row + 1u]} * world[7])
+                              + (double{view[row + 2u]} * world[11]) + view[row + 3u] - camera.view[row + 3u];
+      }
+      // The camera's rotation is undone by its transpose. A turning camera then does not look like a moving object.
+      for (uint32_t i = 0u; i < 3u; ++i) {
+        scenery.position[i] = (camera.view[i] * camera_to_object[0]) + (camera.view[i + 4u] * camera_to_object[1])
+                              + (camera.view[i + 8u] * camera_to_object[2]);
+      }
+
+      const ffxi_motion::SceneryRecord* previous_scenery = nullptr;
+      bool is_uncertain = false;
+      for (const auto& candidate : motion.previous.scenery) {
+        if (candidate.key != scenery.key) continue;
+        const double x = candidate.position[0] - scenery.position[0];
+        const double y = candidate.position[1] - scenery.position[1];
+        const double z = candidate.position[2] - scenery.position[2];
+        if (!((x * x) + (y * y) + (z * z) <= ffxi_motion::MAX_SCENERY_MOVE * ffxi_motion::MAX_SCENERY_MOVE)) continue;
+        // The same object drawn twice has equal matrices.
+        is_uncertain |= previous_scenery != nullptr && previous_scenery->matrix != candidate.matrix;
+        previous_scenery = &candidate;
+      }
+      current_scenery.push_back(scenery);
+      if (previous_scenery == nullptr || is_uncertain
+          || motion.changed_buffers.contains(list.vertex_buffer.handle)
+          || motion.previously_changed_buffers.contains(list.vertex_buffer.handle)) {
+        ++motion.timing.scenery_new;
+        return false;
+      }
+
+      auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(list.vertex_buffer.handle));
+      const bool is_patched = bind_patched_draw(
+          {scenery.matrix, previous_scenery->matrix},
+          {
+              .BufferLocation = buffer->GetGPUVirtualAddress() + list.vertex_buffer_offset,
+              .SizeInBytes = static_cast<UINT>(
+                  std::min<uint64_t>(vertex_buffer_size - list.vertex_buffer_offset, UINT32_MAX)),
+              .StrideInBytes = list.vertex_stride,
+          });
+      motion.timing.scenery_patched += (is_patched ? 1u : 0u);
+      return is_patched;
+    }
+
     ffxi_motion::DrawRecord record;
     if (motion_pipeline.position_source == ffxi_motion::PositionSource::FIXED_FUNCTION) {
       // Animated models nearly always share their matrices, and checking for a change costs less than reading them all.
@@ -1023,20 +1170,11 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
     if (!std::ranges::all_of(record.matrix, [](float value) { return std::isfinite(value); })) return false;
     ++motion.timing.draws;
 
-    const auto texture_view = renodx::utils::state::GetBoundResourceView(
-        cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
-    const ffxi_motion::DrawKey key = {
-        .vertex_shader_hash = motion_pipeline.vertex_shader_hash,
-        .pixel_shader_hash = motion_pipeline.pixel_shader_hash,
-        .texture = renodx::utils::resource::GetResourceFromView(split_state.device, texture_view).handle,
-        .index_count = draw->index_count,
-        .first_index = draw->first_index,
-    };
     record.vertex_offset = list.vertex_buffer_offset;
     record.vertex_copy.StrideInBytes = list.vertex_stride;
     const ffxi_motion::IndexRange index_range = {
-        .offset = list.index_buffer_offset + (draw->first_index * uint64_t{sizeof(uint16_t)}),
-        .index_count = draw->index_count,
+        .offset = list.index_buffer_offset + (draw.first * uint64_t{sizeof(uint16_t)}),
+        .index_count = draw.count,
     };
     const ffxi_motion::IndexRangeInfo* range_info = nullptr;
     if (const auto found_ranges = motion.vertex_counts.find(list.index_buffer.handle);
@@ -1050,7 +1188,7 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
     if (record.vertex_count == 0u) {
       ++motion.timing.uncounted;
       if (range_info == nullptr) {
-        const uint64_t range_size = draw->index_count * uint64_t{sizeof(uint16_t)};
+        const uint64_t range_size = draw.count * uint64_t{sizeof(uint16_t)};
         const auto* index_buffer = motion.buffers.Find(list.index_buffer.handle);
         if (index_buffer != nullptr && !index_buffer->is_cpu_visible && range_size <= ffxi_motion::INDEX_READ_SIZE
             && index_range.offset + range_size <= index_buffer->size) {
@@ -1131,54 +1269,7 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
       return false;
     }
     ++motion.timing.matched;
-    if (motion.draw_count >= ffxi_motion::MAX_MOTION_DRAWS) return false;
-
-    const auto motion_rtv = session->motion_rtv_heap->GetCPUDescriptorHandleForHeapStart();
-    if (motion.draw_count == 0u) {
-      if (!std::exchange(session->is_motion_target_open, true)) {
-        const auto barrier = ffxi_helper_bridge::MakeTransition(
-            session->motion_texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        native_list->ResourceBarrier(1u, &barrier);
-      }
-      constexpr std::array<float, 4u> NO_MOTION = {};
-      native_list->ClearRenderTargetView(motion_rtv, NO_MOTION.data(), 0u, nullptr);
-    }
-    if (!list.is_motion_target_bound) {
-      const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2u> rtvs = {{
-          {.ptr = static_cast<SIZE_T>(list.rtv.handle)},
-          motion_rtv,
-      }};
-      const D3D12_CPU_DESCRIPTOR_HANDLE dsv = {.ptr = static_cast<SIZE_T>(list.dsv.handle)};
-      native_list->OMSetRenderTargets(static_cast<UINT>(rtvs.size()), rtvs.data(), FALSE, &dsv);
-    }
-
-    const uint32_t constants_offset = ((motion.segment_index * ffxi_motion::MAX_MOTION_DRAWS) + motion.draw_count)
-                                      * ffxi_motion::DRAW_CONSTANTS_SIZE;
-    const std::array constants = {record.matrix, previous_record.matrix};
-    static_assert(sizeof(constants) == ffxi_motion::DRAW_CONSTANTS_SIZE);
-    std::memcpy(motion.matrix_data + constants_offset, constants.data(), sizeof(constants));
-    static_assert(ffxi_motion::MOTION_MATRIX_SLOT == ffxi_motion::PREVIOUS_POSITION_SLOT + 1u);
-    const std::array<D3D12_VERTEX_BUFFER_VIEW, 2u> vertex_buffers = {{
-        previous_record.vertex_copy,
-        {
-            .BufferLocation = motion.matrix_ring->GetGPUVirtualAddress() + constants_offset,
-            .SizeInBytes = ffxi_motion::DRAW_CONSTANTS_SIZE,
-            .StrideInBytes = ffxi_motion::DRAW_CONSTANTS_SIZE,
-        },
-    }};
-    native_list->IASetVertexBuffers(ffxi_motion::PREVIOUS_POSITION_SLOT, static_cast<UINT>(vertex_buffers.size()),
-                                    vertex_buffers.data());
-    if (list.motion_pipeline != motion_pipeline.pipeline) {
-      native_list->SetPipelineState(
-          reinterpret_cast<ID3D12PipelineState*>(static_cast<uintptr_t>(motion_pipeline.pipeline.handle)));
-    }
-    list.motion_pipeline = motion_pipeline.pipeline;
-    list.is_motion_target_bound = true;
-    list.read_vertices = motion.previous_vertices.Get();
-    list.uses_helper_objects = true;
-    ++motion.draw_count;
-    ++motion.timing.patched;
-    return true;
+    return bind_patched_draw({record.matrix, previous_record.matrix}, previous_record.vertex_copy);
   };
   const auto restore_game_state = [&] {
     if (std::exchange(list.is_motion_target_bound, false)) {
@@ -1212,7 +1303,15 @@ static bool OnDraw(reshade::api::command_list* cmd_list,
                    uint32_t first_vertex,
                    uint32_t first_instance) {
   CaptureCamera(cmd_list);
-  UpdateObjectMotion(cmd_list, nullptr);
+  const DrawCall draw = {
+      .count = vertex_count,
+      .instance_count = instance_count,
+      .first = first_vertex,
+      .vertex_offset = 0,
+      .first_instance = first_instance,
+      .is_indexed = false,
+  };
+  UpdateObjectMotion(cmd_list, draw);
   CheckLateSceneDraw(cmd_list, vertex_count, false);
   return false;
 }
@@ -1224,14 +1323,15 @@ static bool OnDrawIndexed(reshade::api::command_list* cmd_list,
                           int32_t vertex_offset,
                           uint32_t first_instance) {
   CaptureCamera(cmd_list);
-  const IndexedDraw draw = {
-      .index_count = index_count,
+  const DrawCall draw = {
+      .count = index_count,
       .instance_count = instance_count,
-      .first_index = first_index,
+      .first = first_index,
       .vertex_offset = vertex_offset,
       .first_instance = first_instance,
+      .is_indexed = true,
   };
-  UpdateObjectMotion(cmd_list, &draw);
+  UpdateObjectMotion(cmd_list, draw);
   CheckLateSceneDraw(cmd_list, index_count, true);
   return false;
 }
@@ -1286,6 +1386,8 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
     motion->copied_size = 0u;
     motion->DropPendingCopies();
     motion->index_requests.clear();
+    std::swap(motion->changed_buffers, motion->previously_changed_buffers);
+    motion->changed_buffers.clear();
     ++motion->frame_index;
     ++motion->timing.frames;
     motion->timing.cpu_total_ms += motion->frame_cpu_ms;
@@ -1800,12 +1902,13 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       auto& motion_timing = split_state.resources->object_motion->timing;
       renodx::utils::log::i(std::format(
           "ffxi_motion: draws={} matched={} patched={} cpu_avg={:.3f}ms cpu_max={:.3f}ms clipped={} copied_avg={:.2f}MB "
-          "uncounted={} counted={} dropped={}",
+          "uncounted={} counted={} dropped={} scenery_draws={} scenery_new={} scenery_patched={}",
           motion_timing.draws, motion_timing.matched, motion_timing.patched,
           motion_timing.cpu_total_ms / std::max(motion_timing.frames, 1u), motion_timing.cpu_max_ms,
           motion_timing.clipped,
           static_cast<double>(motion_timing.copied_size) / (1024. * 1024.) / std::max(motion_timing.frames, 1u),
-          motion_timing.uncounted, motion_timing.counted, motion_timing.dropped));
+          motion_timing.uncounted, motion_timing.counted, motion_timing.dropped,
+          motion_timing.scenery_draws, motion_timing.scenery_new, motion_timing.scenery_patched));
       motion_timing = {};
     }
   }

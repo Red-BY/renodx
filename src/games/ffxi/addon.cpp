@@ -134,7 +134,7 @@ auto* object_motion_setting = new renodx::utils::settings::Setting{
     .can_reset = false,
     .label = "[Dev] Object Motion Vectors",
     .section = "Graphics",
-    .tooltip = "Developer test. Lets DLAA and Motion Debug follow how characters move.\n"
+    .tooltip = "Developer test. Lets DLAA and Motion Debug follow how characters and windmills move.\n"
                "Needs [Dev] Helper Mode at Motion Debug or DLAA.",
     .is_enabled = []() {
       const float helper_mode = helper_mode_setting->GetValue();
