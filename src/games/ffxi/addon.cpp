@@ -61,7 +61,6 @@ constexpr float SCENE_BLIT_MODE_UI_SCALED = 4.f;
 constexpr float SCENE_TEXT_MODE_NONE = 0.f;
 constexpr float SCENE_TEXT_MODE_ALPHA = 1.f;
 constexpr float SCENE_TEXT_MODE_MAX = 2.f;
-constexpr uint32_t ADDITIVE_UI_TEXT_PS_HASH = 0x575CF9B6u;
 constexpr uint32_t SCENE_BLIT_PS_HASH = 0x8C5BA69Fu;
 constexpr uint32_t INTERFACE_PS_HASH = 0x607B2AA1u;
 constexpr uint32_t INTERFACE_FILL_PS_HASH = 0xBCE32EDAu;
@@ -197,10 +196,9 @@ bool IsHeadroomWanted() {
   return shader_injection.tone_map_type != 0.f
          && shader_injection.peak_white_nits > shader_injection.graphics_white_nits;
 }
-// Samplers and pipelines keep the state they are created with. DllMain copies both settings here once, before the
-// device exists, so changing a setting cannot mix old and new state in one session.
+// Samplers keep the state they are created with. DllMain copies this setting here once, before the device exists, so
+// changing it cannot mix old and new state in one session.
 float active_anisotropic_filtering = 0.f;
-float active_text_glow_fix = 0.f;
 
 auto* split_scene_command_list_setting = new renodx::utils::settings::Setting{
     .key = "DevSplitSceneCommandList",
@@ -310,7 +308,7 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   for (const auto& subobject : pipeline_info->details.subobjects) {
     if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
     const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
-    // OnCreatePipeline switches the additive scene text pipeline to MAX when Text Glow Fix is on.
+    // OnCreatePipeline switches the additive damage number pipeline to MAX.
     if (blend_desc->blend_enable[0] && blend_desc->color_blend_op[0] == reshade::api::blend_op::max) {
       shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_MAX;
     }
@@ -510,18 +508,6 @@ auto* anisotropic_filtering_setting = new renodx::utils::settings::Setting{
                "Off uses the game's own texture filtering.\n"
                "Restart the game to apply.",
     .labels = {"Off", "4x", "8x", "16x"},
-    .is_global = true,
-};
-
-auto* text_glow_fix_setting = new renodx::utils::settings::Setting{
-    .key = "TextGlowFix",
-    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-    .default_value = 1.f,
-    .label = "Text Glow Fix",
-    .section = "Graphics",
-    .tooltip = "Stops interface text and damage numbers from glowing over bright areas.\n"
-               "Off uses the game's original blending.\n"
-               "Restart the game to apply.",
     .is_global = true,
 };
 
@@ -856,7 +842,6 @@ renodx::utils::settings::Settings settings = {
         },
     },
     anisotropic_filtering_setting,
-    text_glow_fix_setting,
     split_scene_command_list_setting,
     helper_round_trip_setting,
     helper_mode_setting,
@@ -869,8 +854,7 @@ renodx::utils::settings::Settings settings = {
         .section = "Graphics",
         .labels = {"Restart the game to apply your changes."},
         .is_visible = []() {
-          return anisotropic_filtering_setting->GetValue() != active_anisotropic_filtering
-                 || text_glow_fix_setting->GetValue() != active_text_glow_fix;
+          return anisotropic_filtering_setting->GetValue() != active_anisotropic_filtering;
         },
     },
 };
@@ -1003,30 +987,13 @@ bool OnCreatePipeline(reshade::api::device* device,
     return false;
   }
 
-  if (active_text_glow_fix == 0.f || blend_desc->dest_color_blend_factor[0] != reshade::api::blend_factor::one
-      || blend_desc->color_blend_op[0] != reshade::api::blend_op::add) {
-    return false;
-  }
-
-  // FFXI's high-res text pass (0x575CF9B6) uses ONE+ONE additive blending directly onto the
-  // float16 display buffer. In UNORM that hardware-clamped at 1.0, but in RGBA16F it sums past
-  // 1.0 and blooms anti-aliased glyph edges over bright transparent chat backgrounds. MAX blend
-  // caps text edges and leaves the scene unchanged where text is black (0).
-  // Blend state is fixed at creation, and the UI, scene and display targets share one format. This
-  // therefore also affects any other ONE+ONE draw using this shader, and stays on with Preset Off.
-  if (pixel_shader_hash == ADDITIVE_UI_TEXT_PS_HASH
-      && blend_desc->source_color_blend_factor[0] == reshade::api::blend_factor::one) {
-    blend_desc->color_blend_op[0] = reshade::api::blend_op::max;
-    reshade::log::message(reshade::log::level::info,
-                          "Overrode 0x575CF9B6 ONE+ONE additive blend to MAX.");
-    return true;
-  }
-
   // Damage numbers add SRC_ALPHA+ONE onto the float16 Scene Buffer, so the sum with the scene passes
   // 1.0 and becomes an HDR highlight. MAX ignores blend factors, so 0xA468F74B multiplies by alpha.
   if (pixel_shader_hash == ffxi_split::DAMAGE_NUMBER_PS_HASH
       && vertex_shader_hash == ffxi_split::SCREEN_SPACE_VS_HASH
-      && blend_desc->source_color_blend_factor[0] == reshade::api::blend_factor::source_alpha) {
+      && blend_desc->source_color_blend_factor[0] == reshade::api::blend_factor::source_alpha
+      && blend_desc->dest_color_blend_factor[0] == reshade::api::blend_factor::one
+      && blend_desc->color_blend_op[0] == reshade::api::blend_op::add) {
     blend_desc->color_blend_op[0] = reshade::api::blend_op::max;
     reshade::log::message(reshade::log::level::info,
                           "Overrode 0xA468F74B SRC_ALPHA+ONE additive blend to MAX.");
@@ -1434,7 +1401,6 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     active_anisotropic_filtering = anisotropic_filtering_setting->GetValue();
-    active_text_glow_fix = text_glow_fix_setting->GetValue();
     if (split_scene_command_list_setting->GetValue() != 0.f) {
       renodx::utils::state::use_snapshot = true;
       for (auto& [shader_hash, custom_shader] : custom_shaders) {
