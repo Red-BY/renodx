@@ -64,7 +64,9 @@ constexpr float SCENE_TEXT_MODE_MAX = 2.f;
 constexpr uint32_t ADDITIVE_UI_TEXT_PS_HASH = 0x575CF9B6u;
 constexpr uint32_t SCENE_BLIT_PS_HASH = 0x8C5BA69Fu;
 constexpr uint32_t INTERFACE_PS_HASH = 0x607B2AA1u;
+constexpr uint32_t INTERFACE_FILL_PS_HASH = 0xBCE32EDAu;
 constexpr uint32_t INTERFACE_COMPOSITE_PS_HASH = 0x41CE20BCu;
+constexpr uint32_t UI_HEADROOM_PAUSE_FRAMES = 60u;
 // Indexed by the Anisotropic Filtering setting. The first entry is Off.
 constexpr float ANISOTROPY_LEVELS[] = {0.f, 4.f, 8.f, 16.f};
 
@@ -96,8 +98,11 @@ std::mutex interface_mutex;
 std::unordered_map<uint64_t, InterfaceBuffer> interface_buffers;
 // By the handle of the game's pipeline.
 std::unordered_map<uint64_t, InterfaceCompositePipelines> interface_composite_pipelines;
-// Set for the session when a draw cannot work with headroom.
+// Set for the session when a blend or composite pipeline cannot work with headroom.
 std::atomic<bool> is_ui_headroom_blocked = false;
+// Counts down after an unsupported draw writes the redirected UI buffer.
+std::atomic<uint32_t> ui_headroom_pause_frames = 0u;
+std::atomic<bool> has_logged_unsupported_interface_draw = false;
 
 std::optional<InterfaceBuffer> GetInterfaceBuffer(reshade::api::resource resource) {
   const std::scoped_lock lock(interface_mutex);
@@ -268,6 +273,13 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   return true;
 }
 
+bool OnInterfaceLayer(reshade::api::command_list* cmd_list) {
+  const auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
+  shader_injection.custom_is_scene_blit =
+      (list != nullptr && list->is_scaled) ? SCENE_BLIT_MODE_UI_SCALED : SCENE_BLIT_MODE_NONE;
+  return true;
+}
+
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntryCallback(0x8C5BA69F, [](reshade::api::command_list* cmd_list) {
       shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_NONE;
@@ -326,7 +338,8 @@ renodx::mods::shader::CustomShaders custom_shaders = {
                   1u, &buffer.rtv, renodx::utils::swapchain::GetDepthStencil(cmd_list));
             }
             buffer.is_scaled = buffer.resource.handle != 0u && buffer.can_scale && IsHeadroomWanted()
-                               && !is_ui_headroom_blocked.load(std::memory_order_relaxed);
+                               && !is_ui_headroom_blocked.load(std::memory_order_relaxed)
+                               && ui_headroom_pause_frames.load(std::memory_order_relaxed) == 0u;
             is_scaled = buffer.is_scaled;
             list->is_redirected = buffer.resource.handle != 0u;
             list->is_scaled = is_scaled;
@@ -371,12 +384,8 @@ renodx::mods::shader::CustomShaders custom_shaders = {
       }
       return true;
     }),
-    CustomShaderEntryCallback(0x607B2AA1, [](reshade::api::command_list* cmd_list) {
-      const auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
-      shader_injection.custom_is_scene_blit =
-          (list != nullptr && list->is_scaled) ? SCENE_BLIT_MODE_UI_SCALED : SCENE_BLIT_MODE_NONE;
-      return true;
-    }),
+    CustomShaderEntryCallback(0x607B2AA1, &OnInterfaceLayer),
+    CustomShaderEntryCallback(0xBCE32EDA, &OnInterfaceLayer),
     CustomShaderEntry(0x4B592F3A),
     CustomShaderEntry(0x4D0594FE),
     CustomShaderEntry(0x18587776),
@@ -842,6 +851,11 @@ void OnPresent(reshade::api::command_queue* queue,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
   display_buffer_handle.store(0u, std::memory_order_relaxed);
+  uint32_t pause_frames = ui_headroom_pause_frames.load(std::memory_order_relaxed);
+  while (pause_frames > 0u
+         && !ui_headroom_pause_frames.compare_exchange_weak(pause_frames, pause_frames - 1u,
+                                                            std::memory_order_relaxed)) {
+  }
 
   ffxi_split::UpdateHelperRoundTrip(split_scene_command_list_setting->GetValue() != 0.f
                                         && helper_round_trip_setting->GetValue() != 0.f,
@@ -893,6 +907,17 @@ bool OnCreateSampler(reshade::api::device* device, reshade::api::sampler_desc& d
   return true;
 }
 
+// A color as blend factor would be scaled twice, or not at all.
+bool HasColorBlendFactor(const reshade::api::blend_desc& blend_desc) {
+  const auto is_color = [](reshade::api::blend_factor factor) {
+    return factor == reshade::api::blend_factor::source_color
+           || factor == reshade::api::blend_factor::one_minus_source_color
+           || factor == reshade::api::blend_factor::dest_color
+           || factor == reshade::api::blend_factor::one_minus_dest_color;
+  };
+  return is_color(blend_desc.source_color_blend_factor[0]) || is_color(blend_desc.dest_color_blend_factor[0]);
+}
+
 bool OnCreatePipeline(reshade::api::device* device,
                       reshade::api::pipeline_layout layout,
                       uint32_t subobject_count,
@@ -923,14 +948,7 @@ bool OnCreatePipeline(reshade::api::device* device,
   if (blend_desc == nullptr || !blend_desc->blend_enable[0]) return false;
 
   if (pixel_shader_hash == INTERFACE_PS_HASH) {
-    // A color as blend factor would be scaled twice, or not at all.
-    const auto is_color = [](reshade::api::blend_factor factor) {
-      return factor == reshade::api::blend_factor::source_color
-             || factor == reshade::api::blend_factor::one_minus_source_color
-             || factor == reshade::api::blend_factor::dest_color
-             || factor == reshade::api::blend_factor::one_minus_dest_color;
-    };
-    if ((is_color(blend_desc->source_color_blend_factor[0]) || is_color(blend_desc->dest_color_blend_factor[0]))
+    if (HasColorBlendFactor(*blend_desc)
         && !is_ui_headroom_blocked.exchange(true, std::memory_order_relaxed)) {
       reshade::log::message(reshade::log::level::warning,
                             "Highlights behind the interface are off until restart. Unsupported interface blend.");
@@ -1062,7 +1080,7 @@ void OnDestroyDevice(reshade::api::device* device) {
   }
 }
 
-// Turns headroom off when an unknown shader writes the scaled UI buffer.
+// Pauses headroom while an unknown shader writes the redirected UI buffer.
 constexpr auto ON_INTERFACE_DRAW = []<typename Context>
   requires(std::is_same_v<typename Context::ArgumentType, renodx::utils::command_action::DrawArguments>
            || std::is_same_v<typename Context::ArgumentType, renodx::utils::command_action::DrawIndexedArguments>)
@@ -1076,7 +1094,22 @@ constexpr auto ON_INTERFACE_DRAW = []<typename Context>
       cmd_list, reshade::api::pipeline_stage::pixel_shader, &context.bound_state_cache);
   if (pixel_shader_hash == INTERFACE_PS_HASH) return {};
 
-  if (!list->is_scaled) return {};
+  if (pixel_shader_hash == INTERFACE_FILL_PS_HASH) {
+    const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
+        cmd_list, reshade::api::pipeline_stage::pixel_shader, &context.bound_state_cache);
+    if (pipeline_info != nullptr) {
+      bool is_supported = true;
+      for (const auto& subobject : pipeline_info->details.subobjects) {
+        if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
+        const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
+        if (blend_desc != nullptr && blend_desc->blend_enable[0] && HasColorBlendFactor(*blend_desc)) {
+          is_supported = false;
+        }
+        break;
+      }
+      if (is_supported) return {};
+    }
+  }
   if (pixel_shader_hash == SCENE_BLIT_PS_HASH) {
     const auto source = renodx::utils::resource::GetResourceFromView(
         cmd_list->get_device(), renodx::utils::state::GetBoundResourceView(
@@ -1084,9 +1117,10 @@ constexpr auto ON_INTERFACE_DRAW = []<typename Context>
                                     reshade::api::descriptor_type::shader_resource_view, 0u));
     if (source.handle == scene_buffer_handle.load(std::memory_order_relaxed)) return {};
   }
-  if (!is_ui_headroom_blocked.exchange(true, std::memory_order_relaxed)) {
+  ui_headroom_pause_frames.store(UI_HEADROOM_PAUSE_FRAMES, std::memory_order_relaxed);
+  if (list->is_scaled && !has_logged_unsupported_interface_draw.exchange(true, std::memory_order_relaxed)) {
     renodx::utils::log::w(std::format(
-        "Highlights behind the interface are off until restart. Unsupported interface draw: pixel shader {:#010x}.",
+        "Unsupported interface draw: pixel shader {:#010x}. Highlights behind the interface are off while it is used.",
         pixel_shader_hash));
   }
   return {};
