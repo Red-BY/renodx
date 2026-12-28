@@ -22,6 +22,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -144,6 +145,8 @@ struct ListTracking {
   reshade::api::resource vertex_buffer = {0u};
   uint64_t vertex_buffer_offset = 0u;
   uint32_t vertex_stride = 0u;
+  reshade::api::resource index_buffer = {0u};
+  uint64_t index_buffer_offset = 0u;
   uint32_t index_size = 0u;
   // True while the list also has the motion target bound.
   bool is_motion_target_bound = false;
@@ -256,6 +259,8 @@ struct SplitState {
   std::atomic<bool> may_have_jittered_viewports = false;
   // Changed only with the mutex held. Atomic so that draws and binds cost one load when it is off.
   std::atomic<ObjectMotionStatus> object_motion_status = ObjectMotionStatus::OFF;
+  // True while ObjectMotion exists. Its vertex counts must follow the game's index buffers also when the status is OFF.
+  std::atomic<bool> has_vertex_counts = false;
 };
 
 static SplitState split_state;
@@ -379,6 +384,7 @@ static void ReleaseQueue(SplitState* state) {
     list.read_vertices = nullptr;
   }
   state->object_motion_status.store(ObjectMotionStatus::OFF, std::memory_order_relaxed);
+  state->has_vertex_counts.store(false, std::memory_order_relaxed);
   state->jitter = {};
   state->text_split_status.store(TextSplitStatus::CLOSED, std::memory_order_relaxed);
   state->scene_buffer_handle = 0u;
@@ -551,7 +557,7 @@ static void OnInitResource(reshade::api::device* device,
 static void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
   const bool is_depth_buffer = split_state.is_tracking_depth.load(std::memory_order_relaxed)
                                && split_state.depth_buffer_usages.erase(resource.handle) != 0u;
-  if (!is_depth_buffer
+  if (!is_depth_buffer && !split_state.has_vertex_counts.load(std::memory_order_relaxed)
       && split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::OFF) {
     return;
   }
@@ -559,12 +565,17 @@ static void OnDestroyResource(reshade::api::device* device, reshade::api::resour
   if (split_state.resources != nullptr && split_state.resources->object_motion != nullptr) {
     auto& motion = *split_state.resources->object_motion;
     motion.buffers.buffers.erase(resource.handle);
+    motion.DropVertexCounts(resource.handle, 0u, UINT64_MAX);
     if (motion.cached_matrices.buffer == resource.handle) {
       motion.cached_matrices.buffer = 0u;
     }
     auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource.handle));
-    if (std::erase_if(motion.pending_copies, [buffer](const auto& interval) { return interval.buffer == buffer; })
-        != 0u) {
+    const bool has_pending_copies = std::erase_if(motion.pending_copies, [&motion, buffer](const auto& interval) {
+                                      if (interval.buffer != buffer) return false;
+                                      motion.pending_size -= ffxi_motion::AlignCopySize(interval.end - interval.begin);
+                                      return true;
+                                    }) != 0u;
+    if (has_pending_copies) {
       // A new buffer can get the same handle.
       for (size_t i = motion.first_pending_record; i < motion.current.records.size(); ++i) {
         if (motion.current.records[i].vertex_buffer == buffer) {
@@ -579,6 +590,31 @@ static void OnDestroyResource(reshade::api::device* device, reshade::api::resour
   if (split_state.frame_inputs.depth_buffer_handle == resource.handle) {
     split_state.frame_inputs.depth_buffer_handle = 0u;
   }
+}
+
+static bool OnCopyBufferRegion(reshade::api::command_list* cmd_list,
+                               reshade::api::resource source,
+                               uint64_t source_offset,
+                               reshade::api::resource dest,
+                               uint64_t dest_offset,
+                               uint64_t size) {
+  if (!split_state.has_vertex_counts.load(std::memory_order_relaxed)) return false;
+  const std::unique_lock lock(split_state.mutex);
+  if (split_state.resources != nullptr && split_state.resources->object_motion != nullptr) {
+    split_state.resources->object_motion->DropVertexCounts(dest.handle, dest_offset, dest_offset + size);
+  }
+  return false;
+}
+
+static bool OnCopyResource(reshade::api::command_list* cmd_list,
+                           reshade::api::resource source,
+                           reshade::api::resource dest) {
+  if (!split_state.has_vertex_counts.load(std::memory_order_relaxed)) return false;
+  const std::unique_lock lock(split_state.mutex);
+  if (split_state.resources != nullptr && split_state.resources->object_motion != nullptr) {
+    split_state.resources->object_motion->DropVertexCounts(dest.handle, 0u, UINT64_MAX);
+  }
+  return false;
 }
 
 static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_list,
@@ -649,6 +685,8 @@ static void OnBindIndexBuffer(reshade::api::command_list* cmd_list,
   const std::unique_lock lock(split_state.mutex);
   const auto found = split_state.lists.find(cmd_list);
   if (found == split_state.lists.end()) return;
+  found->second.index_buffer = buffer;
+  found->second.index_buffer_offset = offset;
   found->second.index_size = index_size;
 }
 
@@ -850,6 +888,7 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
     if (status != ObjectMotionStatus::RECORDING || draw == nullptr || pipeline_info == nullptr) return false;
     if (!list.is_scene_buffer_bound || list.render_target_count != 1u || list.dsv.handle == 0u) return false;
     if (draw->instance_count != 1u || draw->first_instance != 0u || draw->vertex_offset != 0) return false;
+    if (draw->index_count == 0u || list.index_buffer.handle == 0u) return false;
     if (list.index_size != 2u || list.viewport_count != 1u || list.vertex_buffer.handle == 0u) return false;
     if (list.vertex_stride == 0u || list.read_vertices == motion.current_vertices.Get()
         || (motion.pending_list != nullptr && motion.pending_list != cmd_list)) {
@@ -952,21 +991,71 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
         .index_count = draw->index_count,
         .first_index = draw->first_index,
     };
-    record.vertex_buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(list.vertex_buffer.handle));
     record.vertex_offset = list.vertex_buffer_offset;
     record.vertex_copy.StrideInBytes = list.vertex_stride;
-    const uint64_t copy_end = std::min(
-        record.vertex_offset + (ffxi_motion::MAX_DRAW_VERTICES * list.vertex_stride), vertex_buffer_size);
-    motion.pending_list = cmd_list;
-    auto& copies = motion.pending_copies;
-    // Most draws overlap the one before.
-    if (!copies.empty() && copies.back().buffer == record.vertex_buffer && record.vertex_offset <= copies.back().end
-        && copies.back().begin <= copy_end) {
-      copies.back().begin = std::min(copies.back().begin, record.vertex_offset);
-      copies.back().end = std::max(copies.back().end, copy_end);
-    } else {
-      copies.push_back({.buffer = record.vertex_buffer, .begin = record.vertex_offset, .end = copy_end});
+    const ffxi_motion::IndexRange index_range = {
+        .offset = list.index_buffer_offset + (draw->first_index * uint64_t{sizeof(uint16_t)}),
+        .index_count = draw->index_count,
+    };
+    if (const auto found_counts = motion.vertex_counts.find(list.index_buffer.handle);
+        found_counts != motion.vertex_counts.end()) {
+      const auto found_count = found_counts->second.find(index_range);
+      if (found_count != found_counts->second.end()) {
+        record.vertex_count = found_count->second;
+      }
     }
+    if (record.vertex_count == 0u) {
+      ++motion.timing.uncounted;
+      if (motion.index_fence_value == 0u) {
+        const auto* index_buffer = motion.buffers.Find(list.index_buffer.handle);
+        if (index_buffer != nullptr && !index_buffer->is_cpu_visible
+            && index_range.offset + (draw->index_count * uint64_t{sizeof(uint16_t)}) <= index_buffer->size) {
+          motion.pending_list = cmd_list;
+          motion.index_requests.push_back({.buffer = list.index_buffer.handle, .range = index_range});
+        }
+      }
+    } else {
+      auto& copies = motion.pending_copies;
+      ffxi_motion::VertexInterval interval = {
+          .buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(list.vertex_buffer.handle)),
+          .begin = record.vertex_offset,
+          .end = std::min(record.vertex_offset + (uint64_t{record.vertex_count} * list.vertex_stride),
+                          vertex_buffer_size),
+      };
+      // The run of intervals that overlap or touch the new one. Their ends are sorted like their begins.
+      const auto first_joined = std::ranges::lower_bound(
+          copies, std::tuple(interval.buffer, interval.begin), {}, [](const ffxi_motion::VertexInterval& candidate) {
+            return std::tuple(candidate.buffer, candidate.end);
+          });
+      auto last_joined = first_joined;
+      uint64_t pending_size = motion.pending_size;
+      for (; last_joined != copies.end() && last_joined->buffer == interval.buffer
+             && last_joined->begin <= interval.end;
+           ++last_joined) {
+        pending_size -= ffxi_motion::AlignCopySize(last_joined->end - last_joined->begin);
+        interval.begin = std::min(interval.begin, last_joined->begin);
+        interval.end = std::max(interval.end, last_joined->end);
+      }
+      pending_size += ffxi_motion::AlignCopySize(interval.end - interval.begin);
+      if (motion.copied_size + pending_size > ffxi_motion::VERTEX_COPY_SIZE) {
+        ++motion.timing.clipped;
+        if (!std::exchange(motion.has_logged_copy_limit, true)) {
+          renodx::utils::log::w("ffxi_motion: Too many vertices in one frame. Some models only have camera motion.");
+        }
+      } else {
+        record.vertex_buffer = interval.buffer;
+        motion.pending_list = cmd_list;
+        motion.pending_size = pending_size;
+        if (first_joined == last_joined) {
+          copies.insert(first_joined, interval);
+        } else {
+          // Moves nothing when only one interval is joined, as for most draws.
+          *first_joined = interval;
+          copies.erase(first_joined + 1, last_joined);
+        }
+      }
+    }
+    // Also without a copy, or later draws of the same key pair with the wrong one.
     const auto record_index = static_cast<uint32_t>(motion.current.records.size());
     motion.current.records.push_back(record);
     const auto [found_sequence, is_first_draw] = motion.current.sequences.try_emplace(
@@ -984,7 +1073,11 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const Index
     if (sequence.next_previous_record == ffxi_motion::NO_RECORD) return false;
     const auto& previous_record = motion.previous.records[sequence.next_previous_record];
     sequence.next_previous_record = previous_record.next_record;
-    if (previous_record.vertex_copy.BufferLocation == 0u) return false;
+    // A smaller previous slice does not have all vertices, and missing ones read as 0.
+    if (record.vertex_count == 0u || previous_record.vertex_copy.BufferLocation == 0u
+        || previous_record.vertex_count < record.vertex_count) {
+      return false;
+    }
     ++motion.timing.matched;
     if (motion.draw_count >= ffxi_motion::MAX_MOTION_DRAWS) return false;
 
@@ -1140,6 +1233,10 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
     }
     motion->copied_size = 0u;
     motion->DropPendingCopies();
+    if (motion->index_fence_value != 0u
+        && split_state.resources->retire_fence->GetCompletedValue() >= motion->index_fence_value) {
+      ffxi_motion::FinishIndexReads(motion);
+    }
     ++motion->timing.frames;
     motion->timing.cpu_total_ms += motion->frame_cpu_ms;
     motion->timing.cpu_max_ms = std::max(motion->timing.cpu_max_ms, motion->frame_cpu_ms);
@@ -1180,12 +1277,36 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
       result = native_device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc,
                                                       D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(vertices));
     }
+    if (SUCCEEDED(result)) {
+      result = native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                     IID_PPV_ARGS(&motion->index_allocator));
+    }
+    if (SUCCEEDED(result)) {
+      result = native_device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, motion->index_allocator.Get(),
+                                                nullptr, IID_PPV_ARGS(&motion->index_list));
+    }
+    if (SUCCEEDED(result)) {
+      result = motion->index_list->Close();
+    }
+    if (SUCCEEDED(result)) {
+      const D3D12_HEAP_PROPERTIES readback_heap = {.Type = D3D12_HEAP_TYPE_READBACK};
+      buffer_desc.Width = ffxi_motion::INDEX_READ_SIZE;
+      result = native_device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc,
+                                                      D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                      IID_PPV_ARGS(&motion->index_readback));
+    }
+    if (SUCCEEDED(result)) {
+      void* index_data = nullptr;
+      result = motion->index_readback->Map(0u, nullptr, &index_data);
+      motion->index_data = static_cast<const uint8_t*>(index_data);
+    }
     if (FAILED(result)) {
       delete motion;
       DisableSession(&split_state, "Motion buffer creation", result);
       can_record_motion = false;
     } else {
       split_state.resources->object_motion = motion;
+      split_state.has_vertex_counts.store(true, std::memory_order_relaxed);
     }
   }
   // The GPU can still be reading the next segment.
@@ -1204,6 +1325,8 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
       list.vertex_buffer = {0u};
       list.vertex_buffer_offset = 0u;
       list.vertex_stride = 0u;
+      list.index_buffer = {0u};
+      list.index_buffer_offset = 0u;
       list.index_size = 0u;
     }
   }
@@ -1510,7 +1633,7 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
     motion->current.Clear();
   }
   if (motion != nullptr) {
-    // Destroyed buffers are no longer erased once the status is OFF.
+    // Nothing needs the table until the next present.
     motion->buffers.Clear();
   }
   // The split list gets the game's own state back below. Other lists can still have the motion state.
@@ -1530,10 +1653,15 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   if (resources.timestamp_heap != nullptr) {
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp);
   }
+  HRESULT index_result = S_FALSE;
   if (motion != nullptr) {
     // Without the helper, nothing uses this frame's motion.
     if (use_helper && motion->pending_list == cmd_list) {
       ffxi_motion::FlushVertexCopies(motion, native_list);
+      index_result = ffxi_motion::RecordIndexReads(motion);
+      if (FAILED(index_result)) {
+        DisableSession(&split_state, "Index read recording", index_result);
+      }
     }
     motion->DropPendingCopies();
   }
@@ -1552,6 +1680,17 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   split_state.native_queue->ExecuteCommandLists(1u, submitted_lists);
   // A second split before a reset has just submitted the work recorded on the previous slot.
   RetireActiveSlot(&split_state, &list);
+  if (index_result == S_OK) {
+    // In its own call, because the game's buffers return to COMMON only at the end of the call before. The game still
+    // keeps them, because its list is not finished.
+    ID3D12CommandList* const index_lists[] = {motion->index_list.Get()};
+    split_state.native_queue->ExecuteCommandLists(1u, index_lists);
+    result = SignalRetireFence(&split_state);
+    if (FAILED(result)) {
+      DisableSession(&split_state, "Fence signal", result);
+    }
+    motion->index_fence_value = resources.last_fence_value;
+  }
   const bool is_frame_submitted = use_helper && ffxi_helper_bridge::SubmitFrame(split_state.native_queue, frame);
   split_state.has_submitted_since_present = is_frame_submitted;
   split_state.helper_mode = mode;
@@ -1621,11 +1760,13 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
     if (split_state.resources != nullptr && split_state.resources->object_motion != nullptr) {
       auto& motion_timing = split_state.resources->object_motion->timing;
       renodx::utils::log::i(std::format(
-          "ffxi_motion: draws={} matched={} patched={} cpu_avg={:.3f}ms cpu_max={:.3f}ms clipped={} copied_avg={:.2f}MB",
+          "ffxi_motion: draws={} matched={} patched={} cpu_avg={:.3f}ms cpu_max={:.3f}ms clipped={} copied_avg={:.2f}MB "
+          "uncounted={} counted={} dropped={}",
           motion_timing.draws, motion_timing.matched, motion_timing.patched,
           motion_timing.cpu_total_ms / std::max(motion_timing.frames, 1u), motion_timing.cpu_max_ms,
           motion_timing.clipped,
-          static_cast<double>(motion_timing.copied_size) / (1024. * 1024.) / std::max(motion_timing.frames, 1u)));
+          static_cast<double>(motion_timing.copied_size) / (1024. * 1024.) / std::max(motion_timing.frames, 1u),
+          motion_timing.uncounted, motion_timing.counted, motion_timing.dropped));
       motion_timing = {};
     }
   }
@@ -1651,6 +1792,8 @@ static void Use(DWORD fdw_reason) {
       if (renodx::utils::state::use_snapshot) {
         reshade::register_event<reshade::addon_event::init_resource>(OnInitResource);
         reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+        reshade::register_event<reshade::addon_event::copy_buffer_region>(OnCopyBufferRegion);
+        reshade::register_event<reshade::addon_event::copy_resource>(OnCopyResource);
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
             OnBindRenderTargetsAndDepthStencil);
         reshade::register_event<reshade::addon_event::bind_viewports>(OnBindViewports);
@@ -1679,6 +1822,8 @@ static void Use(DWORD fdw_reason) {
       if (renodx::utils::state::use_snapshot) {
         reshade::unregister_event<reshade::addon_event::init_resource>(OnInitResource);
         reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+        reshade::unregister_event<reshade::addon_event::copy_buffer_region>(OnCopyBufferRegion);
+        reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResource);
         reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
             OnBindRenderTargetsAndDepthStencil);
         reshade::unregister_event<reshade::addon_event::bind_viewports>(OnBindViewports);

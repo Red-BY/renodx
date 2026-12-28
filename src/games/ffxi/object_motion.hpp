@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -40,12 +41,17 @@ constexpr uint32_t MATRIX_RING_SEGMENTS = 4u;
 // The current and the previous matrix.
 constexpr uint32_t DRAW_CONSTANTS_SIZE = 128u;
 constexpr uint32_t NO_RECORD = UINT32_MAX;
-constexpr uint64_t VERTEX_COPY_SIZE = 16u * 1024u * 1024u;
+constexpr uint64_t VERTEX_COPY_SIZE = 8u * 1024u * 1024u;
 constexpr uint64_t VERTEX_COPY_ALIGNMENT = 16u;
-// Scene draws use 16-bit indices, which cannot reach more vertices.
-constexpr uint64_t MAX_DRAW_VERTICES = 65536u;
+constexpr uint64_t INDEX_READ_SIZE = 512u * 1024u;
+// For each index buffer.
+constexpr size_t MAX_VERTEX_COUNTS = 65536u;
 
 using Matrix = std::array<float, 16u>;  // Row-major storage for column vectors.
+
+static uint64_t AlignCopySize(uint64_t size) {
+  return (size + VERTEX_COPY_ALIGNMENT - 1u) / VERTEX_COPY_ALIGNMENT * VERTEX_COPY_ALIGNMENT;
+}
 
 struct MotionPipeline {
   reshade::api::pipeline pipeline = {0u};  // 0 when refused.
@@ -70,9 +76,10 @@ struct DrawKey {
 
 struct DrawRecord {
   Matrix matrix;
-  // Where the game had the vertices. Used only until they are copied, or null when the buffer was destroyed before that.
+  // Where the game had the vertices. Used only until they are copied. Null when they are not copied.
   ID3D12Resource* vertex_buffer = nullptr;
   uint64_t vertex_offset = 0u;
+  uint32_t vertex_count = 0u;  // 0 when unknown.
   // The addon's own copy of the vertices. The address is 0 when there is no complete copy.
   D3D12_VERTEX_BUFFER_VIEW vertex_copy = {};
   // The next draw of the frame with the same key.
@@ -104,6 +111,23 @@ struct VertexInterval {
   uint64_t end;
   // The start in the addon's buffer. Set when the copy is recorded.
   uint64_t destination = 0u;
+};
+
+// The 16-bit indices of a draw. The offset is in bytes from the start of the buffer.
+struct IndexRange {
+  uint64_t offset;
+  uint32_t index_count;
+  auto operator<=>(const IndexRange&) const = default;
+  friend size_t hash_value(const IndexRange& range) {
+    return gtl::HashState::combine(0u, range.offset, range.index_count);
+  }
+};
+
+struct IndexRead {
+  uint64_t buffer;
+  IndexRange range;
+  uint64_t destination = 0u;  // In the readback buffer.
+  auto operator<=>(const IndexRead&) const = default;
 };
 
 // Facts that stay the same as long as the buffer exists.
@@ -174,6 +198,11 @@ struct MotionTimingWindow {
   // Draws whose vertices did not fit in the copy.
   uint32_t clipped = 0u;
   uint64_t copied_size = 0u;
+  // Draws whose vertex count is not known yet.
+  uint32_t uncounted = 0u;
+  // Index ranges that were read, and counts that were discarded because the game changed or destroyed the buffer.
+  uint32_t counted = 0u;
+  uint32_t dropped = 0u;
   double cpu_total_ms = 0.;
   double cpu_max_ms = 0.;
 };
@@ -184,7 +213,7 @@ struct ObjectMotion {
   FrameRecords previous;
   // By the handle of the game's pipeline. The owner destroys the pipelines.
   std::unordered_map<uint64_t, MotionPipeline> pipelines;
-  // Empty unless motion is being recorded, because only then destroyed buffers are erased.
+  // Empty unless motion is being recorded.
   BufferTable buffers;
 
   // An upload buffer that stays mapped.
@@ -200,10 +229,27 @@ struct ObjectMotion {
   uint64_t copied_size = 0u;
   // The vertices of the records from first_pending_record on, whose copies are not recorded yet. The copies belong on
   // the list that has the draws, because that is as long as the game keeps its buffers.
+  // Always sorted by buffer and begin. Intervals of the same buffer never overlap or touch.
   std::vector<VertexInterval> pending_copies;
+  // The aligned size of pending_copies.
+  uint64_t pending_size = 0u;
   reshade::api::command_list* pending_list = nullptr;
   size_t first_pending_record = 0u;
   bool has_logged_copy_limit = false;
+
+  // How many vertices each index range can reach, by the handle of the game's index buffer. An entry must go away when
+  // the game changes or destroys that part of the buffer.
+  gtl::flat_hash_map<uint64_t, gtl::flat_hash_map<IndexRange, uint32_t>> vertex_counts;
+  // The unknown ranges of the draws on pending_list. The game keeps their buffers only as long as that list.
+  std::vector<IndexRead> index_requests;
+  // The ranges that the GPU is copying, and the fence value after the copies. The value is 0 when there are none.
+  std::vector<IndexRead> index_reads;
+  uint64_t index_fence_value = 0u;
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> index_allocator;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> index_list;
+  // Stays mapped.
+  Microsoft::WRL::ComPtr<ID3D12Resource> index_readback;
+  const uint8_t* index_data = nullptr;
 
   // Valid for one frame, because the game reuses the memory.
   CachedMatrices cached_matrices;
@@ -216,8 +262,28 @@ struct ObjectMotion {
   // Records without a copy are not matched in the next frame.
   void DropPendingCopies() {
     pending_copies.clear();
+    pending_size = 0u;
+    index_requests.clear();
     pending_list = nullptr;
     first_pending_record = current.records.size();
+  }
+
+  // Call when the game changes or destroys a part of a buffer. The GPU can still be copying dropped ranges, so the
+  // fence value stays.
+  void DropVertexCounts(uint64_t buffer, uint64_t begin, uint64_t end) {
+    const auto overlaps = [begin, end](const IndexRange& range) {
+      return range.offset < end && begin < range.offset + (range.index_count * uint64_t{sizeof(uint16_t)});
+    };
+    const auto is_dropped = [&](const IndexRead& read) { return read.buffer == buffer && overlaps(read.range); };
+    std::erase_if(index_requests, is_dropped);
+    std::erase_if(index_reads, is_dropped);
+    const auto found = vertex_counts.find(buffer);
+    if (found == vertex_counts.end()) return;
+    timing.dropped += static_cast<uint32_t>(
+        gtl::erase_if(found->second, [&](const auto& entry) { return overlaps(entry.first); }));
+    if (found->second.empty()) {
+      vertex_counts.erase(found);
+    }
   }
 };
 
@@ -225,33 +291,12 @@ struct ObjectMotion {
 // its first use in a submission and decays after it, and no list reads and writes the same one.
 static void FlushVertexCopies(ObjectMotion* motion, ID3D12GraphicsCommandList* cmd_list) {
   auto& intervals = motion->pending_copies;
-  std::ranges::sort(intervals, {}, [](const VertexInterval& interval) {
-    return std::tuple(interval.buffer, interval.begin);
-  });
-  size_t joined_count = 0u;
-  for (const auto& interval : intervals) {
-    if (joined_count != 0u) {
-      auto& last = intervals[joined_count - 1u];
-      if (last.buffer == interval.buffer && interval.begin <= last.end) {
-        last.end = std::max(last.end, interval.end);
-        continue;
-      }
-    }
-    intervals[joined_count] = interval;
-    ++joined_count;
-  }
-  intervals.erase(intervals.begin() + static_cast<ptrdiff_t>(joined_count), intervals.end());
-
   for (auto& interval : intervals) {
     interval.destination = motion->copied_size;
-    const uint64_t size = std::min(interval.end - interval.begin, VERTEX_COPY_SIZE - motion->copied_size);
-    if (size != interval.end - interval.begin && !std::exchange(motion->has_logged_copy_limit, true)) {
-      renodx::utils::log::w("ffxi_motion: Too many vertices in one frame. Some models only have camera motion.");
-    }
-    if (size == 0u) continue;
+    const uint64_t size = interval.end - interval.begin;
     cmd_list->CopyBufferRegion(motion->current_vertices.Get(), interval.destination, interval.buffer, interval.begin,
                                size);
-    motion->copied_size += (size + VERTEX_COPY_ALIGNMENT - 1u) / VERTEX_COPY_ALIGNMENT * VERTEX_COPY_ALIGNMENT;
+    motion->copied_size += AlignCopySize(size);
     motion->timing.copied_size += size;
   }
 
@@ -264,17 +309,55 @@ static void FlushVertexCopies(ObjectMotion* motion, ID3D12GraphicsCommandList* c
         intervals, std::tuple(record.vertex_buffer, record.vertex_offset), {}, [](const VertexInterval& candidate) {
           return std::tuple(candidate.buffer, candidate.begin);
         }));
-    const uint64_t record_end =
-        std::min(record.vertex_offset + (MAX_DRAW_VERTICES * record.vertex_copy.StrideInBytes), interval.end);
-    const uint64_t copy_end =
-        std::min(interval.end, interval.begin + VERTEX_COPY_SIZE - interval.destination);
-    if (record_end > copy_end) {
-      ++motion->timing.clipped;
-      continue;
-    }
     record.vertex_copy.BufferLocation = address + interval.destination + (record.vertex_offset - interval.begin);
-    record.vertex_copy.SizeInBytes = static_cast<UINT>(copy_end - record.vertex_offset);
+    record.vertex_copy.SizeInBytes = static_cast<UINT>(interval.end - record.vertex_offset);
   }
+}
+
+// Records copies of the requested index ranges on the addon's own list. Submit it on its own, after the list that has
+// the draws: the game's buffers are then back in COMMON, and the game still keeps them. Returns S_FALSE when there is
+// nothing to submit.
+static HRESULT RecordIndexReads(ObjectMotion* motion) {
+  auto& requests = motion->index_requests;
+  if (requests.empty() || motion->index_fence_value != 0u) return S_FALSE;
+  motion->index_reads.clear();
+  std::ranges::sort(requests);
+  const auto duplicates = std::ranges::unique(requests);
+  requests.erase(duplicates.begin(), duplicates.end());
+
+  HRESULT result = motion->index_allocator->Reset();
+  if (FAILED(result)) return result;
+  result = motion->index_list->Reset(motion->index_allocator.Get(), nullptr);
+  if (FAILED(result)) return result;
+  uint64_t used_size = 0u;
+  for (auto& request : requests) {
+    const uint64_t size = request.range.index_count * uint64_t{sizeof(uint16_t)};
+    // The rest is requested again by later draws.
+    if (size > INDEX_READ_SIZE - used_size) continue;
+    request.destination = used_size;
+    motion->index_list->CopyBufferRegion(motion->index_readback.Get(), request.destination,
+                                         reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(request.buffer)),
+                                         request.range.offset, size);
+    motion->index_reads.push_back(request);
+    used_size += AlignCopySize(size);
+  }
+  return motion->index_list->Close();
+}
+
+// Call when the GPU has finished the index reads.
+static void FinishIndexReads(ObjectMotion* motion) {
+  for (const auto& read : motion->index_reads) {
+    auto& counts = motion->vertex_counts[read.buffer];
+    if (counts.size() >= MAX_VERTEX_COUNTS) {
+      counts.clear();
+    }
+    const std::span indices(reinterpret_cast<const uint16_t*>(motion->index_data + read.destination),
+                            read.range.index_count);
+    counts[read.range] = std::ranges::max(indices) + 1u;
+  }
+  motion->timing.counted += static_cast<uint32_t>(motion->index_reads.size());
+  motion->index_reads.clear();
+  motion->index_fence_value = 0u;
 }
 
 // Logs the result once. The caller keeps refused results, so that it does not try again.
