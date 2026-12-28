@@ -82,9 +82,10 @@ std::atomic<uint64_t> display_buffer_handle = 0u;
 // upgraded to float16 when it is large.
 struct InterfaceBuffer {
   reshade::api::device* device = nullptr;
-  reshade::api::resource resource = {0u};  // 0 until the next scene copy, which fills the whole buffer.
+  reshade::api::resource resource = {0u};  // 2 array slices (0: interface, 1: scene copy). 0 until the next scene copy.
   reshade::api::resource_view rtv = {0u};
   reshade::api::resource_view srv = {0u};
+  reshade::api::resource_view array_srv = {0u};
   bool has_failed = false;
   bool can_scale = false;  // The composite has pipelines for headroom.
   bool is_scaled = false;  // Holds RGB divided by UI_HEADROOM. Contents can outlive a frame, so only a copy changes it.
@@ -114,15 +115,52 @@ std::optional<InterfaceBuffer> GetInterfaceBuffer(reshade::api::resource resourc
 void DestroyInterfaceBuffer(const InterfaceBuffer& buffer) {
   if (buffer.rtv.handle != 0u) buffer.device->destroy_resource_view(buffer.rtv);
   if (buffer.srv.handle != 0u) buffer.device->destroy_resource_view(buffer.srv);
+  if (buffer.array_srv.handle != 0u) buffer.device->destroy_resource_view(buffer.array_srv);
   if (buffer.resource.handle != 0u) buffer.device->destroy_resource(buffer.resource);
 }
 
 // Interface state of one command list, so a layer draw needs no lock and no resource lookup.
 struct __declspec(uuid("5f0c1a52-3b7e-4d1c-9a86-0e7c2d94b8f1")) InterfaceListState {
-  reshade::api::resource target = {0u};  // The game's only render target, or 0.
-  bool is_redirected = false;            // The addon's buffer is bound in its place.
-  bool is_scaled = false;                // That buffer holds RGB divided by UI_HEADROOM.
+  reshade::api::resource target = {0u};        // The game's only render target, or 0.
+  reshade::api::resource addon_buffer = {0u};  // The addon's UI buffer bound in its place, or 0.
+  bool is_redirected = false;                  // The addon's buffer is bound in its place.
+  bool is_scaled = false;                      // That buffer holds RGB divided by UI_HEADROOM.
+  bool needs_scene_copy = false;               // Slice 0 holds the scene copy and has not been copied to slice 1 yet.
 };
+
+void CopySceneSlice(reshade::api::command_list* cmd_list, InterfaceListState* list) {
+  if (!list->needs_scene_copy) return;
+  list->needs_scene_copy = false;
+  if (list->addon_buffer.handle == 0u) return;
+
+  auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
+  auto* resource = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(list->addon_buffer.handle));
+  const D3D12_RESOURCE_BARRIER before[2] = {
+      {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+       .Transition = {resource, 0u, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+      {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+       .Transition = {resource, 1u, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST}},
+  };
+  native_list->ResourceBarrier(2u, before);
+  const D3D12_TEXTURE_COPY_LOCATION dst = {
+      .pResource = resource,
+      .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+      .SubresourceIndex = 1u,
+  };
+  const D3D12_TEXTURE_COPY_LOCATION src = {
+      .pResource = resource,
+      .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+      .SubresourceIndex = 0u,
+  };
+  native_list->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+  const D3D12_RESOURCE_BARRIER after[2] = {
+      {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+       .Transition = {resource, 0u, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET}},
+      {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+       .Transition = {resource, 1u, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET}},
+  };
+  native_list->ResourceBarrier(2u, after);
+}
 
 // Gives the addon's buffer the size of the game's. The only place that sets the size.
 bool CreateInterfaceBuffer(reshade::api::device* device, reshade::api::resource game_resource,
@@ -130,15 +168,22 @@ bool CreateInterfaceBuffer(reshade::api::device* device, reshade::api::resource 
   constexpr auto FORMAT = reshade::api::format::r16g16b16a16_unorm;
   const auto game_desc = device->get_resource_desc(game_resource);
   const reshade::api::resource_desc desc(
-      game_desc.texture.width, game_desc.texture.height, 1u, 1u, FORMAT, 1u, reshade::api::memory_heap::gpu_only,
-      reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource);
-  const reshade::api::resource_view_desc view_desc(FORMAT);
+      game_desc.texture.width, game_desc.texture.height, 2u, 1u, FORMAT, 1u, reshade::api::memory_heap::gpu_only,
+      reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource
+          | reshade::api::resource_usage::copy_source | reshade::api::resource_usage::copy_dest);
+  const reshade::api::resource_view_desc rtv_desc(
+      reshade::api::resource_view_type::texture_2d_array, FORMAT, 0u, 1u, 0u, 1u);
+  const reshade::api::resource_view_desc srv_desc(FORMAT);
+  const reshade::api::resource_view_desc array_srv_desc(
+      reshade::api::resource_view_type::texture_2d_array, FORMAT, 0u, 1u, 0u, 2u);
   buffer->device = device;
   if (device->create_resource(desc, nullptr, reshade::api::resource_usage::render_target, &buffer->resource)
-      && device->create_resource_view(buffer->resource, reshade::api::resource_usage::render_target, view_desc,
+      && device->create_resource_view(buffer->resource, reshade::api::resource_usage::render_target, rtv_desc,
                                       &buffer->rtv)
-      && device->create_resource_view(buffer->resource, reshade::api::resource_usage::shader_resource, view_desc,
-                                      &buffer->srv)) {
+      && device->create_resource_view(buffer->resource, reshade::api::resource_usage::shader_resource, srv_desc,
+                                      &buffer->srv)
+      && device->create_resource_view(buffer->resource, reshade::api::resource_usage::shader_resource, array_srv_desc,
+                                      &buffer->array_srv)) {
     return true;
   }
   DestroyInterfaceBuffer(*buffer);
@@ -341,8 +386,10 @@ renodx::mods::shader::CustomShaders custom_shaders = {
                                && !is_ui_headroom_blocked.load(std::memory_order_relaxed)
                                && ui_headroom_pause_frames.load(std::memory_order_relaxed) == 0u;
             is_scaled = buffer.is_scaled;
+            list->addon_buffer = buffer.resource;
             list->is_redirected = buffer.resource.handle != 0u;
             list->is_scaled = is_scaled;
+            list->needs_scene_copy = is_scaled;
           }
         }
         shader_injection.custom_is_scene_blit = is_scaled ? SCENE_BLIT_MODE_UI_SCALED : SCENE_BLIT_MODE_UI_BACKGROUND;
@@ -1006,7 +1053,9 @@ void OnBindRenderTargets(reshade::api::command_list* cmd_list, uint32_t count, c
                          reshade::api::resource_view dsv) {
   auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
   if (list == nullptr) return;
+  CopySceneSlice(cmd_list, list);
   list->target = {0u};
+  list->addon_buffer = {0u};
   list->is_redirected = false;
   list->is_scaled = false;
   if (count != 1u || rtvs[0].handle == 0u) return;
@@ -1015,6 +1064,7 @@ void OnBindRenderTargets(reshade::api::command_list* cmd_list, uint32_t count, c
   if (!buffer.has_value() || buffer->resource.handle == 0u) return;
   // Keeps the game's viewport and scissor.
   cmd_list->bind_render_targets_and_depth_stencil(1u, &buffer->rtv, dsv);
+  list->addon_buffer = buffer->resource;
   list->is_redirected = true;
   list->is_scaled = buffer->is_scaled;
 }
@@ -1092,6 +1142,14 @@ constexpr auto ON_INTERFACE_DRAW = []<typename Context>
   if (list == nullptr || !list->is_redirected) return {};
   const uint32_t pixel_shader_hash = renodx::utils::state::GetCurrentShaderHash(
       cmd_list, reshade::api::pipeline_stage::pixel_shader, &context.bound_state_cache);
+  if (pixel_shader_hash == SCENE_BLIT_PS_HASH) {
+    const auto source = renodx::utils::resource::GetResourceFromView(
+        cmd_list->get_device(), renodx::utils::state::GetBoundResourceView(
+                                    cmd_list, reshade::api::shader_stage::pixel,
+                                    reshade::api::descriptor_type::shader_resource_view, 0u));
+    if (source.handle == scene_buffer_handle.load(std::memory_order_relaxed)) return {};
+  }
+  CopySceneSlice(cmd_list, list);
   if (pixel_shader_hash == INTERFACE_PS_HASH) return {};
 
   if (pixel_shader_hash == INTERFACE_FILL_PS_HASH) {
@@ -1109,13 +1167,6 @@ constexpr auto ON_INTERFACE_DRAW = []<typename Context>
       }
       if (is_supported) return {};
     }
-  }
-  if (pixel_shader_hash == SCENE_BLIT_PS_HASH) {
-    const auto source = renodx::utils::resource::GetResourceFromView(
-        cmd_list->get_device(), renodx::utils::state::GetBoundResourceView(
-                                    cmd_list, reshade::api::shader_stage::pixel,
-                                    reshade::api::descriptor_type::shader_resource_view, 0u));
-    if (source.handle == scene_buffer_handle.load(std::memory_order_relaxed)) return {};
   }
   ui_headroom_pause_frames.store(UI_HEADROOM_PAUSE_FRAMES, std::memory_order_relaxed);
   if (list->is_scaled && !has_logged_unsupported_interface_draw.exchange(true, std::memory_order_relaxed)) {
@@ -1261,12 +1312,13 @@ constexpr auto ON_INTERFACE_COMPOSITE = []<typename Context>
 
   cmd_list->barrier(buffer.resource, reshade::api::resource_usage::render_target,
                     reshade::api::resource_usage::shader_resource_pixel);
-  update.descriptors = &buffer.srv;
+  const bool use_headroom = buffer.is_scaled && buffer.can_scale;
+  update.descriptors = use_headroom ? &buffer.array_srv : &buffer.srv;
   device->update_descriptor_tables(1u, &update);
   // The table must be set again after a change to its descriptors.
   cmd_list->bind_descriptor_tables(reshade::api::shader_stage::all_graphics, tables->layout, table_parameter, 1u,
                                    &update.table);
-  if (buffer.is_scaled && buffer.can_scale) {
+  if (use_headroom) {
     // ReShade's bind_pipeline would also change the topology and the blend factor.
     auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd_list->get_native()));
     const auto set_pipeline = [&](reshade::api::pipeline pipeline) {

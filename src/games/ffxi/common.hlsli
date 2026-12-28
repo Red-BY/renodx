@@ -11,7 +11,11 @@ cbuffer cb3 : register(b3, space1) {
 }
 
 SamplerState s0[8] : register(s0, space0);
+#ifdef FFXI_INTERFACE_COMPOSITE_ARRAY
+Texture2DArray<float4> t0[8] : register(t0, space0);
+#else
 Texture2D<float4> t0[8] : register(t0, space0);
+#endif
 
 // Vanilla keeps the original UNORM saturation points.
 bool IsUnclamped() {
@@ -54,14 +58,50 @@ void AlphaTest(float alpha) {
   }
 }
 
-// The original 0x41CE20BC, for a UI buffer that holds RGB divided by UI_HEADROOM.
-float4 ComputeInterfaceComposite(float2 uv, float3 specular, bool unclamp) {
-  float4 color = t0[0].Sample(s0[0], uv);
-  color.rgb = ClampColor(color.rgb * UI_HEADROOM, unclamp);
-  color.rgb = ApplySpecular(color.rgb, specular, unclamp);
+#ifdef FFXI_INTERFACE_COMPOSITE_ARRAY
+// The original 0x41CE20BC, for a 2-slice UI buffer (slice 0: interface, slice 1: scene copy) holding RGB / UI_HEADROOM.
+// Limits each interface texel before bilinear filtering so additive glyphs do not bleed past UI white.
+float4 ComputeInterfaceComposite(float2 uv, float3 specular, bool is_min) {
+  uint width;
+  uint height;
+  uint elements;
+  t0[0].GetDimensions(width, height, elements);
+  const float2 size = float2(width, height);
+  const int2 max_coord = int2(width, height) - 1;
+  const float2 position = uv * size - 0.5f;
+  const float2 base = floor(position);
+  const float2 weight = position - base;
+  const int2 c0 = clamp(int2(base), int2(0, 0), max_coord);
+  const int2 c1 = clamp(int2(base) + 1, int2(0, 0), max_coord);
+
+  float4 t00 = t0[0].Load(int4(c0.x, c0.y, 0, 0));
+  float4 t10 = t0[0].Load(int4(c1.x, c0.y, 0, 0));
+  float4 t01 = t0[0].Load(int4(c0.x, c1.y, 0, 0));
+  float4 t11 = t0[0].Load(int4(c1.x, c1.y, 0, 0));
+
+  t00.rgb *= UI_HEADROOM;
+  t10.rgb *= UI_HEADROOM;
+  t01.rgb *= UI_HEADROOM;
+  t11.rgb *= UI_HEADROOM;
+
+  if (is_min) {
+    t00.rgb = clamp(t00.rgb, 0.f, max(t0[0].Load(int4(c0.x, c0.y, 1, 0)).rgb * UI_HEADROOM, 1.f));
+    t10.rgb = clamp(t10.rgb, 0.f, max(t0[0].Load(int4(c1.x, c0.y, 1, 0)).rgb * UI_HEADROOM, 1.f));
+    t01.rgb = clamp(t01.rgb, 0.f, max(t0[0].Load(int4(c0.x, c1.y, 1, 0)).rgb * UI_HEADROOM, 1.f));
+    t11.rgb = clamp(t11.rgb, 0.f, max(t0[0].Load(int4(c1.x, c1.y, 1, 0)).rgb * UI_HEADROOM, 1.f));
+  } else {
+    t00.rgb = saturate(t00.rgb);
+    t10.rgb = saturate(t10.rgb);
+    t01.rgb = saturate(t01.rgb);
+    t11.rgb = saturate(t11.rgb);
+  }
+
+  float4 color = lerp(lerp(t00, t10, weight.x), lerp(t01, t11, weight.x), weight.y);
+  color.rgb = ApplySpecular(color.rgb, specular, is_min);
   AlphaTest(color.a);
   return color;
 }
+#endif
 
 float3 ApplyFog(float3 color, float fog_factor) {
   return lerp(cb3[0].rgb, color, saturate(fog_factor));
@@ -72,6 +112,7 @@ float3 ApplyTableFog(float3 color, float4 position) {
   return ApplyFog(color, (cb3[9].y - fog_coord) / cb3[9].z);
 }
 
+#ifndef FFXI_INTERFACE_COMPOSITE_ARRAY
 // The original does not saturate this result before alpha test, fog, or output.
 float4 ComputeBumpLighting(
     float2 diffuse_uv,
@@ -95,6 +136,7 @@ float4 ComputeBumpLighting(
   r5.a = saturate(alpha) * r0.a * 4.f;
   return r5;
 }
+#endif
 
 float4 FinalizeOutput(float4 color, bool unclamp) {
   return unclamp ? float4(max(0.f, color.rgb), saturate(color.a)) : saturate(color);

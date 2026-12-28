@@ -1,3 +1,4 @@
+#define FFXI_INTERFACE_COMPOSITE_ARRAY
 #include "./common.hlsli"
 
 // Second composite draw, with MAX blending: the interface up to UI white.

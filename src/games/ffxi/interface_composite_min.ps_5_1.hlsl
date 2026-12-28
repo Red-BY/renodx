@@ -1,3 +1,4 @@
+#define FFXI_INTERFACE_COMPOSITE_ARRAY
 #include "./common.hlsli"
 
 // First composite draw, with MIN blending: highlights stay, but never above the display.
