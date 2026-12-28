@@ -54,6 +54,8 @@ float current_settings_mode = 0.f;
 std::atomic<uint64_t> swapchain_size = 0u;
 // Resource last blitted to the display buffer. Identifies the Scene Buffer when size alone is ambiguous.
 std::atomic<uint64_t> scene_buffer_handle = 0u;
+// Target of this frame's display blit, or 0 before it.
+std::atomic<uint64_t> display_buffer_handle = 0u;
 // Samplers and pipelines keep the state they are created with. DllMain copies both settings here once, before the
 // device exists, so changing a setting cannot mix old and new state in one session.
 float active_anisotropic_filtering = 0.f;
@@ -201,8 +203,12 @@ renodx::mods::shader::CustomShaders custom_shaders = {
       const uint64_t current_scene_buffer = scene_buffer_handle.load(std::memory_order_relaxed);
       const bool is_scene_buffer = (target.handle == current_scene_buffer);
       const bool is_window_sized = (target_width == swapchain_width && target_height == swapchain_height);
+      const bool is_scene_sized = !is_window_sized
+                                  && (is_scene_buffer || target_width == target_height || target_width >= swapchain_width);
+      const uint64_t display_buffer = display_buffer_handle.load(std::memory_order_relaxed);
+      const bool is_after_display_blit = (display_buffer != 0u && target.handle != display_buffer);
       // Most draws are 3D draws into a larger Scene Buffer. They need no more checks.
-      if (!is_window_sized && (is_scene_buffer || target_width == target_height || target_width >= swapchain_width)) return true;
+      if (is_scene_sized && !is_after_display_blit) return true;
 
       const auto source_view = renodx::utils::state::GetBoundResourceView(
           cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
@@ -210,6 +216,13 @@ renodx::mods::shader::CustomShaders custom_shaders = {
       const bool is_screen_space = renodx::utils::state::GetCurrentShaderHash(
                                        cmd_list, reshade::api::pipeline_stage::vertex_shader)
                                    == ffxi_split::SCREEN_SPACE_VS_HASH;
+
+      // After the display blit, the game copies the same scene behind the interface. The UI buffer can have any size.
+      if (is_after_display_blit && is_screen_space && source.handle != 0u && source.handle == current_scene_buffer) {
+        shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_UI_BACKGROUND;
+        return true;
+      }
+      if (is_scene_sized) return true;
 
       if (is_window_sized) {
         bool is_source_known = false;
@@ -228,6 +241,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
         // An unresolved descriptor falls back to size-only detection so the scene is still tone mapped.
         if (is_screen_space && (is_source_upgraded || !is_source_known)) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_DISPLAY;
+          display_buffer_handle.store(target.handle, std::memory_order_relaxed);
           if (source.handle != 0u && split_scene_command_list_setting->GetValue() != 0.f) {
             // An unknown source may no longer exist, so only a known one is passed on.
             const bool use_helper = is_source_upgraded && helper_round_trip_setting->GetValue() != 0.f;
@@ -240,9 +254,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
         }
       } else {
-        // The game copies the scene behind the interface, so the copy must match the display blit.
-        const bool is_ui_background = is_screen_space && source.handle != 0u && source.handle == current_scene_buffer;
-        shader_injection.custom_is_scene_blit = is_ui_background ? SCENE_BLIT_MODE_UI_BACKGROUND : SCENE_BLIT_MODE_SDR;
+        shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
       }
       return true;
     }),
@@ -710,6 +722,8 @@ void OnPresent(reshade::api::command_queue* queue,
                const reshade::api::rect* dest_rect,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
+  display_buffer_handle.store(0u, std::memory_order_relaxed);
+
   ffxi_split::UpdateHelperRoundTrip(split_scene_command_list_setting->GetValue() != 0.f
                                         && helper_round_trip_setting->GetValue() != 0.f,
                                     object_motion_setting->GetValue() != 0.f);

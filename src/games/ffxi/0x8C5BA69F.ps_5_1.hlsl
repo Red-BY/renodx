@@ -72,8 +72,21 @@ float4 main(
       tonemapped = renodx::draw::ToneMapPass(linear_color);
     }
     float3 encoded = renodx::draw::RenderIntermediatePass(tonemapped);
-    // The UI buffer is UNORM.
-    if (is_ui_background) encoded = saturate(encoded);
+    if (is_ui_background) {
+      // Vanilla stops at Game Brightness, the other tone mappers at the peak.
+      const float scene_peak_nits = IsUnclamped() ? RENODX_PEAK_WHITE_NITS : RENODX_DIFFUSE_WHITE_NITS;
+      if (scene_peak_nits > RENODX_GRAPHICS_WHITE_NITS) {
+        // The UI buffer is UNORM, and clipping each channel turns bright colors gray. Scale RGB below 1 instead.
+        const float KNEE = 0.85f;
+        encoded = max(0.f, encoded);
+        const float m = max(encoded.r, max(encoded.g, encoded.b));
+        if (m > KNEE) {
+          encoded *= (KNEE + (1.f - KNEE) * (1.f - exp((KNEE - m) / (1.f - KNEE)))) / m;
+        }
+      } else {
+        encoded = saturate(encoded);
+      }
+    }
     return float4(encoded, saturate(r1.a));
   }
 
