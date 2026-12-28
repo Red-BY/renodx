@@ -40,6 +40,7 @@ constexpr float TONE_MAP_TYPE_PRISM = 4.f;
 constexpr float SCENE_BLIT_MODE_NONE = 0.f;
 constexpr float SCENE_BLIT_MODE_DISPLAY = 1.f;
 constexpr float SCENE_BLIT_MODE_SDR = 2.f;
+constexpr float SCENE_BLIT_MODE_UI_BACKGROUND = 3.f;
 constexpr float SCENE_TEXT_MODE_NONE = 0.f;
 constexpr float SCENE_TEXT_MODE_ALPHA = 1.f;
 constexpr float SCENE_TEXT_MODE_MAX = 2.f;
@@ -197,12 +198,20 @@ renodx::mods::shader::CustomShaders custom_shaders = {
         target_height = info.desc.texture.height;
       });
 
-      const bool is_scene_buffer = (target.handle == scene_buffer_handle.load(std::memory_order_relaxed));
-      if (target_width == swapchain_width && target_height == swapchain_height) {
-        const auto source_view = renodx::utils::state::GetBoundResourceView(
-            cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
-        const auto source = renodx::utils::resource::GetResourceFromView(device, source_view);
+      const uint64_t current_scene_buffer = scene_buffer_handle.load(std::memory_order_relaxed);
+      const bool is_scene_buffer = (target.handle == current_scene_buffer);
+      const bool is_window_sized = (target_width == swapchain_width && target_height == swapchain_height);
+      // Most draws are 3D draws into a larger Scene Buffer. They need no more checks.
+      if (!is_window_sized && (is_scene_buffer || target_width == target_height || target_width >= swapchain_width)) return true;
 
+      const auto source_view = renodx::utils::state::GetBoundResourceView(
+          cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
+      const auto source = renodx::utils::resource::GetResourceFromView(device, source_view);
+      const bool is_screen_space = renodx::utils::state::GetCurrentShaderHash(
+                                       cmd_list, reshade::api::pipeline_stage::vertex_shader)
+                                   == ffxi_split::SCREEN_SPACE_VS_HASH;
+
+      if (is_window_sized) {
         bool is_source_known = false;
         bool is_source_upgraded = false;
         if (source.handle != 0u && source.handle != target.handle) {
@@ -213,9 +222,6 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 
         // With a window-sized Scene Buffer, 3D draws can sample another scene target into it like the display blit does.
         // Only the blit is drawn in screen space.
-        const bool is_screen_space = renodx::utils::state::GetCurrentShaderHash(
-                                         cmd_list, reshade::api::pipeline_stage::vertex_shader)
-                                     == ffxi_split::SCREEN_SPACE_VS_HASH;
         if (is_screen_space && is_source_upgraded) {
           scene_buffer_handle.store(source.handle, std::memory_order_relaxed);
         }
@@ -233,8 +239,10 @@ renodx::mods::shader::CustomShaders custom_shaders = {
         } else if (!is_scene_buffer && !is_source_upgraded) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
         }
-      } else if (!is_scene_buffer && target_width != target_height && target_width < swapchain_width) {
-        shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
+      } else {
+        // The game copies the scene behind the interface, so the copy must match the display blit.
+        const bool is_ui_background = is_screen_space && source.handle != 0u && source.handle == current_scene_buffer;
+        shader_injection.custom_is_scene_blit = is_ui_background ? SCENE_BLIT_MODE_UI_BACKGROUND : SCENE_BLIT_MODE_SDR;
       }
       return true;
     }),
