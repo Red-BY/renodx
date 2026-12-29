@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <mutex>
 #include <optional>
@@ -106,6 +107,7 @@ struct DisplayCopyPipelines {
   reshade::api::pipeline fill = {0u};
   std::array<reshade::api::pipeline, 2u> composite = {};  // MIN, then MAX.
   reshade::api::sampler sampler = {0u};
+  reshade::api::resource constant_buffer = {0u};
 };
 std::mutex interface_mutex;
 // By the handle of the game's UI buffer.
@@ -406,11 +408,15 @@ bool DrawDisplayCopy(reshade::api::command_list* cmd_list, const InterfaceListSt
   std::vector<DescriptorTablePush> other_tables;
   for (const auto& [parameter, table] : tables->tables.entries()) {
     if (table.handle == 0u || parameter == slot->parameter) continue;
-    if (parameter >= layout_data->params.size()) return false;
+    if (parameter >= layout_data->params.size()) {
+      if (is_fill) return false;
+      continue;
+    }
     const auto& param = layout_data->params[parameter];
     if (param.type != reshade::api::pipeline_layout_param_type::descriptor_table
         || param.descriptor_table.count == 0u || param.descriptor_table.ranges == nullptr) {
-      return false;
+      if (is_fill) return false;
+      continue;
     }
     const auto& range = param.descriptor_table.ranges[0];
     if (range.type == reshade::api::descriptor_type::shader_resource_view
@@ -422,8 +428,13 @@ bool DrawDisplayCopy(reshade::api::command_list* cmd_list, const InterfaceListSt
       other_tables.push_back({.parameter = static_cast<uint32_t>(parameter),
                               .binding = range.binding,
                               .type = reshade::api::descriptor_type::sampler});
+    } else if (range.type == reshade::api::descriptor_type::constant_buffer) {
+      other_tables.push_back({.parameter = static_cast<uint32_t>(parameter),
+                              .binding = range.binding,
+                              .type = reshade::api::descriptor_type::constant_buffer});
     } else {
-      return false;
+      // Composite must not lose the interface; the addon's shaders read only t0 and the injected constants.
+      if (is_fill) return false;
     }
   }
 
@@ -461,11 +472,25 @@ bool DrawDisplayCopy(reshade::api::command_list* cmd_list, const InterfaceListSt
       device->create_sampler(
           reshade::api::sampler_desc{.filter = reshade::api::filter_mode::min_mag_linear_mip_point},
           &entry->second.sampler);
+      if (device->create_resource(
+              reshade::api::resource_desc(256u, reshade::api::memory_heap::cpu_to_gpu,
+                                          reshade::api::resource_usage::constant_buffer),
+              nullptr, reshade::api::resource_usage::cpu_access, &entry->second.constant_buffer)) {
+        void* mapped = nullptr;
+        if (device->map_buffer_region(entry->second.constant_buffer, 0u, 256u, reshade::api::map_access::write_only,
+                                      &mapped)) {
+          std::memset(mapped, 0, 256u);
+          device->unmap_buffer_region(entry->second.constant_buffer);
+        } else {
+          device->destroy_resource(entry->second.constant_buffer);
+          entry->second.constant_buffer = {0u};
+        }
+      }
     }
     pipelines = entry->second;
   }
   if (pipelines.fill.handle == 0u || pipelines.composite[0].handle == 0u || pipelines.composite[1].handle == 0u
-      || pipelines.sampler.handle == 0u) {
+      || pipelines.sampler.handle == 0u || pipelines.constant_buffer.handle == 0u) {
     return false;
   }
 
@@ -487,14 +512,26 @@ bool DrawDisplayCopy(reshade::api::command_list* cmd_list, const InterfaceListSt
                               .count = 1u,
                               .type = reshade::api::descriptor_type::texture_shader_resource_view,
                               .descriptors = &source_view});
+  const std::array<reshade::api::buffer_range, 2u> constant_buffer_ranges = {{
+      {.buffer = pipelines.constant_buffer, .offset = 0u, .size = 256u},
+      {.buffer = pipelines.constant_buffer, .offset = 0u, .size = 256u},
+  }};
   // Keep every other bound table in ReShade's current heaps too, so no table points into the game's heap.
   for (const auto& table_push : other_tables) {
-    const void* descriptor = (table_push.type == reshade::api::descriptor_type::sampler)
-                                 ? static_cast<const void*>(&pipelines.sampler)
-                                 : static_cast<const void*>(&source_view);
+    const void* descriptor = nullptr;
+    uint32_t count = 1u;
+    if (table_push.type == reshade::api::descriptor_type::sampler) {
+      descriptor = &pipelines.sampler;
+    } else if (table_push.type == reshade::api::descriptor_type::constant_buffer) {
+      descriptor = constant_buffer_ranges.data();
+      // ReShade D3D12 treats a single constant_buffer at binding 0 as a root CBV, not a descriptor table.
+      if (table_push.binding == 0u) count = 2u;
+    } else {
+      descriptor = &source_view;
+    }
     cmd_list->push_descriptors(reshade::api::shader_stage::all_graphics, tables->layout, table_push.parameter,
                                {.binding = table_push.binding,
-                                .count = 1u,
+                                .count = count,
                                 .type = table_push.type,
                                 .descriptors = descriptor});
   }
@@ -1463,6 +1500,7 @@ void OnDestroyPipelineLayout(reshade::api::device* device, reshade::api::pipelin
     if (pipeline.handle != 0u) device->destroy_pipeline(pipeline);
   }
   if (copy_pipelines.sampler.handle != 0u) device->destroy_sampler(copy_pipelines.sampler);
+  if (copy_pipelines.constant_buffer.handle != 0u) device->destroy_resource(copy_pipelines.constant_buffer);
 }
 
 void OnDestroyDevice(reshade::api::device* device) {
@@ -1470,6 +1508,7 @@ void OnDestroyDevice(reshade::api::device* device) {
   std::vector<DisplayCopy> copies;
   std::vector<reshade::api::pipeline> pipelines;
   std::vector<reshade::api::sampler> samplers;
+  std::vector<reshade::api::resource> resources;
   {
     const std::scoped_lock lock(interface_mutex);
     std::erase_if(interface_buffers, [&](const auto& entry) {
@@ -1492,6 +1531,7 @@ void OnDestroyDevice(reshade::api::device* device) {
       pipelines.push_back(entry.second.fill);
       pipelines.insert(pipelines.end(), entry.second.composite.begin(), entry.second.composite.end());
       samplers.push_back(entry.second.sampler);
+      resources.push_back(entry.second.constant_buffer);
       return true;
     });
   }
@@ -1506,6 +1546,9 @@ void OnDestroyDevice(reshade::api::device* device) {
   }
   for (const auto& sampler : samplers) {
     if (sampler.handle != 0u) device->destroy_sampler(sampler);
+  }
+  for (const auto& resource : resources) {
+    if (resource.handle != 0u) device->destroy_resource(resource);
   }
 }
 
