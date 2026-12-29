@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -49,12 +50,16 @@ constexpr uint64_t INDEX_READ_SIZE = 512u * 1024u;
 constexpr uint32_t ASSUMED_VERTEX_COUNT = 4096u;
 // For each index buffer.
 constexpr size_t MAX_VERTEX_COUNTS = 65536u;
-// Vertex shaders of scenery that can move by itself: windmills, big wheels and their second pass.
-constexpr std::array MOVING_SCENERY_VS_HASHES = {0xE0CE7F02u, 0x0826ED04u};
-// Recorded views have at most 18.
-constexpr uint32_t MAX_SCENERY_DRAWS = 64u;
-// In world units per frame.
+// Fixed function scenery with more copies in one frame is vegetation, which does not move by itself. Recorded: at most
+// 10 copies of other scenery, and 115 of a plant.
+constexpr uint32_t MAX_SCENERY_COPIES = 16u;
+// Farther than this in one frame is another object. In world units.
 constexpr double MAX_SCENERY_MOVE = 1.;
+// The largest differences between two frames of scenery that stands still. Recorded: 1.1e-5 and 2.7e-4.
+constexpr double MAX_STILL_TURN = 2e-5;
+constexpr double MAX_STILL_MOVE = 1e-3;
+// Scenery counts as moving for this long after its last move, because the game may not move it in every frame.
+constexpr uint32_t MOVING_FRAME_COUNT = 30u;
 
 using Matrix = std::array<float, 16u>;  // Row-major storage for column vectors.
 
@@ -69,6 +74,14 @@ struct MotionPipeline {
   uint32_t pixel_shader_hash = 0u;
   // True when blending keeps all of the picture behind the draw, which has its own motion.
   bool keeps_background = false;
+};
+
+// Tells whether the draws of a pipeline can have their own motion as scenery.
+struct SceneryPipeline {
+  // Empty when they cannot.
+  std::optional<PositionSource> position_source;
+  uint32_t vertex_shader_hash = 0u;
+  uint32_t pixel_shader_hash = 0u;
 };
 
 struct DrawKey {
@@ -110,14 +123,21 @@ struct SceneryKey {
   uint64_t buffer;
   uint64_t buffer_offset;
   bool operator==(const SceneryKey&) const = default;
+  friend size_t hash_value(const SceneryKey& key) {
+    return gtl::HashState::combine(0u, key.draw, key.buffer, key.buffer_offset);
+  }
 };
 
 struct SceneryRecord {
   SceneryKey key;
   // From object space to pixels.
   Matrix matrix;
-  // The object's origin in the world.
-  std::array<double, 3u> position;
+  // The first three rows of the world matrix. Set at the end of the frame, like everything below.
+  std::array<double, 12u> world = {};
+  // How many more frames the object counts as moving.
+  uint32_t moving_frames = 0u;
+  // Another draw of the frame with the same key.
+  uint32_t next_record = NO_RECORD;
 };
 
 // Clearing keeps the memory for the next frame.
@@ -125,11 +145,26 @@ struct FrameRecords {
   std::vector<DrawRecord> records;
   gtl::flat_hash_map<DrawKey, DrawSequence> sequences;
   std::vector<SceneryRecord> scenery;
+  // The last scenery record of each key. Set at the end of the frame, like has_moving_scenery.
+  gtl::flat_hash_map<SceneryKey, uint32_t> scenery_chains;
+  // How many draws each key of fixed function scenery has, including skipped ones.
+  gtl::flat_hash_map<SceneryKey, uint32_t> scenery_copies;
+  bool has_moving_scenery = false;
+  // The viewport of the scenery, and the camera that the split found.
+  float viewport_width = 0.f;
+  float viewport_height = 0.f;
+  bool has_camera = false;
+  Matrix view = {};
+  Matrix projection = {};
 
   void Clear() {
     records.clear();
     sequences.clear();
     scenery.clear();
+    scenery_chains.clear();
+    scenery_copies.clear();
+    has_moving_scenery = false;
+    has_camera = false;
   }
 };
 
@@ -238,9 +273,11 @@ struct MotionTimingWindow {
   // Index ranges that were read, and counts that were discarded because the game changed or destroyed the buffer.
   uint32_t counted = 0u;
   uint32_t dropped = 0u;
-  // Scenery that can move, the part without a certain match in the last frame, and the part with its own motion.
+  // Scenery that was checked, the part that counts as moving, the moving part without a certain match in the last
+  // frame, and the part with its own motion.
   uint32_t scenery_draws = 0u;
-  uint32_t scenery_new = 0u;
+  uint32_t scenery_moving = 0u;
+  uint32_t scenery_unsure = 0u;
   uint32_t scenery_patched = 0u;
   double cpu_total_ms = 0.;
   double cpu_max_ms = 0.;
@@ -252,6 +289,8 @@ struct ObjectMotion {
   FrameRecords previous;
   // By the handle of the game's pipeline. The owner destroys the pipelines.
   std::unordered_map<uint64_t, MotionPipeline> pipelines;
+  // Also by the handle of the game's pipeline.
+  gtl::flat_hash_map<uint64_t, SceneryPipeline> scenery_pipelines;
   // Empty unless motion is being recorded.
   BufferTable buffers;
 

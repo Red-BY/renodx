@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -754,6 +755,8 @@ static void OnDestroyPipeline(reshade::api::device* device, reshade::api::pipeli
         || split_state.resources->object_motion == nullptr) {
       return;
     }
+    // A new pipeline can get the same handle.
+    split_state.resources->object_motion->scenery_pipelines.erase(pipeline.handle);
     auto& pipelines = split_state.resources->object_motion->pipelines;
     const auto found = pipelines.find(pipeline.handle);
     if (found == pipelines.end()) return;
@@ -951,38 +954,57 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const DrawC
     const uint64_t vertex_buffer_size = found_buffer->size;
     // The game writes the vertices of animated models to upload heaps in each frame. Scenery stays in default heaps.
     const bool is_scenery = !found_buffer->is_upload_heap;
+    // Animated models have indices, and scenery has none. Swaying grass is in default heaps and has indices. It switches
+    // between vertex buffers, so it cannot be matched.
+    if (draw.is_indexed == is_scenery) return false;
+    const ffxi_motion::SceneryPipeline* scenery_pipeline = nullptr;
     if (is_scenery) {
-      if (found_buffer->is_cpu_visible
-          || std::ranges::none_of(pipeline_info->shader_details, [](const auto& shader) {
-               return shader.stage == reshade::api::pipeline_stage::vertex_shader
-                      && std::ranges::find(ffxi_motion::MOVING_SCENERY_VS_HASHES, shader.shader_hash)
-                             != ffxi_motion::MOVING_SCENERY_VS_HASHES.end();
-             })) {
-        return false;
+      if (found_buffer->is_cpu_visible) return false;
+      auto found_scenery = motion.scenery_pipelines.find(pipeline_info->pipeline.handle);
+      if (found_scenery == motion.scenery_pipelines.end()) {
+        // The shader hash depends on the lights and the fog, so the shader's code decides.
+        ffxi_motion::SceneryPipeline candidate;
+        for (const auto& shader : pipeline_info->shader_details) {
+          if (shader.stage == reshade::api::pipeline_stage::vertex_shader) {
+            candidate.vertex_shader_hash = shader.shader_hash;
+          } else if (shader.stage == reshade::api::pipeline_stage::pixel_shader) {
+            candidate.pixel_shader_hash = shader.shader_hash;
+          }
+        }
+        const auto& subobjects = pipeline_info->details.subobjects;
+        const auto vertex_shader =
+            std::ranges::find(subobjects, reshade::api::pipeline_subobject_type::vertex_shader,
+                              &reshade::api::pipeline_subobject::type);
+        const auto depth_stencil_state =
+            std::ranges::find(subobjects, reshade::api::pipeline_subobject_type::depth_stencil_state,
+                              &reshade::api::pipeline_subobject::type);
+        const char* refusal = "incomplete pipeline state";
+        if (vertex_shader != subobjects.end() && vertex_shader->count != 0u && vertex_shader->data != nullptr
+            && depth_stencil_state != subobjects.end() && depth_stencil_state->count != 0u
+            && depth_stencil_state->data != nullptr) {
+          const auto& depth_stencil_desc =
+              *static_cast<const reshade::api::depth_stencil_desc*>(depth_stencil_state->data);
+          if (!depth_stencil_desc.depth_enable || !depth_stencil_desc.depth_write_mask) {
+            refusal = "does not write depth";
+          } else {
+            const auto& shader_desc = *static_cast<const reshade::api::shader_desc*>(vertex_shader->data);
+            const auto patched_shader = ffxi_motion::PatchVertexShader(
+                {static_cast<const uint8_t*>(shader_desc.code), shader_desc.code_size});
+            refusal = patched_shader.refusal;
+            if (refusal == nullptr) {
+              candidate.position_source = patched_shader.position_source;
+            }
+          }
+        }
+        renodx::utils::log::i(std::format(
+            "ffxi_motion: Scenery with vertex shader {:#010x} and pixel shader {:#010x}: {}.",
+            candidate.vertex_shader_hash, candidate.pixel_shader_hash,
+            (refusal == nullptr ? "checked for movement" : refusal)));
+        found_scenery = motion.scenery_pipelines.emplace(pipeline_info->pipeline.handle, candidate).first;
       }
-    } else if (!draw.is_indexed) {
-      return false;
+      if (!found_scenery->second.position_source.has_value()) return false;
+      scenery_pipeline = &found_scenery->second;
     }
-
-    auto found_pipeline = motion.pipelines.find(pipeline_info->pipeline.handle);
-    if (found_pipeline == motion.pipelines.end()) {
-      found_pipeline = motion.pipelines
-                           .emplace(pipeline_info->pipeline.handle,
-                                    ffxi_motion::CreateMotionPipeline(split_state.device, *pipeline_info))
-                           .first;
-    }
-    const auto& motion_pipeline = found_pipeline->second;
-    if (motion_pipeline.pipeline.handle == 0u) return false;
-
-    const auto texture_view = renodx::utils::state::GetBoundResourceView(
-        cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
-    const ffxi_motion::DrawKey key = {
-        .vertex_shader_hash = motion_pipeline.vertex_shader_hash,
-        .pixel_shader_hash = motion_pipeline.pixel_shader_hash,
-        .texture = renodx::utils::resource::GetResourceFromView(split_state.device, texture_view).handle,
-        .index_count = draw.count,
-        .first_index = draw.first,
-    };
 
     const auto make_pixel_matrix = [&viewport](std::span<const ffxi_motion::Matrix> matrices) {
       // From clip space to pixels. z becomes w - z, which keeps its precision far away.
@@ -1006,6 +1028,111 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const DrawC
       std::ranges::transform(transform, result.begin(), [](double value) { return static_cast<float>(value); });
       return result;
     };
+
+    const ffxi_motion::SceneryRecord* previous_scenery = nullptr;
+    if (is_scenery) {
+      auto& current = motion.current;
+      const auto& previous = motion.previous;
+      if (current.scenery.size() >= ffxi_motion::MAX_MOTION_DRAWS) return false;
+      ffxi_motion::SceneryRecord record = {
+          .key = {
+              .draw = {
+                  .vertex_shader_hash = scenery_pipeline->vertex_shader_hash,
+                  .pixel_shader_hash = scenery_pipeline->pixel_shader_hash,
+                  // The vertices identify scenery well enough, and finding the texture costs time.
+                  .texture = 0u,
+                  .index_count = draw.count,
+                  .first_index = draw.first,
+              },
+              .buffer = list.vertex_buffer.handle,
+              .buffer_offset = list.vertex_buffer_offset,
+          },
+      };
+      if (scenery_pipeline->position_source == ffxi_motion::PositionSource::PROGRAMMABLE) {
+        constexpr std::array FIRST_ROWS = {0u};
+        std::array<ffxi_motion::Matrix, 1u> matrices = {};
+        const auto constants =
+            renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 4u, 2u);
+        if (!ReadVertexConstants(constants, FIRST_ROWS, &motion.buffers, matrices)) return false;
+        record.matrix = make_pixel_matrix(matrices);
+      } else {
+        const uint32_t copy_count = ++current.scenery_copies[record.key];
+        const auto found_copies = previous.scenery_copies.find(record.key);
+        if (copy_count > ffxi_motion::MAX_SCENERY_COPIES
+            || (found_copies != previous.scenery_copies.end()
+                && found_copies->second > ffxi_motion::MAX_SCENERY_COPIES)) {
+          return false;
+        }
+        constexpr std::array FIRST_ROWS = {WORLD_FIRST_ROW, VIEW_FIRST_ROW, PROJECTION_FIRST_ROW};
+        std::array<ffxi_motion::Matrix, 3u> matrices = {};
+        const auto constants =
+            renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 0u, 0u);
+        if (!ReadVertexConstants(constants, FIRST_ROWS, &motion.buffers, matrices)) return false;
+        record.matrix = make_pixel_matrix(matrices);
+      }
+      if (!std::ranges::all_of(record.matrix, [](float value) { return std::isfinite(value); })) return false;
+      ++motion.timing.scenery_draws;
+      current.viewport_width = viewport.width;
+      current.viewport_height = viewport.height;
+      current.scenery.push_back(record);
+
+      // Nearly all scenery stands still and stops here.
+      if (!previous.has_moving_scenery) return false;
+      const auto found_chain = previous.scenery_chains.find(record.key);
+      if (found_chain == previous.scenery_chains.end()) return false;
+      // The camera can still be unknown here, so identical objects are told apart by their origins on screen.
+      double nearest_distance = std::numeric_limits<double>::infinity();
+      double other_distance = nearest_distance;
+      for (uint32_t i = found_chain->second; i != ffxi_motion::NO_RECORD; i = previous.scenery[i].next_record) {
+        const auto& candidate = previous.scenery[i];
+        // The same object drawn twice has equal matrices.
+        if (previous_scenery != nullptr && candidate.matrix == previous_scenery->matrix) continue;
+        const double x = double{candidate.matrix[3]} - record.matrix[3];
+        const double y = double{candidate.matrix[7]} - record.matrix[7];
+        const double w = double{candidate.matrix[15]} - record.matrix[15];
+        // Pixels to about world units.
+        const double scaled_x = x / viewport.width;
+        const double scaled_y = y / viewport.height;
+        const double distance = (scaled_x * scaled_x) + (scaled_y * scaled_y) + (w * w);
+        if (distance < nearest_distance) {
+          other_distance = nearest_distance;
+          nearest_distance = distance;
+          previous_scenery = &candidate;
+        } else {
+          other_distance = std::min(other_distance, distance);
+        }
+      }
+      if (previous_scenery == nullptr || previous_scenery->moving_frames == 0u) return false;
+      ++motion.timing.scenery_moving;
+      // These are squares, so another object must be at least four times as far away.
+      if (nearest_distance * 16. > other_distance
+          || motion.changed_buffers.contains(list.vertex_buffer.handle)
+          || motion.previously_changed_buffers.contains(list.vertex_buffer.handle)) {
+        ++motion.timing.scenery_unsure;
+        return false;
+      }
+    }
+
+    auto found_pipeline = motion.pipelines.find(pipeline_info->pipeline.handle);
+    if (found_pipeline == motion.pipelines.end()) {
+      found_pipeline = motion.pipelines
+                           .emplace(pipeline_info->pipeline.handle,
+                                    ffxi_motion::CreateMotionPipeline(split_state.device, *pipeline_info))
+                           .first;
+    }
+    const auto& motion_pipeline = found_pipeline->second;
+    if (motion_pipeline.pipeline.handle == 0u) return false;
+
+    const auto texture_view = renodx::utils::state::GetBoundResourceView(
+        cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
+    const ffxi_motion::DrawKey key = {
+        .vertex_shader_hash = motion_pipeline.vertex_shader_hash,
+        .pixel_shader_hash = motion_pipeline.pixel_shader_hash,
+        .texture = renodx::utils::resource::GetResourceFromView(split_state.device, texture_view).handle,
+        .index_count = draw.count,
+        .first_index = draw.first,
+    };
+
     const auto bind_patched_draw = [&](const std::array<ffxi_motion::Matrix, 2u>& matrices,
                                        const D3D12_VERTEX_BUFFER_VIEW& previous_positions) -> bool {
       if (motion.draw_count >= ffxi_motion::MAX_MOTION_DRAWS) return false;
@@ -1058,66 +1185,10 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const DrawC
     };
 
     if (is_scenery) {
-      const auto& camera = split_state.frame_inputs;
-      auto& current_scenery = motion.current.scenery;
-      if (motion_pipeline.position_source != ffxi_motion::PositionSource::FIXED_FUNCTION
-          || motion_pipeline.keeps_background || !camera.has_camera
-          || current_scenery.size() >= ffxi_motion::MAX_SCENERY_DRAWS) {
-        return false;
-      }
-      constexpr std::array FIRST_ROWS = {WORLD_FIRST_ROW, VIEW_FIRST_ROW, PROJECTION_FIRST_ROW};
-      std::array<ffxi_motion::Matrix, 3u> matrices = {};
-      const auto constants =
-          renodx::utils::state::CopyBoundConstantBuffer(cmd_list, reshade::api::shader_stage::vertex, 0u, 0u);
-      if (!ReadVertexConstants(constants, FIRST_ROWS, &motion.buffers, matrices)) return false;
-      ffxi_motion::SceneryRecord scenery = {
-          .key = {
-              .draw = key,
-              .buffer = list.vertex_buffer.handle,
-              .buffer_offset = list.vertex_buffer_offset,
-          },
-          .matrix = make_pixel_matrix(matrices),
-      };
-      if (!std::ranges::all_of(scenery.matrix, [](float value) { return std::isfinite(value); })) return false;
-      ++motion.timing.scenery_draws;
-
-      // Windmills have the camera in their world matrix and no view. Only the product of both has a known meaning.
-      const auto& [world, view, projection] = matrices;
-      std::array<double, 3u> camera_to_object;
-      for (uint32_t i = 0u; i < 3u; ++i) {
-        const uint32_t row = 4u * i;
-        camera_to_object[i] = (double{view[row]} * world[3]) + (double{view[row + 1u]} * world[7])
-                              + (double{view[row + 2u]} * world[11]) + view[row + 3u] - camera.view[row + 3u];
-      }
-      // The camera's rotation is undone by its transpose. A turning camera then does not look like a moving object.
-      for (uint32_t i = 0u; i < 3u; ++i) {
-        scenery.position[i] = (camera.view[i] * camera_to_object[0]) + (camera.view[i + 4u] * camera_to_object[1])
-                              + (camera.view[i + 8u] * camera_to_object[2]);
-      }
-
-      const ffxi_motion::SceneryRecord* previous_scenery = nullptr;
-      bool is_uncertain = false;
-      for (const auto& candidate : motion.previous.scenery) {
-        if (candidate.key != scenery.key) continue;
-        const double x = candidate.position[0] - scenery.position[0];
-        const double y = candidate.position[1] - scenery.position[1];
-        const double z = candidate.position[2] - scenery.position[2];
-        if (!((x * x) + (y * y) + (z * z) <= ffxi_motion::MAX_SCENERY_MOVE * ffxi_motion::MAX_SCENERY_MOVE)) continue;
-        // The same object drawn twice has equal matrices.
-        is_uncertain |= previous_scenery != nullptr && previous_scenery->matrix != candidate.matrix;
-        previous_scenery = &candidate;
-      }
-      current_scenery.push_back(scenery);
-      if (previous_scenery == nullptr || is_uncertain
-          || motion.changed_buffers.contains(list.vertex_buffer.handle)
-          || motion.previously_changed_buffers.contains(list.vertex_buffer.handle)) {
-        ++motion.timing.scenery_new;
-        return false;
-      }
-
+      if (motion_pipeline.keeps_background) return false;
       auto* buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(list.vertex_buffer.handle));
       const bool is_patched = bind_patched_draw(
-          {scenery.matrix, previous_scenery->matrix},
+          {motion.current.scenery.back().matrix, previous_scenery->matrix},
           {
               .BufferLocation = buffer->GetGPUVirtualAddress() + list.vertex_buffer_offset,
               .SizeInBytes = static_cast<UINT>(
@@ -1373,6 +1444,69 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
       motion->segment_fence_values[motion->segment_index] = split_state.resources->last_fence_value;
       motion->segment_index = (motion->segment_index + 1u) % ffxi_motion::MATRIX_RING_SEGMENTS;
       motion->draw_count = 0u;
+    }
+    if (split_state.has_submitted_since_present && motion->current.has_camera) {
+      // Finds the scenery that moved since the last frame. The next frame gives it its own motion.
+      const auto scenery_start = std::chrono::steady_clock::now();
+      auto& current = motion->current;
+      const auto& previous = motion->previous;
+      // From pixels to view space. The Z row is left out, because it is nearly the same as the W row.
+      constexpr std::array<uint32_t, 3u> ROWS = {0u, 4u, 12u};
+      const std::array<double, 3u> scales = {
+          2. / (double{current.viewport_width} * current.projection[0]),
+          -2. / (double{current.viewport_height} * current.projection[5]),
+          -1.,
+      };
+      for (uint32_t index = 0u; index < current.scenery.size(); ++index) {
+        auto& record = current.scenery[index];
+        std::array<double, 12u> view_rows;
+        for (uint32_t i = 0u; i < 12u; ++i) {
+          const uint32_t row = i / 4u;
+          const uint32_t column = i % 4u;
+          view_rows[i] = (record.matrix[ROWS[row] + column] * scales[row]) - (column == 3u ? current.view[i] : 0.f);
+        }
+        // The camera's rotation is undone by its transpose.
+        for (uint32_t i = 0u; i < 12u; ++i) {
+          const uint32_t row = i / 4u;
+          const uint32_t column = i % 4u;
+          record.world[i] = (current.view[row] * view_rows[column]) + (current.view[row + 4u] * view_rows[column + 4u])
+                            + (current.view[row + 8u] * view_rows[column + 8u]);
+        }
+
+        const auto found_chain = previous.scenery_chains.find(record.key);
+        if (found_chain != previous.scenery_chains.end()) {
+          double nearest_distance = ffxi_motion::MAX_SCENERY_MOVE * ffxi_motion::MAX_SCENERY_MOVE;
+          for (uint32_t i = found_chain->second; i != ffxi_motion::NO_RECORD; i = previous.scenery[i].next_record) {
+            const auto& candidate = previous.scenery[i];
+            double turn = 0.;
+            double distance = 0.;
+            for (uint32_t j = 0u; j < 12u; ++j) {
+              const double difference = std::abs(record.world[j] - candidate.world[j]);
+              if (j % 4u == 3u) {
+                distance += difference * difference;
+              } else {
+                turn = std::max(turn, difference);
+              }
+            }
+            if (turn <= ffxi_motion::MAX_STILL_TURN
+                && distance <= ffxi_motion::MAX_STILL_MOVE * ffxi_motion::MAX_STILL_MOVE) {
+              record.moving_frames = candidate.moving_frames - (candidate.moving_frames != 0u ? 1u : 0u);
+              break;
+            }
+            if (distance <= nearest_distance) {
+              nearest_distance = distance;
+              record.moving_frames = ffxi_motion::MOVING_FRAME_COUNT;
+            }
+          }
+        }
+        current.has_moving_scenery |= record.moving_frames != 0u;
+        const auto [chain, is_first] = current.scenery_chains.try_emplace(record.key, index);
+        if (!is_first) {
+          record.next_record = std::exchange(chain->second, index);
+        }
+      }
+      motion->frame_cpu_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scenery_start).count();
     }
     motion->cached_matrices.buffer = 0u;
     motion->buffers.Clear();
@@ -1780,6 +1914,9 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   // Recording ends at the first split of a frame. The motion target and the records do not belong to a later split.
   auto* motion = resources.object_motion;
   if (split_state.object_motion_status.load(std::memory_order_relaxed) == ObjectMotionStatus::RECORDING) {
+    motion->current.has_camera = split_state.frame_inputs.has_camera;
+    motion->current.view = split_state.frame_inputs.view;
+    motion->current.projection = split_state.frame_inputs.projection;
     if (use_helper && motion->draw_count != 0u) {
       frame.flags |= ffxi_helper::FRAME_FLAG_HAS_OBJECT_MOTION;
     }
@@ -1902,13 +2039,14 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       auto& motion_timing = split_state.resources->object_motion->timing;
       renodx::utils::log::i(std::format(
           "ffxi_motion: draws={} matched={} patched={} cpu_avg={:.3f}ms cpu_max={:.3f}ms clipped={} copied_avg={:.2f}MB "
-          "uncounted={} counted={} dropped={} scenery_draws={} scenery_new={} scenery_patched={}",
+          "uncounted={} counted={} dropped={} scenery_draws={} scenery_moving={} scenery_unsure={} scenery_patched={}",
           motion_timing.draws, motion_timing.matched, motion_timing.patched,
           motion_timing.cpu_total_ms / std::max(motion_timing.frames, 1u), motion_timing.cpu_max_ms,
           motion_timing.clipped,
           static_cast<double>(motion_timing.copied_size) / (1024. * 1024.) / std::max(motion_timing.frames, 1u),
           motion_timing.uncounted, motion_timing.counted, motion_timing.dropped,
-          motion_timing.scenery_draws, motion_timing.scenery_new, motion_timing.scenery_patched));
+          motion_timing.scenery_draws, motion_timing.scenery_moving, motion_timing.scenery_unsure,
+          motion_timing.scenery_patched));
       motion_timing = {};
     }
   }
