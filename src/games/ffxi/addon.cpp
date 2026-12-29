@@ -79,6 +79,9 @@ std::atomic<uint64_t> swapchain_size = 0u;
 std::atomic<uint64_t> scene_buffer_handle = 0u;
 // Target of this frame's display blit, or 0 before it.
 std::atomic<uint64_t> display_buffer_handle = 0u;
+// True when this frame drew into a window-sized Scene Buffer. Without a display blit in the same frame, the known Scene
+// Buffer is probably the display buffer.
+std::atomic<bool> has_window_sized_scene_draw = false;
 // Replaces the game's UI buffer. Text shadows need the UNORM clamp at 0 after every layer, and the game's buffer is
 // upgraded to float16 when it is large.
 struct InterfaceBuffer {
@@ -675,8 +678,14 @@ renodx::mods::shader::CustomShaders custom_shaders = {
       const uint64_t current_scene_buffer = scene_buffer_handle.load(std::memory_order_relaxed);
       const bool is_scene_buffer = (target.handle == current_scene_buffer);
       const bool is_window_sized = (target_width == swapchain_width && target_height == swapchain_height);
-      const bool is_scene_sized = !is_window_sized
-                                  && (is_scene_buffer || target_width == target_height || target_width >= swapchain_width);
+      // Depth of field and cross-fades draw a copy of the scene back into the Scene Buffer, like the display blit does
+      // into the display buffer.
+      const bool is_scene_sized = is_scene_buffer
+                                  || (!is_window_sized
+                                      && (target_width == target_height || target_width >= swapchain_width));
+      if (is_scene_buffer && is_window_sized) {
+        has_window_sized_scene_draw.store(true, std::memory_order_relaxed);
+      }
       const uint64_t display_buffer = display_buffer_handle.load(std::memory_order_relaxed);
       // A copy into a buffer in use must be found in every case, or it would leave unscaled contents marked as scaled.
       const auto target_buffer = GetInterfaceBuffer(target);
@@ -747,7 +756,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
             ffxi_split::TrySplit(cmd_list, ffxi_split::SplitPoint::SCENE_BLIT,
                                  (use_helper ? source : reshade::api::resource{0u}), helper_mode);
           }
-        } else if (!is_scene_buffer && !is_source_upgraded) {
+        } else if (!is_source_upgraded) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
         }
       } else {
@@ -1207,7 +1216,10 @@ void OnPresent(reshade::api::command_queue* queue,
                const reshade::api::rect* dest_rect,
                uint32_t dirty_rect_count,
                const reshade::api::rect* dirty_rects) {
-  display_buffer_handle.store(0u, std::memory_order_relaxed);
+  const bool has_display_blit = display_buffer_handle.exchange(0u, std::memory_order_relaxed) != 0u;
+  if (has_window_sized_scene_draw.exchange(false, std::memory_order_relaxed) && !has_display_blit) {
+    scene_buffer_handle.store(0u, std::memory_order_relaxed);
+  }
   uint32_t pause_frames = ui_headroom_pause_frames.load(std::memory_order_relaxed);
   while (pause_frames > 0u
          && !ui_headroom_pause_frames.compare_exchange_weak(pause_frames, pause_frames - 1u,
@@ -1452,6 +1464,10 @@ void OnBindPipelineStates(reshade::api::command_list* cmd_list, uint32_t count,
 }
 
 void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
+  // A new resource can get the same handle.
+  uint64_t destroyed_handle = resource.handle;
+  scene_buffer_handle.compare_exchange_strong(destroyed_handle, 0u, std::memory_order_relaxed);
+
   InterfaceBuffer buffer;
   DisplayCopy display_copy;
   {
