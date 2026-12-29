@@ -12,17 +12,20 @@ float4 main(
   float4 r2 = saturate(v2);
   float4 r1 = r0 * r2;
 
-  // Set per draw by the 0x8C5BA69F callback in addon.cpp: 0 = scene draw, 1 = display blit, 2 = SDR draw.
+  // Set per draw by the 0x8C5BA69F callback in addon.cpp: 0 = scene draw, 1 = display blit, 2 = SDR draw,
+  // 3 = scene copy behind the interface, 4 = the same, for a UI buffer with headroom.
   const bool is_display_blit = (shader_injection.custom_is_scene_blit > 0.5f)
                                && (shader_injection.custom_is_scene_blit < 1.5f);
-  const bool is_sdr_draw = (shader_injection.custom_is_scene_blit >= 1.5f);
+  const bool is_sdr_draw = (shader_injection.custom_is_scene_blit >= 1.5f)
+                           && (shader_injection.custom_is_scene_blit < 2.5f);
+  const bool is_ui_background = (shader_injection.custom_is_scene_blit >= 2.5f);
   const bool unclamp = IsUnclamped() && !is_sdr_draw;
 
   r1.rgb = ClampColor(r1.rgb + r1.rgb, unclamp);
   r1.a = saturate(r1.a + r1.a);
   r1.rgb = ApplySpecular(r1.rgb, v3.rgb, unclamp);
 
-  if (is_display_blit) {
+  if (is_display_blit || is_ui_background) {
     // Vanilla/0 mode emulates the original UNORM [0, 1] clamp while keeping user grading active.
     // Decode with sRGB here because RenderIntermediatePass applies RENODX_GAMMA_CORRECTION once.
     float3 input_gamma = (RENODX_TONE_MAP_TYPE == 0.f) ? saturate(r1.rgb) : max(0.f, r1.rgb);
@@ -68,7 +71,10 @@ float4 main(
     } else {
       tonemapped = renodx::draw::ToneMapPass(linear_color);
     }
-    return float4(renodx::draw::RenderIntermediatePass(tonemapped), saturate(r1.a));
+    float3 encoded = renodx::draw::RenderIntermediatePass(tonemapped);
+    // The UI buffer is UNORM. Without headroom, highlights clip at UI white.
+    if (is_ui_background) encoded = saturate(IsUiScaled() ? (encoded / UI_HEADROOM) : encoded);
+    return float4(encoded, saturate(r1.a));
   }
 
   return FinalizeOutput(r1, unclamp);

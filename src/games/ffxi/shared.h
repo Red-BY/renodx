@@ -35,6 +35,10 @@ struct ShaderInjectData {
   float prism_output_gamut;
 };
 
+// The addon's UI buffer can hold RGB divided by this, so scene highlights behind the interface fit below 1.
+// 8 covers the encoded value of a 4000-nit peak at 48-nit UI Brightness.
+#define UI_HEADROOM 8.f
+
 #ifndef __cplusplus
 #if ((__SHADER_TARGET_MAJOR == 5 && __SHADER_TARGET_MINOR >= 1) || __SHADER_TARGET_MAJOR >= 6)
 cbuffer shader_injection : register(b13, space50) {

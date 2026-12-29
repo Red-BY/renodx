@@ -1,0 +1,712 @@
+/*
+ * Copyright (C) 2026 Carlos Lopez
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <dxgi1_6.h>
+#include <shlobj.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+#include <nvsdk_ngx.h>
+#include <nvsdk_ngx_helpers.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+#include "./protocol.h"
+#include "./shaders.hpp"
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+constexpr uint32_t ALLOCATOR_RING_SIZE = 4u;
+constexpr DWORD ALLOCATOR_WAIT_TIMEOUT_MS = 5000u;
+constexpr DWORD EXIT_WAIT_TIMEOUT_MS = 1000u;
+// Identifies this program to NGX. Not registered with NVIDIA.
+constexpr char NGX_PROJECT_ID[] = "7c1b0a52-93de-4f0b-8e64-2d5a7f3c9b18";
+constexpr double CAMERA_CUT_DISTANCE = 25.;
+constexpr double CAMERA_CUT_FORWARD_DOT = 0.5;
+constexpr double PROJECTION_CHANGE_THRESHOLD = 1e-3;
+
+// Never rewritten after creation, so every frame in flight can use them.
+enum DescriptorIndex : uint32_t {
+  DESCRIPTOR_INDEX_DEPTH_SRV,
+  DESCRIPTOR_INDEX_MOTION_SRV,
+  DESCRIPTOR_INDEX_MOTION_UAV,
+  DESCRIPTOR_INDEX_OUTPUT_UAV,
+  DESCRIPTOR_INDEX_INPUT_SRV,
+  DESCRIPTOR_INDEX_DLSS_INPUT_UAV,
+  DESCRIPTOR_INDEX_DLSS_OUTPUT_SRV,
+  DESCRIPTOR_INDEX_OBJECT_MOTION_SRV,
+  DESCRIPTOR_INDEX_COUNT,
+};
+
+// Row-major storage for column vectors, like FrameMessage.
+using Matrix = std::array<double, 16u>;
+constexpr Matrix IDENTITY = {1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.};
+
+struct AllocatorSlot {
+  ComPtr<ID3D12CommandAllocator> allocator;
+  uint64_t frame_value = 0u;
+};
+
+struct Camera {
+  Matrix view;
+  Matrix projection;
+  Matrix view_inverse;
+};
+
+// Layout of b0 in shaders.hpp.
+struct ShaderConstants {
+  std::array<float, 16u> reproj;
+  std::array<float, 2u> size;
+  std::array<float, 2u> jitter;
+  uint32_t use_object_motion;
+  std::array<uint32_t, 3u> padding;
+};
+static_assert(sizeof(ShaderConstants) == 96u);
+
+}  // namespace
+
+// Writes the shared output texture once per FrameMessage read from standard input.
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+  // The game folder holds 32-bit graphics DLLs with system names.
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+  std::wstring module_path(32768u, L'\0');
+  module_path.resize(GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size())));
+  std::ofstream log_file(std::filesystem::path(module_path).replace_filename(ffxi_helper::LOG_NAME), std::ios::trunc);
+  const auto log = [&log_file](std::string_view message) { log_file << message << std::endl; };
+
+  ComPtr<ID3D12Fence> output_fence;
+  const auto fail = [&](std::string_view operation, HRESULT result) {
+    log(std::format("{} failed, HRESULT={:#010x}.", operation, static_cast<uint32_t>(result)));
+    if (output_fence != nullptr) {
+      output_fence->Signal(UINT64_MAX);
+    }
+    return 1;
+  };
+
+  // Returns ERROR_HANDLE_EOF when the addon closed the pipe between two messages.
+  const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+  const auto read_message = [input](void* data, DWORD size) -> DWORD {
+    DWORD offset = 0u;
+    while (offset < size) {
+      DWORD read_size = 0u;
+      if (ReadFile(input, static_cast<uint8_t*>(data) + offset, size - offset, &read_size, nullptr) == 0) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_BROKEN_PIPE) return error;
+        return (offset == 0u ? ERROR_HANDLE_EOF : ERROR_INVALID_DATA);
+      }
+      offset += read_size;
+    }
+    return ERROR_SUCCESS;
+  };
+
+  ffxi_helper::InitMessage init = {};
+  // The version comes first, because the size of the rest depends on it.
+  if (const DWORD error = read_message(&init.version, sizeof(init.version)); error != ERROR_SUCCESS) {
+    return fail("Reading the protocol version", HRESULT_FROM_WIN32(error));
+  }
+  if (init.version != ffxi_helper::PROTOCOL_VERSION) {
+    log(std::format("Protocol version {} does not match {}. Use the addon and helper from the same build.",
+                    init.version, ffxi_helper::PROTOCOL_VERSION));
+    return 1;
+  }
+  if (const DWORD error = read_message(reinterpret_cast<uint8_t*>(&init) + sizeof(init.version),
+                                       sizeof(init) - sizeof(init.version));
+      error != ERROR_SUCCESS) {
+    return fail("Reading the init message", HRESULT_FROM_WIN32(error));
+  }
+
+  ComPtr<IDXGIFactory4> factory;
+  HRESULT result = CreateDXGIFactory2(0u, IID_PPV_ARGS(&factory));
+  if (FAILED(result)) return fail("DXGI factory creation", result);
+  ComPtr<IDXGIAdapter1> adapter;
+  result = factory->EnumAdapterByLuid({.LowPart = init.adapter_luid_low, .HighPart = init.adapter_luid_high},
+                                      IID_PPV_ARGS(&adapter));
+  if (FAILED(result)) return fail("Adapter lookup", result);
+  ComPtr<ID3D12Device> device;
+  result = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
+  if (FAILED(result)) return fail("Device creation", result);
+
+  const auto open_shared = [&device](uint64_t handle_value, auto* object) {
+    const auto handle = reinterpret_cast<HANDLE>(handle_value);
+    const HRESULT open_result = device->OpenSharedHandle(handle, IID_PPV_ARGS(object));
+    CloseHandle(handle);
+    return open_result;
+  };
+  // The output fence comes first, so that a later failure can release the game's queue.
+  result = open_shared(init.output_fence, output_fence.GetAddressOf());
+  if (FAILED(result)) return fail("Opening the output fence", result);
+  ComPtr<ID3D12Fence> input_fence;
+  result = open_shared(init.input_fence, input_fence.GetAddressOf());
+  if (FAILED(result)) return fail("Opening the input fence", result);
+  ComPtr<ID3D12Resource> input_texture;
+  result = open_shared(init.input_texture, input_texture.GetAddressOf());
+  if (FAILED(result)) return fail("Opening the input texture", result);
+  ComPtr<ID3D12Resource> output_texture;
+  result = open_shared(init.output_texture, output_texture.GetAddressOf());
+  if (FAILED(result)) return fail("Opening the output texture", result);
+  ComPtr<ID3D12Resource> depth_texture;
+  result = open_shared(init.depth_texture, depth_texture.GetAddressOf());
+  if (FAILED(result)) return fail("Opening the depth texture", result);
+  // Written by the game's scene draws.
+  ComPtr<ID3D12Resource> object_motion_texture;
+  result = open_shared(init.motion_texture, object_motion_texture.GetAddressOf());
+  if (FAILED(result)) return fail("Opening the object motion texture", result);
+
+  const auto texture_desc = input_texture->GetDesc();
+  const auto width = static_cast<uint32_t>(texture_desc.Width);
+  const uint32_t height = texture_desc.Height;
+  const D3D12_HEAP_PROPERTIES default_heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+  D3D12_RESOURCE_DESC work_texture_desc = {
+      .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+      .Width = width,
+      .Height = height,
+      .DepthOrArraySize = 1u,
+      .MipLevels = 1u,
+      .Format = DXGI_FORMAT_R16G16_FLOAT,
+      .SampleDesc = {.Count = 1u},
+      .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+  };
+  ComPtr<ID3D12Resource> motion_texture;
+  result = device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &work_texture_desc,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                           IID_PPV_ARGS(&motion_texture));
+  if (FAILED(result)) return fail("Motion texture creation", result);
+  // The scene in linear color, before and after DLSS.
+  work_texture_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  ComPtr<ID3D12Resource> dlss_input_texture;
+  result = device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &work_texture_desc,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                           IID_PPV_ARGS(&dlss_input_texture));
+  if (FAILED(result)) return fail("DLSS input texture creation", result);
+  ComPtr<ID3D12Resource> dlss_output_texture;
+  result = device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &work_texture_desc,
+                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                           IID_PPV_ARGS(&dlss_output_texture));
+  if (FAILED(result)) return fail("DLSS output texture creation", result);
+
+  const D3D12_DESCRIPTOR_HEAP_DESC descriptor_heap_desc = {
+      .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+      .NumDescriptors = DESCRIPTOR_INDEX_COUNT,
+      .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+  };
+  ComPtr<ID3D12DescriptorHeap> descriptor_heap;
+  result = device->CreateDescriptorHeap(&descriptor_heap_desc, IID_PPV_ARGS(&descriptor_heap));
+  if (FAILED(result)) return fail("Descriptor heap creation", result);
+  const uint32_t descriptor_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  const auto get_cpu_descriptor = [&](DescriptorIndex index) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    return {descriptor_heap->GetCPUDescriptorHandleForHeapStart().ptr + (static_cast<SIZE_T>(index) * descriptor_size)};
+  };
+  // Null descriptions use the format of each texture.
+  device->CreateShaderResourceView(depth_texture.Get(), nullptr, get_cpu_descriptor(DESCRIPTOR_INDEX_DEPTH_SRV));
+  device->CreateShaderResourceView(motion_texture.Get(), nullptr, get_cpu_descriptor(DESCRIPTOR_INDEX_MOTION_SRV));
+  device->CreateUnorderedAccessView(motion_texture.Get(), nullptr, nullptr,
+                                    get_cpu_descriptor(DESCRIPTOR_INDEX_MOTION_UAV));
+  device->CreateUnorderedAccessView(output_texture.Get(), nullptr, nullptr,
+                                    get_cpu_descriptor(DESCRIPTOR_INDEX_OUTPUT_UAV));
+  device->CreateShaderResourceView(input_texture.Get(), nullptr, get_cpu_descriptor(DESCRIPTOR_INDEX_INPUT_SRV));
+  device->CreateUnorderedAccessView(dlss_input_texture.Get(), nullptr, nullptr,
+                                    get_cpu_descriptor(DESCRIPTOR_INDEX_DLSS_INPUT_UAV));
+  device->CreateShaderResourceView(dlss_output_texture.Get(), nullptr,
+                                   get_cpu_descriptor(DESCRIPTOR_INDEX_DLSS_OUTPUT_SRV));
+  device->CreateShaderResourceView(object_motion_texture.Get(), nullptr,
+                                   get_cpu_descriptor(DESCRIPTOR_INDEX_OBJECT_MOTION_SRV));
+
+  const D3D12_DESCRIPTOR_RANGE srv_range = {
+      .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+      .NumDescriptors = 1u,
+  };
+  const D3D12_DESCRIPTOR_RANGE uav_range = {
+      .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+      .NumDescriptors = 1u,
+  };
+  const D3D12_DESCRIPTOR_RANGE second_srv_range = {
+      .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+      .NumDescriptors = 1u,
+      .BaseShaderRegister = 1u,
+  };
+  const std::array<D3D12_ROOT_PARAMETER, 4u> root_parameters = {{
+      {
+          .ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+          .Constants = {.Num32BitValues = sizeof(ShaderConstants) / sizeof(uint32_t)},
+      },
+      {
+          .ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+          .DescriptorTable = {.NumDescriptorRanges = 1u, .pDescriptorRanges = &srv_range},
+      },
+      {
+          .ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+          .DescriptorTable = {.NumDescriptorRanges = 1u, .pDescriptorRanges = &uav_range},
+      },
+      {
+          .ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+          .DescriptorTable = {.NumDescriptorRanges = 1u, .pDescriptorRanges = &second_srv_range},
+      },
+  }};
+  const D3D12_ROOT_SIGNATURE_DESC root_signature_desc = {
+      .NumParameters = static_cast<UINT>(root_parameters.size()),
+      .pParameters = root_parameters.data(),
+  };
+  ComPtr<ID3DBlob> root_signature_blob;
+  result = D3D12SerializeRootSignature(&root_signature_desc, D3D_ROOT_SIGNATURE_VERSION_1, &root_signature_blob,
+                                       nullptr);
+  ComPtr<ID3D12RootSignature> root_signature;
+  if (SUCCEEDED(result)) {
+    result = device->CreateRootSignature(0u, root_signature_blob->GetBufferPointer(),
+                                         root_signature_blob->GetBufferSize(), IID_PPV_ARGS(&root_signature));
+  }
+  if (FAILED(result)) return fail("Root signature creation", result);
+
+  const auto create_pipeline = [&](std::string_view main_source, ComPtr<ID3D12PipelineState>* pipeline) -> HRESULT {
+    const std::string source = std::string(ffxi_helper::COMMON_HLSL).append(main_source);
+    ComPtr<ID3DBlob> shader;
+    ComPtr<ID3DBlob> errors;
+    // Strictness keeps the shaders' handling of non-finite values.
+    constexpr UINT COMPILE_FLAGS = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
+    const HRESULT compile_result = D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr, "main",
+                                              "cs_5_1", COMPILE_FLAGS, 0u, &shader, &errors);
+    if (FAILED(compile_result)) {
+      if (errors != nullptr) {
+        log(static_cast<const char*>(errors->GetBufferPointer()));
+      }
+      return compile_result;
+    }
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {
+        .pRootSignature = root_signature.Get(),
+        .CS = {.pShaderBytecode = shader->GetBufferPointer(), .BytecodeLength = shader->GetBufferSize()},
+    };
+    return device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(pipeline->ReleaseAndGetAddressOf()));
+  };
+  ComPtr<ID3D12PipelineState> motion_vectors_pipeline;
+  result = create_pipeline(ffxi_helper::MOTION_VECTORS_CS, &motion_vectors_pipeline);
+  if (FAILED(result)) return fail("Motion vector pipeline creation", result);
+  ComPtr<ID3D12PipelineState> debug_depth_pipeline;
+  result = create_pipeline(ffxi_helper::DEBUG_DEPTH_CS, &debug_depth_pipeline);
+  if (FAILED(result)) return fail("Depth debug pipeline creation", result);
+  ComPtr<ID3D12PipelineState> debug_motion_pipeline;
+  result = create_pipeline(ffxi_helper::DEBUG_MOTION_CS, &debug_motion_pipeline);
+  if (FAILED(result)) return fail("Motion debug pipeline creation", result);
+  ComPtr<ID3D12PipelineState> srgb_decode_pipeline;
+  result = create_pipeline(ffxi_helper::SRGB_DECODE_CS, &srgb_decode_pipeline);
+  if (FAILED(result)) return fail("sRGB decode pipeline creation", result);
+  ComPtr<ID3D12PipelineState> srgb_encode_pipeline;
+  result = create_pipeline(ffxi_helper::SRGB_ENCODE_CS, &srgb_encode_pipeline);
+  if (FAILED(result)) return fail("sRGB encode pipeline creation", result);
+
+  const D3D12_COMMAND_QUEUE_DESC queue_desc = {
+      .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
+      .Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
+  };
+  ComPtr<ID3D12CommandQueue> queue;
+  result = device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue));
+  if (FAILED(result)) return fail("Queue creation", result);
+  std::array<AllocatorSlot, ALLOCATOR_RING_SIZE> slots;
+  for (auto& slot : slots) {
+    result = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator));
+    if (FAILED(result)) return fail("Command allocator creation", result);
+  }
+  ComPtr<ID3D12GraphicsCommandList> list;
+  result = device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, slots[0].allocator.Get(), nullptr,
+                                     IID_PPV_ARGS(&list));
+  if (SUCCEEDED(result)) {
+    result = list->Close();
+  }
+  if (FAILED(result)) return fail("Command list creation", result);
+  const HANDLE fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (fence_event == nullptr) return fail("Event creation", HRESULT_FROM_WIN32(GetLastError()));
+
+  const auto wait_for_frame = [&](uint64_t value, DWORD timeout_ms) -> HRESULT {
+    if (output_fence->GetCompletedValue() < value) {
+      const HRESULT event_result = output_fence->SetEventOnCompletion(value, fence_event);
+      if (FAILED(event_result)) return event_result;
+      WaitForSingleObject(fence_event, timeout_ms);
+    }
+    const uint64_t completed_value = output_fence->GetCompletedValue();
+    if (completed_value == UINT64_MAX) {
+      const HRESULT removed_reason = device->GetDeviceRemovedReason();
+      return (FAILED(removed_reason) ? removed_reason : E_ABORT);
+    }
+    return (completed_value >= value ? S_OK : HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+  };
+
+  const auto multiply = [](const Matrix& a, const Matrix& b) {
+    Matrix product = {};
+    for (size_t row = 0u; row < 4u; ++row) {
+      for (size_t column = 0u; column < 4u; ++column) {
+        for (size_t i = 0u; i < 4u; ++i) {
+          product[(row * 4u) + column] += a[(row * 4u) + i] * b[(i * 4u) + column];
+        }
+      }
+    }
+    return product;
+  };
+  // Gauss-Jordan elimination. A singular matrix gives non-finite values, which Motion Debug shows in white.
+  const auto invert = [](Matrix matrix) {
+    Matrix inverse = IDENTITY;
+    for (size_t column = 0u; column < 4u; ++column) {
+      size_t pivot = column;
+      for (size_t row = column + 1u; row < 4u; ++row) {
+        if (std::abs(matrix[(row * 4u) + column]) > std::abs(matrix[(pivot * 4u) + column])) {
+          pivot = row;
+        }
+      }
+      for (size_t i = 0u; i < 4u; ++i) {
+        std::swap(matrix[(pivot * 4u) + i], matrix[(column * 4u) + i]);
+        std::swap(inverse[(pivot * 4u) + i], inverse[(column * 4u) + i]);
+      }
+      const double scale = 1. / matrix[(column * 4u) + column];
+      for (size_t i = 0u; i < 4u; ++i) {
+        matrix[(column * 4u) + i] *= scale;
+        inverse[(column * 4u) + i] *= scale;
+      }
+      for (size_t row = 0u; row < 4u; ++row) {
+        if (row == column) continue;
+        const double factor = matrix[(row * 4u) + column];
+        for (size_t i = 0u; i < 4u; ++i) {
+          matrix[(row * 4u) + i] -= factor * matrix[(column * 4u) + i];
+          inverse[(row * 4u) + i] -= factor * inverse[(column * 4u) + i];
+        }
+      }
+    }
+    return inverse;
+  };
+  const auto make_transition = [](const ComPtr<ID3D12Resource>& resource, D3D12_RESOURCE_STATES before,
+                                  D3D12_RESOURCE_STATES after) -> D3D12_RESOURCE_BARRIER {
+    return {
+        .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {
+            .pResource = resource.Get(),
+            .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            .StateBefore = before,
+            .StateAfter = after,
+        },
+    };
+  };
+  const auto get_gpu_descriptor = [&](DescriptorIndex index) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+    return {descriptor_heap->GetGPUDescriptorHandleForHeapStart().ptr + (static_cast<UINT64>(index) * descriptor_size)};
+  };
+  const auto dispatch = [&](const ComPtr<ID3D12PipelineState>& pipeline, DescriptorIndex srv, DescriptorIndex uav) {
+    list->SetPipelineState(pipeline.Get());
+    list->SetComputeRootDescriptorTable(1u, get_gpu_descriptor(srv));
+    list->SetComputeRootDescriptorTable(2u, get_gpu_descriptor(uav));
+    list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+  };
+  const auto bind_compute_state = [&](const ShaderConstants& constants) {
+    ID3D12DescriptorHeap* const heaps[] = {descriptor_heap.Get()};
+    list->SetDescriptorHeaps(1u, heaps);
+    list->SetComputeRootSignature(root_signature.Get());
+    list->SetComputeRoot32BitConstants(0u, sizeof(constants) / sizeof(uint32_t), &constants, 0u);
+  };
+
+  // DLAA is optional. Without it the other modes still work, and DLAA frames pass through unchanged.
+  const auto dlss_start = std::chrono::steady_clock::now();
+  bool is_ngx_initialized = false;
+  NVSDK_NGX_Parameter* dlss_parameters = nullptr;
+  // Null when DLAA is unavailable.
+  NVSDK_NGX_Handle* dlss_feature = nullptr;
+  // Call only when the GPU is done with the feature.
+  const auto release_dlss = [&] {
+    if (dlss_feature != nullptr) {
+      if (const auto release_result = NVSDK_NGX_D3D12_ReleaseFeature(dlss_feature); NVSDK_NGX_FAILED(release_result)) {
+        log(std::format("DLSS feature release failed, NGX result={:#010x}.", static_cast<uint32_t>(release_result)));
+      }
+      dlss_feature = nullptr;
+    }
+    if (dlss_parameters != nullptr) {
+      NVSDK_NGX_D3D12_DestroyParameters(dlss_parameters);
+      dlss_parameters = nullptr;
+    }
+    if (is_ngx_initialized) {
+      if (const auto shutdown_result = NVSDK_NGX_D3D12_Shutdown1(device.Get()); NVSDK_NGX_FAILED(shutdown_result)) {
+        log(std::format("NGX shutdown failed, NGX result={:#010x}.", static_cast<uint32_t>(shutdown_result)));
+      }
+      is_ngx_initialized = false;
+    }
+  };
+
+  // NGX writes its logs here. The helper's folder is the game's, so NGX must not fall back to it.
+  std::filesystem::path ngx_data_path;
+  PWSTR local_app_data = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &local_app_data))) {
+    ngx_data_path = std::filesystem::path(local_app_data) / L"renodx-ffxi-helper";
+    std::error_code error;
+    std::filesystem::create_directories(ngx_data_path, error);
+    if (error) {
+      ngx_data_path.clear();
+    }
+  }
+  CoTaskMemFree(local_app_data);
+  if (ngx_data_path.empty()) {
+    log("DLAA is unavailable: no folder for NGX in the local application data.");
+  } else {
+    const std::wstring dlss_directory = std::filesystem::path(module_path).parent_path();
+    const wchar_t* const dlss_paths[] = {dlss_directory.c_str()};
+    const NVSDK_NGX_FeatureCommonInfo feature_info = {
+        .PathListInfo = {.Path = dlss_paths, .Length = static_cast<unsigned int>(std::size(dlss_paths))},
+    };
+    std::string_view operation = "NGX initialization";
+    NVSDK_NGX_Result ngx_result = NVSDK_NGX_D3D12_Init_with_ProjectID(
+        NGX_PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", ngx_data_path.c_str(), device.Get(), &feature_info);
+    is_ngx_initialized = NVSDK_NGX_SUCCEED(ngx_result);
+    if (NVSDK_NGX_SUCCEED(ngx_result)) {
+      operation = "NGX parameter creation";
+      ngx_result = NVSDK_NGX_D3D12_GetCapabilityParameters(&dlss_parameters);
+    }
+    if (NVSDK_NGX_SUCCEED(ngx_result)) {
+      operation = "Finding DLSS";
+      int is_available = 0;
+      ngx_result = dlss_parameters->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &is_available);
+      if (NVSDK_NGX_SUCCEED(ngx_result) && is_available == 0) {
+        int init_result = NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+        dlss_parameters->Get(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &init_result);
+        ngx_result = static_cast<NVSDK_NGX_Result>(init_result);
+      }
+    }
+    if (NVSDK_NGX_SUCCEED(ngx_result)) {
+      operation = "DLSS feature creation";
+      result = list->Reset(slots[0].allocator.Get(), nullptr);
+      if (FAILED(result)) return fail("Command list reset", result);
+      dlss_parameters->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
+                           static_cast<unsigned int>(NVSDK_NGX_DLSS_Hint_Render_Preset_K));
+      NVSDK_NGX_DLSS_Create_Params create_params = {
+          .Feature = {
+              .InWidth = width,
+              .InHeight = height,
+              .InTargetWidth = width,
+              .InTargetHeight = height,
+              .InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_DLAA,
+          },
+          .InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+                                  | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure,
+      };
+      ngx_result = NGX_D3D12_CREATE_DLSS_EXT(list.Get(), 1u, 1u, &dlss_feature, dlss_parameters, &create_params);
+      result = list->Close();
+      if (FAILED(result)) return fail("Command list close", result);
+    }
+    if (NVSDK_NGX_SUCCEED(ngx_result)) {
+      ID3D12CommandList* const creation_lists[] = {list.Get()};
+      queue->ExecuteCommandLists(1u, creation_lists);
+      ComPtr<ID3D12Fence> creation_fence;
+      result = device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&creation_fence));
+      if (SUCCEEDED(result)) {
+        result = queue->Signal(creation_fence.Get(), 1u);
+      }
+      if (SUCCEEDED(result)) {
+        result = creation_fence->SetEventOnCompletion(1u, fence_event);
+      }
+      if (SUCCEEDED(result) && WaitForSingleObject(fence_event, ALLOCATOR_WAIT_TIMEOUT_MS) != WAIT_OBJECT_0) {
+        result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+      }
+      if (FAILED(result)) return fail("Waiting for the DLSS feature", result);
+      log(std::format(
+          "DLAA is available. NGX started in {:.0f}ms.",
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dlss_start).count()));
+    } else {
+      log(std::format("DLAA is unavailable: {} failed, NGX result={:#010x}.", operation,
+                      static_cast<uint32_t>(ngx_result)));
+      release_dlss();
+    }
+  }
+
+  result = output_fence->Signal(dlss_feature != nullptr ? ffxi_helper::READY_DLAA_FENCE_VALUE
+                                                        : ffxi_helper::READY_FENCE_VALUE);
+  if (FAILED(result)) return fail("Ready signal", result);
+  log(std::format("Ready, {}x{}.", width, height));
+
+  // The camera of the last frame when it can be used for motion vectors.
+  std::optional<Camera> previous_camera;
+  auto previous_mode = ffxi_helper::HelperMode::COPY;
+  uint64_t last_frame_value = ffxi_helper::FIRST_FRAME_FENCE_VALUE - 1u;
+  for (uint32_t slot_index = 0u;; slot_index = (slot_index + 1u) % ALLOCATOR_RING_SIZE) {
+    ffxi_helper::FrameMessage frame = {};
+    const DWORD error = read_message(&frame, sizeof(frame));
+    if (error == ERROR_HANDLE_EOF) break;
+    if (error != ERROR_SUCCESS) return fail("Reading a frame message", HRESULT_FROM_WIN32(error));
+    if (frame.frame_value <= last_frame_value) return fail("Checking a frame value", E_INVALIDARG);
+
+    // Without all inputs, or in a mode that is unavailable, the frame passes through unchanged.
+    constexpr uint32_t REQUIRED_FLAGS = ffxi_helper::FRAME_FLAG_HAS_CAMERA | ffxi_helper::FRAME_FLAG_HAS_DEPTH;
+    auto mode = static_cast<ffxi_helper::HelperMode>(frame.mode);
+    if ((frame.flags & REQUIRED_FLAGS) != REQUIRED_FLAGS
+        || (mode != ffxi_helper::HelperMode::DEBUG_DEPTH && mode != ffxi_helper::HelperMode::DEBUG_MOTION
+            && (mode != ffxi_helper::HelperMode::DLAA || dlss_feature == nullptr))) {
+      mode = ffxi_helper::HelperMode::COPY;
+    }
+
+    ShaderConstants constants = {
+        .size = {static_cast<float>(width), static_cast<float>(height)},
+        .jitter = {frame.jitter_x, frame.jitter_y},
+    };
+    bool is_reset = true;
+    if (mode == ffxi_helper::HelperMode::DEBUG_MOTION || mode == ffxi_helper::HelperMode::DLAA) {
+      Camera camera = {};
+      std::ranges::copy(frame.view, camera.view.begin());
+      std::ranges::copy(frame.projection, camera.projection.begin());
+      camera.view_inverse = invert(camera.view);
+      is_reset = !previous_camera.has_value() || (frame.flags & ffxi_helper::FRAME_FLAG_RESET_HISTORY) != 0u
+                 || frame.frame_value != last_frame_value + 1u || mode != previous_mode;
+      if (!is_reset) {
+        const auto& [previous_view, previous_projection, previous_view_inverse] = *previous_camera;
+        const double distance = std::hypot(camera.view_inverse[3] - previous_view_inverse[3],
+                                           camera.view_inverse[7] - previous_view_inverse[7],
+                                           camera.view_inverse[11] - previous_view_inverse[11]);
+        // The third view row is the backward direction, so the signs cancel out.
+        const double forward_dot = (camera.view[8] * previous_view[8]) + (camera.view[9] * previous_view[9])
+                                   + (camera.view[10] * previous_view[10]);
+        const double forward_lengths = std::hypot(camera.view[8], camera.view[9], camera.view[10])
+                                       * std::hypot(previous_view[8], previous_view[9], previous_view[10]);
+        is_reset = distance > CAMERA_CUT_DISTANCE || forward_dot < CAMERA_CUT_FORWARD_DOT * forward_lengths
+                   || std::abs(camera.projection[0] - previous_projection[0]) > PROJECTION_CHANGE_THRESHOLD
+                   || std::abs(camera.projection[5] - previous_projection[5]) > PROJECTION_CHANGE_THRESHOLD;
+      }
+      Matrix reproj = IDENTITY;
+      if (!is_reset) {
+        constants.use_object_motion = ((frame.flags & ffxi_helper::FRAME_FLAG_HAS_OBJECT_MOTION) != 0u ? 1u : 0u);
+        // Joining the views first cancels large world coordinates.
+        const Matrix view_to_previous_view = multiply(previous_camera->view, camera.view_inverse);
+        reproj = multiply(previous_camera->projection, multiply(view_to_previous_view, invert(camera.projection)));
+      }
+      std::ranges::transform(reproj, constants.reproj.begin(), [](double value) { return static_cast<float>(value); });
+      previous_camera = camera;
+    } else {
+      // Also starts a new history after a mode switch.
+      previous_camera.reset();
+    }
+    previous_mode = mode;
+
+    auto& slot = slots[slot_index];
+    result = wait_for_frame(slot.frame_value, ALLOCATOR_WAIT_TIMEOUT_MS);
+    if (FAILED(result)) return fail("Waiting for a command allocator", result);
+    result = slot.allocator->Reset();
+    if (FAILED(result)) return fail("Command allocator reset", result);
+    result = list->Reset(slot.allocator.Get(), nullptr);
+    if (FAILED(result)) return fail("Command list reset", result);
+
+    // Shared textures are in COMMON whenever the other process can use them.
+    const bool is_copy = (mode == ffxi_helper::HelperMode::COPY);
+    std::array<D3D12_RESOURCE_BARRIER, 2u> barriers = {
+        make_transition((is_copy ? input_texture : depth_texture), D3D12_RESOURCE_STATE_COMMON,
+                        (is_copy ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)),
+        make_transition(output_texture, D3D12_RESOURCE_STATE_COMMON,
+                        (is_copy ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_UNORDERED_ACCESS)),
+    };
+    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    if (is_copy) {
+      list->CopyResource(output_texture.Get(), input_texture.Get());
+    } else {
+      bind_compute_state(constants);
+      if (mode == ffxi_helper::HelperMode::DLAA) {
+        std::array<D3D12_RESOURCE_BARRIER, 4u> input_barriers = {
+            make_transition(motion_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            make_transition(dlss_input_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            make_transition(object_motion_texture, D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            make_transition(input_texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        };
+        list->ResourceBarrier(static_cast<UINT>(input_barriers.size()), input_barriers.data());
+        list->SetComputeRootDescriptorTable(3u, get_gpu_descriptor(DESCRIPTOR_INDEX_OBJECT_MOTION_SRV));
+        dispatch(motion_vectors_pipeline, DESCRIPTOR_INDEX_DEPTH_SRV, DESCRIPTOR_INDEX_MOTION_UAV);
+        dispatch(srgb_decode_pipeline, DESCRIPTOR_INDEX_INPUT_SRV, DESCRIPTOR_INDEX_DLSS_INPUT_UAV);
+        for (auto& barrier : input_barriers) {
+          std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        }
+        // The last one is for the input texture, which the encode pass still reads.
+        list->ResourceBarrier(static_cast<UINT>(input_barriers.size()) - 1u, input_barriers.data());
+
+        NVSDK_NGX_D3D12_DLSS_Eval_Params eval_params = {
+            .Feature = {.pInColor = dlss_input_texture.Get(), .pInOutput = dlss_output_texture.Get()},
+            .pInDepth = depth_texture.Get(),
+            .pInMotionVectors = motion_texture.Get(),
+            .InJitterOffsetX = frame.jitter_x,
+            .InJitterOffsetY = frame.jitter_y,
+            .InRenderSubrectDimensions = {.Width = width, .Height = height},
+            .InReset = (is_reset ? 1 : 0),
+            .InMVScaleX = 1.f,
+            .InMVScaleY = 1.f,
+            .InPreExposure = 1.f,
+            .InExposureScale = 1.f,
+        };
+        const NVSDK_NGX_Result eval_result =
+            NGX_D3D12_EVALUATE_DLSS_EXT(list.Get(), dlss_feature, dlss_parameters, &eval_params);
+        // Ends the helper, so that the addon stops the jitter.
+        if (NVSDK_NGX_FAILED(eval_result)) return fail("DLSS evaluation", static_cast<HRESULT>(eval_result));
+
+        // NGX changed the list's bindings.
+        bind_compute_state(constants);
+        auto dlss_output_barrier = make_transition(dlss_output_texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1u, &dlss_output_barrier);
+        list->SetComputeRootDescriptorTable(3u, get_gpu_descriptor(DESCRIPTOR_INDEX_INPUT_SRV));
+        dispatch(srgb_encode_pipeline, DESCRIPTOR_INDEX_DLSS_OUTPUT_SRV, DESCRIPTOR_INDEX_OUTPUT_UAV);
+        std::swap(dlss_output_barrier.Transition.StateBefore, dlss_output_barrier.Transition.StateAfter);
+        const std::array<D3D12_RESOURCE_BARRIER, 2u> end_barriers = {dlss_output_barrier, input_barriers.back()};
+        list->ResourceBarrier(static_cast<UINT>(end_barriers.size()), end_barriers.data());
+      } else if (mode == ffxi_helper::HelperMode::DEBUG_MOTION) {
+        std::array<D3D12_RESOURCE_BARRIER, 2u> motion_barriers = {
+            make_transition(motion_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            make_transition(object_motion_texture, D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        };
+        list->ResourceBarrier(static_cast<UINT>(motion_barriers.size()), motion_barriers.data());
+        list->SetComputeRootDescriptorTable(3u, get_gpu_descriptor(DESCRIPTOR_INDEX_OBJECT_MOTION_SRV));
+        dispatch(motion_vectors_pipeline, DESCRIPTOR_INDEX_DEPTH_SRV, DESCRIPTOR_INDEX_MOTION_UAV);
+        for (auto& barrier : motion_barriers) {
+          std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        }
+        list->ResourceBarrier(static_cast<UINT>(motion_barriers.size()), motion_barriers.data());
+        dispatch(debug_motion_pipeline, DESCRIPTOR_INDEX_MOTION_SRV, DESCRIPTOR_INDEX_OUTPUT_UAV);
+      } else {
+        dispatch(debug_depth_pipeline, DESCRIPTOR_INDEX_DEPTH_SRV, DESCRIPTOR_INDEX_OUTPUT_UAV);
+      }
+    }
+    for (auto& barrier : barriers) {
+      std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    }
+    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    result = list->Close();
+    if (FAILED(result)) return fail("Command list close", result);
+
+    result = queue->Wait(input_fence.Get(), frame.frame_value);
+    if (FAILED(result)) return fail("Input fence wait", result);
+    ID3D12CommandList* const submitted_lists[] = {list.Get()};
+    queue->ExecuteCommandLists(1u, submitted_lists);
+    result = queue->Signal(output_fence.Get(), frame.frame_value);
+    if (FAILED(result)) return fail("Output fence signal", result);
+    slot.frame_value = frame.frame_value;
+    last_frame_value = frame.frame_value;
+  }
+
+  result = S_OK;
+  if (last_frame_value >= ffxi_helper::FIRST_FRAME_FENCE_VALUE) {
+    result = wait_for_frame(last_frame_value, EXIT_WAIT_TIMEOUT_MS);
+  }
+  if (SUCCEEDED(result)) {
+    release_dlss();
+  } else {
+    log(std::format("The last frame did not finish before exit, HRESULT={:#010x}.", static_cast<uint32_t>(result)));
+  }
+  log("The addon closed the pipe. Exiting.");
+  return 0;
+}
