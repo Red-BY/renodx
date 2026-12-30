@@ -258,14 +258,19 @@ bool IsHeadroomWanted() {
 // changing it cannot mix old and new state in one session.
 float active_anisotropic_filtering = 0.f;
 
+// Indexed by ffxi_helper::AntiAliasingMethod. The key is from when this was only an on/off setting for DLAA.
 auto* anti_aliasing_setting = new renodx::utils::settings::Setting{
     .key = "DLAA",
-    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+    .value_type = renodx::utils::settings::SettingValueType::INTEGER,
     .default_value = 0.f,
-    .label = "DLAA",
-    .section = "Graphics",
-    .tooltip = "Smooths jagged edges in the 3D scene with NVIDIA DLAA.\n"
-               "Needs an NVIDIA RTX GPU, renodx-ffxi-helper.exe and nvngx_dlss.dll.",
+    .label = "Anti-Aliasing Method",
+    .section = "Anti-Aliasing",
+    .tooltip = "Smooths jagged edges in the 3D scene.\n"
+               "DLAA needs an NVIDIA RTX GPU. FSR 4 needs a Radeon RX 6000 or newer.\n"
+               "FSR 3 also works on other GPUs.\n"
+               "Needs extra files. See the README.\n"
+               "Performance cost: High",
+    .labels = {"Off", "DLAA", "FSR 3", "FSR 4"},
     .is_global = true,
 };
 
@@ -274,11 +279,14 @@ auto* dlaa_preset_setting = new renodx::utils::settings::Setting{
     .value_type = renodx::utils::settings::SettingValueType::INTEGER,
     .default_value = 3.f,
     .label = "DLAA Preset",
-    .section = "Graphics",
+    .section = "Anti-Aliasing",
     .tooltip = "Selects the DLSS model for DLAA. Transformer models are newer than CNN models.\n"
-               "The game can pause briefly after a change.",
+               "The game can pause briefly after a change.\n"
+               "Performance cost: E and F lowest, L and M highest",
     .labels = {"E (CNN)", "F (CNN)", "J (Transformer)", "K (Transformer)", "L (Transformer)", "M (Transformer)"},
-    .is_enabled = []() { return anti_aliasing_setting->GetValue() != 0.f; },
+    .is_enabled = []() {
+      return anti_aliasing_setting->GetValue() == static_cast<float>(ffxi_helper::AntiAliasingMethod::DLAA);
+    },
     .is_global = true,
 };
 
@@ -294,8 +302,8 @@ auto* helper_mode_setting = new renodx::utils::settings::Setting{
                "Copy returns the 3D scene unchanged.\n"
                "Depth Debug shows the scene depth. The farthest depth is magenta.\n"
                "Motion Debug shows motion. The color is the direction and the brightness is the speed.\n"
-               "Needs DLAA.",
-    .labels = {"Copy", "Depth Debug", "Motion Debug", "DLAA"},
+               "Needs Anti-Aliasing.",
+    .labels = {"Copy", "Depth Debug", "Motion Debug", "Anti-Aliasing"},
     .is_enabled = []() { return anti_aliasing_setting->GetValue() != 0.f; },
     .is_global = true,
 };
@@ -305,10 +313,10 @@ auto* nameplates_after_anti_aliasing_setting = new renodx::utils::settings::Sett
     .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
     .default_value = 1.f,
     .can_reset = false,
-    .label = "Nameplates After DLAA",
+    .label = "Nameplates After Anti-Aliasing",
     .section = "Debug",
-    .tooltip = "Off sends character names and damage numbers through DLAA with the 3D scene.\n"
-               "Needs Helper Mode at DLAA.",
+    .tooltip = "Off sends character names and damage numbers through anti-aliasing with the 3D scene.\n"
+               "Needs Helper Mode at Anti-Aliasing.",
     .is_enabled = []() {
       return anti_aliasing_setting->GetValue() != 0.f
              && helper_mode_setting->GetValue() == static_cast<float>(ffxi_helper::HelperMode::ANTI_ALIASING);
@@ -323,8 +331,8 @@ auto* object_motion_setting = new renodx::utils::settings::Setting{
     .can_reset = false,
     .label = "Object Motion Vectors",
     .section = "Debug",
-    .tooltip = "Lets DLAA and Motion Debug follow how characters and moving scenery move.\n"
-               "Needs Helper Mode at Motion Debug or DLAA.",
+    .tooltip = "Lets anti-aliasing and Motion Debug follow how characters and moving scenery move.\n"
+               "Needs Helper Mode at Motion Debug or Anti-Aliasing.",
     .is_enabled = []() {
       const float helper_mode = helper_mode_setting->GetValue();
       return anti_aliasing_setting->GetValue() != 0.f
@@ -894,10 +902,11 @@ auto* anisotropic_filtering_setting = new renodx::utils::settings::Setting{
     .value_type = renodx::utils::settings::SettingValueType::INTEGER,
     .default_value = 4.f,
     .label = "Anisotropic Filtering",
-    .section = "Graphics",
+    .section = "General",
     .tooltip = "Keeps distant and angled textures sharp. Higher levels are sharper.\n"
                "Off uses the game's own texture filtering.\n"
-               "Restart the game to apply.",
+               "Restart the game to apply.\n"
+               "Performance cost: Low",
     .labels = {"Off", "2x", "4x", "8x", "16x"},
     .is_global = true,
 };
@@ -1123,7 +1132,6 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_RENO_DRT; },
     },
-    anisotropic_filtering_setting,
     anti_aliasing_setting,
     dlaa_preset_setting,
 #ifndef NDEBUG
@@ -1131,11 +1139,12 @@ renodx::utils::settings::Settings settings = {
     nameplates_after_anti_aliasing_setting,
     object_motion_setting,
 #endif
+    anisotropic_filtering_setting,
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::LABEL,
         .can_reset = false,
         .label = "Restart Required",
-        .section = "Graphics",
+        .section = "General",
         .labels = {"Restart the game to apply your changes."},
         .is_visible = []() {
           return anisotropic_filtering_setting->GetValue() != active_anisotropic_filtering
@@ -1272,9 +1281,10 @@ void OnPresent(reshade::api::command_queue* queue,
 #ifndef NDEBUG
   use_object_motion = object_motion_setting->GetValue() != 0.f;
 #endif
-  ffxi_split::UpdateHelperRoundTrip(anti_aliasing_setting->GetValue() != 0.f, use_object_motion,
-                                    GetHelperMode() == ffxi_helper::HelperMode::ANTI_ALIASING,
-                                    DLSS_PRESETS[static_cast<size_t>(dlaa_preset_setting->GetValue())]);
+  ffxi_split::UpdateHelperRoundTrip(
+      static_cast<ffxi_helper::AntiAliasingMethod>(static_cast<uint32_t>(anti_aliasing_setting->GetValue())),
+      use_object_motion, GetHelperMode() == ffxi_helper::HelperMode::ANTI_ALIASING,
+      DLSS_PRESETS[static_cast<size_t>(dlaa_preset_setting->GetValue())]);
 
   if (swapchain == nullptr || !renodx::mods::swapchain::IsUpgraded(swapchain)) return;
 

@@ -32,7 +32,8 @@
 // Game-local overlay in the Falcom Engine+ style. Settings, presets and saving stay in renodx::utils::settings.
 namespace ffxi_ui {
 
-// A section that does not match a category name is shown in the first category.
+// The Graphics sections are assigned in is_active_row. Any other section that does not match a category name is shown
+// in the first category.
 constexpr const char* CATEGORIES[] = {
     "HDR",
     "Graphics",
@@ -42,6 +43,7 @@ constexpr const char* CATEGORIES[] = {
     "Debug",
 #endif
 };
+constexpr size_t GRAPHICS_CATEGORY = 1u;
 // These show status instead of settings.
 constexpr size_t INFO_CATEGORY = 2u;
 constexpr size_t PERFORMANCE_CATEGORY = 3u;
@@ -65,15 +67,15 @@ struct TimingRow {
 };
 
 constexpr TimingRow GPU_TIMING_ROWS[] = {
-    {.id = ffxi_performance::TIMER_ANTI_ALIASING, .label = "DLAA"},
-    {.id = ffxi_performance::TIMER_UPSCALER, .label = "DLSS", .is_part = true},
+    {.id = ffxi_performance::TIMER_ANTI_ALIASING, .label = "Anti-Aliasing"},
+    {.id = ffxi_performance::TIMER_UPSCALER, .label = "DLAA or FSR", .is_part = true},
     {.id = ffxi_performance::TIMER_MOTION_VECTORS, .label = "Motion Vectors", .is_part = true},
     {.id = ffxi_performance::TIMER_COLOR_CONVERSION, .label = "Color Conversion", .is_part = true},
     {.id = ffxi_performance::TIMER_COPIES_AND_WAITING, .label = "Copies and Waiting", .is_part = true},
 };
 constexpr TimingRow CPU_TIMING_ROWS[] = {
     {.id = ffxi_performance::TIMER_OBJECT_MOTION, .label = "Object Motion"},
-    {.id = ffxi_performance::TIMER_ANTI_ALIASING_FRAME, .label = "DLAA Frame"},
+    {.id = ffxi_performance::TIMER_ANTI_ALIASING_FRAME, .label = "Anti-Aliasing Frame"},
     {.id = ffxi_performance::TIMER_SCENE_DRAWS, .label = "Scene Draws"},
     {.id = ffxi_performance::TIMER_SCENE_TEXT, .label = "Scene Text"},
     {.id = ffxi_performance::TIMER_INTERFACE_DRAWS, .label = "Interface Draws"},
@@ -131,6 +133,9 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
     if (setting->is_visible != nullptr && !setting->is_visible()) return false;
 
     size_t setting_category = 0u;
+    if (setting->section == "Anti-Aliasing" || setting->section == "General") {
+      setting_category = GRAPHICS_CATEGORY;
+    }
     for (size_t i = 0u; i < std::size(CATEGORIES); ++i) {
       if (setting->section == CATEGORIES[i]) {
         setting_category = i;
@@ -347,9 +352,9 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::TextColored(THEME_ACCENT, "Status");
     ImGui::Spacing();
-    if (ImGui::BeginTable("##StatusRows", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoPadOuterX)) {
-      ImGui::TableSetupColumn("##Label", ImGuiTableColumnFlags_WidthFixed);
-      ImGui::TableSetupColumn("##Value", ImGuiTableColumnFlags_WidthStretch);
+    if (ImGui::BeginTable("##StatusRows", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoPadOuterX)) {
+      ImGui::TableSetupColumn("##Label", ImGuiTableColumnFlags_WidthStretch, 0.40f);
+      ImGui::TableSetupColumn("##Value", ImGuiTableColumnFlags_WidthStretch, 0.60f);
 
       if (is_memory_limited) {
         draw_status_row("4GB Patch", THEME_STATUS_WARNING, "Missing",
@@ -360,29 +365,41 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
 
       switch (ffxi_split::anti_aliasing_status.load(std::memory_order_relaxed)) {
         case ffxi_split::AntiAliasingStatus::OFF:
-          draw_status_row("DLAA", THEME_TEXT_DIM, "Off", nullptr);
+          draw_status_row("Anti-Aliasing", THEME_TEXT_DIM, "Off", nullptr);
           break;
         case ffxi_split::AntiAliasingStatus::RESTART_REQUIRED:
-          draw_status_row("DLAA", THEME_STATUS_WARNING, "Restart Needed", "Restart the game to use DLAA.");
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Restart Needed",
+                          "Restart the game to use anti-aliasing.");
           break;
         case ffxi_split::AntiAliasingStatus::HELPER_FAILED:
-          draw_status_row("DLAA", THEME_STATUS_WARNING, "Helper Stopped",
-                          "Turn DLAA off and on in Graphics. If this returns, check ReShade.log.");
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Helper Stopped",
+                          "Set Anti-Aliasing Method to Off and back in Graphics. If this returns, check ReShade.log.");
           break;
         case ffxi_split::AntiAliasingStatus::STARTING:
-          draw_status_row("DLAA", THEME_TEXT_DIM, "Starting", nullptr);
+          draw_status_row("Anti-Aliasing", THEME_TEXT_DIM, "Starting", nullptr);
           break;
-        case ffxi_split::AntiAliasingStatus::UNAVAILABLE:
-          draw_status_row("DLAA", THEME_STATUS_WARNING, "Unavailable",
-                          "Needs an NVIDIA RTX GPU and nvngx_dlss.dll next to renodx-ffxi-helper.exe. "
+        case ffxi_split::AntiAliasingStatus::DLAA_UNAVAILABLE:
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Unavailable",
+                          "DLAA needs an NVIDIA RTX GPU and nvngx_dlss.dll next to renodx-ffxi-helper.exe. "
                           "Restart the game after adding the file.");
           break;
+        case ffxi_split::AntiAliasingStatus::FSR_3_UNAVAILABLE:
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Unavailable",
+                          "FSR 3 needs amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_upscaler_dx12.dll next to "
+                          "renodx-ffxi-helper.exe, and the Microsoft Visual C++ Redistributable (x64). "
+                          "Restart the game after adding them.");
+          break;
+        case ffxi_split::AntiAliasingStatus::FSR_4_UNAVAILABLE:
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Unavailable",
+                          "FSR 4 needs a supported GPU, such as a Radeon RX 6000 or newer. "
+                          "Select FSR 3 for other GPUs. Both also need the files listed in the README.");
+          break;
         case ffxi_split::AntiAliasingStatus::WAITING:
-          draw_status_row("DLAA", THEME_TEXT_DIM, "Waiting for 3D Scene",
+          draw_status_row("Anti-Aliasing", THEME_TEXT_DIM, "Waiting for 3D Scene",
                           "If this stays during play, check ReShade.log.");
           break;
         case ffxi_split::AntiAliasingStatus::ACTIVE:
-          draw_status_row("DLAA", THEME_STATUS_GOOD, "Active", nullptr);
+          draw_status_row("Anti-Aliasing", THEME_STATUS_GOOD, "Active", nullptr);
           break;
       }
       ImGui::EndTable();

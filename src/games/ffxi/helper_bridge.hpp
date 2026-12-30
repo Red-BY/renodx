@@ -171,7 +171,7 @@ static DWORD WINAPI WatchSession(void* parameter) {
   TerminateProcess(session->process.Get(), 1u);
   if (!failure.empty()) {
     renodx::utils::log::e("ffxi_helper: The helper ", failure,
-                          ". Showing the original scene. Turn DLAA off and on to try again.");
+                          ". Showing the original scene. Set Anti-Aliasing Method to Off and back to try again.");
   }
   // Repeats until the process is gone, because its own signals can lower the fence value until then.
   for (uint32_t i = 0u; i < MAX_TERMINATE_WAITS; ++i) {
@@ -233,7 +233,7 @@ static bool PrepareFrame(ID3D12Device* device,
         || completed_value == ffxi_helper::READY_ANTI_ALIASING_FENCE_VALUE) {
       bridge_state.status = SessionStatus::READY;
       session->has_anti_aliasing = (completed_value == ffxi_helper::READY_ANTI_ALIASING_FENCE_VALUE);
-      renodx::utils::log::i(std::format("ffxi_helper: Ready after {:.0f}ms, {}x{}, DLAA {}.",
+      renodx::utils::log::i(std::format("ffxi_helper: Ready after {:.0f}ms, {}x{}, anti-aliasing {}.",
                                         std::chrono::duration<double, std::milli>(elapsed).count(), width, height,
                                         (session->has_anti_aliasing ? "available" : "unavailable")));
       return true;
