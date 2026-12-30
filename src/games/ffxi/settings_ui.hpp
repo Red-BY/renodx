@@ -8,10 +8,13 @@
 #define ImTextureID ImU64
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cstddef>
+#include <format>
 #include <iterator>
 #include <mutex>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,6 +26,7 @@
 #include "../../utils/mutex.hpp"
 #include "../../utils/platform.hpp"
 #include "../../utils/settings.hpp"
+#include "./performance.hpp"
 #include "./scene_split.hpp"
 
 // Game-local overlay in the Falcom Engine+ style. Settings, presets and saving stay in renodx::utils::settings.
@@ -33,12 +37,14 @@ constexpr const char* CATEGORIES[] = {
     "HDR",
     "Graphics",
     "Info",
+    "Performance",
 #ifndef NDEBUG
     "Debug",
 #endif
 };
-// Shows status instead of settings.
+// These show status instead of settings.
 constexpr size_t INFO_CATEGORY = 2u;
+constexpr size_t PERFORMANCE_CATEGORY = 3u;
 
 constexpr float SIDEBAR_MIN_WIDTH = 130.f;
 constexpr float SIDEBAR_MAX_WIDTH = 200.f;
@@ -50,6 +56,32 @@ constexpr float HEADER_COMBO_MIN_WIDTH = 60.f;
 constexpr float CONTENT_MIN_HEIGHT = 160.f;
 constexpr float LABEL_MIN_WIDTH = 120.f;
 constexpr float CONTROL_MIN_WIDTH = 150.f;
+
+struct TimingRow {
+  ffxi_performance::TimerId id;
+  const char* label;
+  // Shown below the row that it is a part of.
+  bool is_part = false;
+};
+
+constexpr TimingRow GPU_TIMING_ROWS[] = {
+    {.id = ffxi_performance::TIMER_DLAA, .label = "DLAA"},
+    {.id = ffxi_performance::TIMER_DLSS, .label = "DLSS", .is_part = true},
+    {.id = ffxi_performance::TIMER_MOTION_VECTORS, .label = "Motion Vectors", .is_part = true},
+    {.id = ffxi_performance::TIMER_COLOR_CONVERSION, .label = "Color Conversion", .is_part = true},
+    {.id = ffxi_performance::TIMER_COPIES_AND_WAITING, .label = "Copies and Waiting", .is_part = true},
+};
+constexpr TimingRow CPU_TIMING_ROWS[] = {
+    {.id = ffxi_performance::TIMER_OBJECT_MOTION, .label = "Object Motion"},
+    {.id = ffxi_performance::TIMER_DLAA_FRAME, .label = "DLAA Frame"},
+    {.id = ffxi_performance::TIMER_SCENE_DRAWS, .label = "Scene Draws"},
+    {.id = ffxi_performance::TIMER_SCENE_TEXT, .label = "Scene Text"},
+    {.id = ffxi_performance::TIMER_INTERFACE_DRAWS, .label = "Interface Draws"},
+};
+constexpr std::pair<const char*, std::span<const TimingRow>> TIMING_CARDS[] = {
+    {"GPU", GPU_TIMING_ROWS},
+    {"CPU", CPU_TIMING_ROWS},
+};
 
 constexpr ImVec4 THEME_ACCENT = ImVec4(0.298f, 0.553f, 1.000f, 1.000f);
 constexpr ImVec4 THEME_ACCENT_BRIGHT = ImVec4(0.451f, 0.667f, 1.000f, 1.000f);
@@ -268,12 +300,14 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
       ImVec2(0.f, content_height),
       ImGuiChildFlags_AlwaysUseWindowPadding);
   const bool is_info_page = (active_category == INFO_CATEGORY);
-  ImGui::BeginDisabled(is_preset_off && !is_info_page);
+  const bool is_performance_page = (active_category == PERFORMANCE_CATEGORY);
+  const bool is_settings_page = !is_info_page && !is_performance_page;
+  ImGui::BeginDisabled(is_preset_off && is_settings_page);
 
   ImGui::PushFont(nullptr, style.FontSizeBase * 1.2f);
   ImGui::TextColored(THEME_ACCENT, "%s", CATEGORIES[active_category]);
   ImGui::PopFont();
-  if (!is_info_page) {
+  if (is_settings_page) {
     align_right(ImGui::CalcTextSize("Reset Category").x + (style.FramePadding.x * 2.f));
     if (ImGui::Button("Reset Category")) {
       // Collect the rows first. Resetting Tone Mapper changes which rows are visible.
@@ -355,6 +389,87 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
+  }
+
+  if (is_performance_page) {
+    std::array<ffxi_performance::Timer, ffxi_performance::TIMER_COUNT> timers;
+    {
+      const std::unique_lock lock(ffxi_split::split_state.mutex);
+      ffxi_split::split_state.performance.is_drawn = true;
+      timers = ffxi_split::split_state.performance.shown;
+    }
+    const auto& frame_timer = timers[ffxi_performance::TIMER_FRAME];
+    if (frame_timer.count == 0u) {
+      ImGui::TextDisabled("Measuring...");
+    } else {
+      const double frame_ms = frame_timer.GetAverage();
+      const bool is_dlaa_off =
+          (ffxi_split::dlaa_status.load(std::memory_order_relaxed) == ffxi_split::DlaaStatus::OFF);
+      ImGui::PushStyleColor(ImGuiCol_ChildBg, THEME_CARD);
+      ImGui::PushStyleColor(ImGuiCol_PlotHistogram, THEME_ACCENT_DIM);
+      ImGui::BeginChild(
+          "##FrameCard",
+          ImVec2(0.f, 0.f),
+          ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders,
+          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+      ImGui::TextColored(THEME_ACCENT, "Frame");
+      ImGui::Spacing();
+      ImGui::TextWrapped("%.2f ms (%.0f FPS), max %.2f ms", frame_ms, 1000. / frame_ms, frame_timer.max_ms);
+      ImGui::EndChild();
+      ImGui::Dummy(ImVec2(0.f, 2.f));
+
+      for (const auto& [title, rows] : TIMING_CARDS) {
+        ImGui::BeginChild(
+            title,
+            ImVec2(0.f, 0.f),
+            ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders,
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::TextColored(THEME_ACCENT, "%s", title);
+        ImGui::Spacing();
+        if (ImGui::BeginTable("##Timings", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoPadOuterX)) {
+          ImGui::TableSetupColumn("##Label", ImGuiTableColumnFlags_WidthStretch, 0.40f);
+          ImGui::TableSetupColumn("##Average", ImGuiTableColumnFlags_WidthStretch, 0.17f);
+          ImGui::TableSetupColumn("##Max", ImGuiTableColumnFlags_WidthStretch, 0.17f);
+          ImGui::TableSetupColumn("##Share", ImGuiTableColumnFlags_WidthStretch, 0.26f);
+          ImGui::TableNextRow();
+          ImGui::TableSetColumnIndex(1);
+          ImGui::TextDisabled("Avg ms");
+          ImGui::TableSetColumnIndex(2);
+          ImGui::TextDisabled("Max ms");
+          ImGui::TableSetColumnIndex(3);
+          ImGui::TextDisabled("Frame Share");
+          for (const auto& row : rows) {
+            const auto& timer = timers[row.id];
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            const float indent = (row.is_part ? ImGui::GetFontSize() : 0.f);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + indent);
+            ImGui::TextUnformatted(row.label);
+            ImGui::TableSetColumnIndex(1);
+            if (timer.count == 0u) {
+              ImGui::TextDisabled("%s", is_dlaa_off ? "Off" : "N/A");
+              continue;
+            }
+            const double average_ms = timer.GetAverage();
+            ImGui::Text("%.3f", average_ms);
+            ImGui::TableSetColumnIndex(2);
+            if (row.id == ffxi_performance::TIMER_COPIES_AND_WAITING) {
+              ImGui::TextDisabled("-");
+            } else {
+              ImGui::Text("%.3f", timer.max_ms);
+            }
+            ImGui::TableSetColumnIndex(3);
+            const auto share = static_cast<float>(average_ms / frame_ms);
+            ImGui::ProgressBar(std::min(share, 1.f), ImVec2(-FLT_MIN, ImGui::GetTextLineHeight()),
+                               std::format("{:.1f}%", share * 100.f).c_str());
+          }
+          ImGui::EndTable();
+        }
+        ImGui::EndChild();
+        ImGui::Dummy(ImVec2(0.f, 2.f));
+      }
+      ImGui::PopStyleColor(2);
+    }
   }
 
   std::vector<std::string> sections;

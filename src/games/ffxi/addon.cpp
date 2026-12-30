@@ -46,6 +46,7 @@
 #include "../../utils/settings.hpp"
 #include "../../utils/state.hpp"
 #include "../../utils/swapchain.hpp"
+#include "./performance.hpp"
 #include "./scene_split.hpp"
 #include "./settings_ui.hpp"
 #include "./shared.h"
@@ -344,6 +345,7 @@ ffxi_helper::HelperMode GetHelperMode() {
 
 // Must be the callback of every shader that reads custom_scene_text_mode, so no draw sees a stale value.
 bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
+  ffxi_performance::DrawCallbackTimer timer(ffxi_performance::DRAW_CALLBACK_SCENE_TEXT);
   shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_NONE;
 
   // World draws can share these pixel shaders but use a different vertex shader.
@@ -359,7 +361,9 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   if (use_text_split) {
     const auto target = renodx::utils::resource::GetResourceFromView(
         cmd_list->get_device(), renodx::utils::state::GetRenderTarget(cmd_list, 0u));
+    timer.Pause();
     ffxi_split::TrySplit(cmd_list, ffxi_split::SplitPoint::SCENE_TEXT, target, ffxi_helper::HelperMode::DLAA);
+    timer.Resume();
   }
 
   const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
@@ -610,6 +614,7 @@ bool DrawDisplayCopy(reshade::api::command_list* cmd_list, const InterfaceListSt
 }
 
 bool OnInterfaceLayer(reshade::api::command_list* cmd_list) {
+  ffxi_performance::DrawCallbackTimer timer(ffxi_performance::DRAW_CALLBACK_INTERFACE);
   auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
   if (list != nullptr && !list->is_redirected && !list->has_copy_failed && list->target.handle != 0u
       && list->target.handle == display_buffer_handle.load(std::memory_order_relaxed)) {
@@ -675,6 +680,7 @@ bool OnInterfaceLayer(reshade::api::command_list* cmd_list) {
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntryCallback(0x8C5BA69F, [](reshade::api::command_list* cmd_list) {
+      ffxi_performance::DrawCallbackTimer timer(ffxi_performance::DRAW_CALLBACK_SCENE);
       shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_NONE;
 
       const uint64_t packed_size = swapchain_size.load(std::memory_order_relaxed);
@@ -771,8 +777,10 @@ renodx::mods::shader::CustomShaders custom_shaders = {
           display_buffer_handle.store(target.handle, std::memory_order_relaxed);
           if (source.handle != 0u && dlaa_setting->GetValue() != 0.f) {
             // An unknown source may no longer exist, so only a known one is passed on.
+            timer.Pause();
             ffxi_split::TrySplit(cmd_list, ffxi_split::SplitPoint::SCENE_BLIT,
                                  (is_source_upgraded ? source : reshade::api::resource{0u}), GetHelperMode());
+            timer.Resume();
           }
         } else if (!is_source_upgraded) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
@@ -846,7 +854,7 @@ auto* tone_map_ui_nits_setting = new renodx::utils::settings::Setting{
     .default_value = 203.f,
     .label = "UI Brightness",
     .section = "Tone Mapping",
-    .tooltip = "Sets the brightness of UI, HUD, and Ashita overlays in nits",
+    .tooltip = "Sets the brightness of UI, HUD, and overlays in nits",
     .min = 48.f,
     .max = 500.f,
     .is_enabled = []() { return output_mode_setting->GetValue() != 0.f; },
@@ -1781,7 +1789,7 @@ bool initialized = false;
 }  // namespace
 
 extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX for Final Fantasy XI";
-extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Final Fantasy XI (dgVoodoo2 D3D12 + Ashita 4)";
+extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Final Fantasy XI (dgVoodoo2 D3D12)";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   switch (fdw_reason) {

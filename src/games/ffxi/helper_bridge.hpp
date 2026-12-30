@@ -77,6 +77,10 @@ struct Session {
   // Not used by the watchdog.
   UniqueHandle watchdog;
   UniqueHandle pipe;
+  // Written by the helper.
+  const ffxi_helper::FrameTiming* timing = nullptr;
+  // The last frame whose times were read, or that is too old to use. The low half of its frame value.
+  uint32_t last_timed_frame_value = 0u;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> depth_copy_root_signature;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> depth_copy_pipeline;
   // A depth SRV and a shared depth UAV for each input slot.
@@ -95,6 +99,9 @@ struct Session {
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
   ~Session() {
+    if (timing != nullptr) {
+      UnmapViewOfFile(timing);
+    }
     if (addon_module != nullptr) {
       FreeLibrary(addon_module);
     }
@@ -342,6 +349,12 @@ static bool PrepareFrame(ID3D12Device* device,
              == 0) {
     return fail_win32("Job creation");
   }
+  const UniqueHandle timing_mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u,
+                                                       sizeof(ffxi_helper::FrameTiming), nullptr));
+  if (!timing_mapping.IsValid()) return fail_win32("Timing memory creation");
+  session->timing = static_cast<const ffxi_helper::FrameTiming*>(
+      MapViewOfFile(timing_mapping.Get(), FILE_MAP_READ, 0u, 0u, sizeof(ffxi_helper::FrameTiming)));
+  if (session->timing == nullptr) return fail_win32("Timing memory mapping");
   UniqueHandle pipe_read;
   if (CreatePipe(pipe_read.GetAddressOf(), session->pipe.GetAddressOf(), nullptr, PIPE_SIZE) == 0
       || SetHandleInformation(pipe_read.Get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0) {
@@ -418,6 +431,13 @@ static bool PrepareFrame(ID3D12Device* device,
     result = share_with_helper(session->output_fence.Get(), &init.output_fence);
   }
   if (FAILED(result)) return fail("Sharing objects with the helper", result);
+  HANDLE helper_timing_mapping = nullptr;
+  if (DuplicateHandle(GetCurrentProcess(), timing_mapping.Get(), session->process.Get(), &helper_timing_mapping, 0u,
+                      FALSE, DUPLICATE_SAME_ACCESS)
+      == 0) {
+    return fail_win32("Sharing the timing memory");
+  }
+  init.timing_mapping = reinterpret_cast<uintptr_t>(helper_timing_mapping);
 
   // The pipe has room for the message, so this does not wait for the helper.
   DWORD written_size = 0u;
