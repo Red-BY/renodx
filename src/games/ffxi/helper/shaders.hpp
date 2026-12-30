@@ -95,7 +95,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-// The Scene Buffer holds sRGB-encoded values without an upper limit. DLSS needs linear ones.
+// The Scene Buffer holds sRGB-encoded values without an upper limit. The upscaler needs linear ones.
 constexpr char SRGB_DECODE_CS[] = R"(
 Texture2D<float4> input_texture : register(t0);
 RWTexture2D<float4> linear_texture : register(u0);
@@ -109,7 +109,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-// Encodes the DLSS output and takes the alpha from the original scene.
+// Encodes the upscaler's output and takes the alpha from the original scene.
 constexpr char SRGB_ENCODE_CS[] = R"(
 Texture2D<float4> linear_texture : register(t0);
 Texture2D<float4> input_texture : register(t1);

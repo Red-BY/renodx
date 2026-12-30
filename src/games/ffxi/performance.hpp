@@ -20,14 +20,14 @@ constexpr std::chrono::milliseconds DISPLAY_INTERVAL(500);
 
 enum TimerId : uint32_t {
   TIMER_FRAME,
-  TIMER_DLAA,
-  TIMER_DLSS,
+  TIMER_ANTI_ALIASING,
+  TIMER_UPSCALER,
   TIMER_MOTION_VECTORS,
   TIMER_COLOR_CONVERSION,
-  // The rest of TIMER_DLAA. Set only in complete windows, without a maximum.
+  // The rest of TIMER_ANTI_ALIASING. Set only in complete windows, without a maximum.
   TIMER_COPIES_AND_WAITING,
   TIMER_OBJECT_MOTION,
-  TIMER_DLAA_FRAME,
+  TIMER_ANTI_ALIASING_FRAME,
   TIMER_SCENE_DRAWS,
   TIMER_SCENE_TEXT,
   TIMER_INTERFACE_DRAWS,

@@ -39,17 +39,18 @@
 
 // Splits dgVoodoo2's D3D12 command list at the final scene blit: submits what is recorded so far, reopens the same
 // list on an addon-owned allocator and restores its state. The Scene Buffer can make a round trip through the 64-bit
-// helper between the two halves, together with the frame's camera and depth. For DLAA, the viewport of Scene Buffer
-// draws also moves by a sub-pixel jitter. In DLAA mode the split moves to just before the first scene text draw, so that
-// the text is drawn on top of the result. Scene draws whose shape can change also write motion vectors to a second
-// render target.
+// helper between the two halves, together with the frame's camera and depth. For anti-aliasing, the viewport of Scene
+// Buffer draws also moves by a sub-pixel jitter. In anti-aliasing mode the split moves to just before the first scene
+// text draw, so that the text is drawn on top of the result. Scene draws whose shape can change also write motion
+// vectors to a second render target.
 namespace ffxi_split {
 
 constexpr uint32_t ALLOCATOR_RING_SIZE = ffxi_helper_bridge::INPUT_SLOT_COUNT;
 constexpr DWORD ALLOCATOR_WAIT_TIMEOUT_MS = 100u;
 constexpr uint32_t TIMING_LOG_INTERVAL_SPLITS = 120u;
-// DLAA counts as active for this many presents after its last frame, so that single skipped frames do not show.
-constexpr uint32_t DLAA_ACTIVE_PRESENTS = 30u;
+// Anti-aliasing counts as active for this many presents after its last frame, so that single skipped frames do not
+// show.
+constexpr uint32_t ANTI_ALIASING_ACTIVE_PRESENTS = 30u;
 // dgVoodoo2 vertex shaders of 3D scene draws.
 constexpr uint32_t SCENE_VS_HASH_A = 0x89A3DD61u;
 constexpr uint32_t SCENE_VS_HASH_B = 0x4CE3AA3Bu;
@@ -67,6 +68,8 @@ constexpr uint32_t PROJECTION_FIRST_ROW = 35u;
 constexpr uint32_t ROW_SIZE = 16u;
 constexpr uint32_t MAX_VIEWPORTS = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
 constexpr uint32_t JITTER_PHASE_COUNT = 16u;
+// AMD recommends this many for FSR at native resolution.
+constexpr uint32_t FSR_JITTER_PHASE_COUNT = 8u;
 constexpr size_t MAX_LOGGED_LATE_DRAWS = 64u;
 
 // Halton(2, 3) offsets in pixels, between -0.5 and 0.5.
@@ -105,7 +108,7 @@ enum SkipReason : uint32_t {
   // These skip nothing. They warn that the depth buffer may not hold the whole scene.
   WARNING_DEPTH_BUFFER_REUSED = 1u << 11u,
   WARNING_DEPTH_BUFFER_CLEARED_AGAIN = 1u << 12u,
-  WARNING_DLAA_UNAVAILABLE = 1u << 13u,
+  WARNING_ANTI_ALIASING_UNAVAILABLE = 1u << 13u,
   // Skips only the split before scene text. The blit split still runs.
   SKIP_REASON_SCENE_TEXT_SPLIT = 1u << 14u,
 };
@@ -177,7 +180,7 @@ struct AllocatorSlot {
   bool in_use_by_list = false;
   uint64_t retire_fence_value = 0u;
   bool has_timestamps = false;
-  // The page measurement that the timestamps belong to, or 0 when the frame did not go through DLAA.
+  // The page measurement that the timestamps belong to, or 0 when the frame did not go through anti-aliasing.
   uint32_t measurement_id = 0u;
 };
 
@@ -254,12 +257,14 @@ struct SplitState {
       depth_buffer_usages;
   std::atomic<bool> is_tracking_depth = false;
   ffxi_helper::HelperMode helper_mode = ffxi_helper::HelperMode::COPY;
+  // Changed only on a present, which also stops the helper of the last method.
+  ffxi_helper::AntiAliasingMethod anti_aliasing_method = ffxi_helper::AntiAliasingMethod::OFF;
   // Set on every present, so that all splits of a frame use the same one.
   ffxi_helper::DlssPreset dlss_preset = ffxi_helper::DlssPreset::K;
   bool has_submitted_since_present = false;
   bool has_submitted_before_present = false;
 
-  // How far the scene moves in pixels until the next split. Zero unless the last frame went through DLAA.
+  // How far the scene moves in pixels until the next split. Zero unless the last frame went through anti-aliasing.
   std::array<float, 2u> jitter = {};
   uint32_t next_jitter_phase = 0u;
   // Whether the last helper frame allows jitter in the next game frame.
@@ -275,24 +280,26 @@ struct SplitState {
   std::atomic<ObjectMotionStatus> object_motion_status = ObjectMotionStatus::OFF;
   // True while ObjectMotion exists. Its vertex counts must follow the game's index buffers also when the status is OFF.
   std::atomic<bool> has_vertex_counts = false;
-  // Stops counting at DLAA_ACTIVE_PRESENTS.
-  uint32_t presents_since_dlaa = DLAA_ACTIVE_PRESENTS;
+  // Stops counting at ANTI_ALIASING_ACTIVE_PRESENTS.
+  uint32_t presents_since_anti_aliasing = ANTI_ALIASING_ACTIVE_PRESENTS;
 };
 
 static SplitState split_state;
 
-enum class DlaaStatus : uint8_t {
+enum class AntiAliasingStatus : uint8_t {
   OFF,
   RESTART_REQUIRED,
   HELPER_FAILED,
   STARTING,
-  UNAVAILABLE,
+  DLAA_UNAVAILABLE,
+  FSR_3_UNAVAILABLE,
+  FSR_4_UNAVAILABLE,
   WAITING,
   ACTIVE,
 };
 
 // Updated on every present. Atomic so that the overlay can read it without the mutex.
-static std::atomic<DlaaStatus> dlaa_status = DlaaStatus::OFF;
+static std::atomic<AntiAliasingStatus> anti_aliasing_status = AntiAliasingStatus::OFF;
 
 // The functions below that take SplitState expect its mutex to be held.
 
@@ -909,8 +916,8 @@ static void CaptureCamera(reshade::api::command_list* cmd_list) {
   split_state.frame_inputs.projection = projection;
 }
 
-// After a text split, warns about draws into the Scene Buffer that are not scene text, because they miss DLAA. Logs the
-// first draw of each shader pair.
+// After a text split, warns about draws into the Scene Buffer that are not scene text, because they miss
+// anti-aliasing. Logs the first draw of each shader pair.
 static void CheckLateSceneDraw(reshade::api::command_list* cmd_list, uint32_t vertex_or_index_count, bool is_indexed) {
   if (split_state.text_split_status.load(std::memory_order_relaxed) != TextSplitStatus::DONE) return;
   const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
@@ -934,7 +941,8 @@ static void CheckLateSceneDraw(reshade::api::command_list* cmd_list, uint32_t ve
   }
   logged_draws.push_back(shader_pair);
   renodx::utils::log::w(std::format(
-      "ffxi_split: A draw after the scene text misses DLAA. Vertex shader {:#010x}, pixel shader {:#010x}, {} {}.",
+      "ffxi_split: A draw after the scene text misses anti-aliasing. Vertex shader {:#010x}, pixel shader {:#010x}, "
+      "{} {}.",
       vertex_shader_hash, pixel_shader_hash, vertex_or_index_count, (is_indexed ? "indices" : "vertices")));
 }
 
@@ -1430,33 +1438,38 @@ static bool OnDrawIndexed(reshade::api::command_list* cmd_list,
   return false;
 }
 
-// Call on every present. Stops the helper when the round trip is off, and releases its objects once the GPU is done.
-static void UpdateHelperRoundTrip(bool is_enabled,
+// Call on every present. Stops the helper when anti-aliasing is off or its method changed, and releases its objects
+// once the GPU is done.
+static void UpdateHelperRoundTrip(ffxi_helper::AntiAliasingMethod method,
                                   bool use_object_motion,
-                                  bool use_dlaa,
+                                  bool use_anti_aliasing,
                                   ffxi_helper::DlssPreset dlss_preset) {
   const std::unique_lock lock(split_state.mutex);
+  const bool is_enabled = method != ffxi_helper::AntiAliasingMethod::OFF;
+  // The next frames start a new helper for a new method.
+  const bool must_stop = !is_enabled || method != split_state.anti_aliasing_method;
+  split_state.anti_aliasing_method = method;
   split_state.dlss_preset = dlss_preset;
-  if (!is_enabled) {
+  if (must_stop) {
     split_state.scene_buffer_handle.store(0u, std::memory_order_relaxed);
     split_state.logged_skip_reasons &=
         ~(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER | SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE
           | SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER | SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE
-          | WARNING_DEPTH_BUFFER_REUSED | WARNING_DEPTH_BUFFER_CLEARED_AGAIN | WARNING_DLAA_UNAVAILABLE
+          | WARNING_DEPTH_BUFFER_REUSED | WARNING_DEPTH_BUFFER_CLEARED_AGAIN | WARNING_ANTI_ALIASING_UNAVAILABLE
           | SKIP_REASON_SCENE_TEXT_SPLIT);
     split_state.logged_late_draws.clear();
     ffxi_helper_bridge::Stop(ffxi_helper_bridge::SessionStatus::STOPPED);
   }
   ResetFrameInputs(&split_state);
   split_state.text_split_status.store(TextSplitStatus::WAITING, std::memory_order_relaxed);
-  if (!is_enabled || !split_state.has_submitted_since_present) {
+  if (must_stop || !split_state.has_submitted_since_present) {
     split_state.jitter = {};
   }
   bool has_jittered_viewports = false;
   for (auto& [cmd_list, list] : split_state.lists) {
     has_jittered_viewports |= list.has_jittered_viewports;
     // Render target changes are no longer tracked without a Scene Buffer.
-    list.is_scene_buffer_bound &= is_enabled;
+    list.is_scene_buffer_bound &= !must_stop;
   }
   split_state.may_have_jittered_viewports.store(has_jittered_viewports, std::memory_order_relaxed);
 
@@ -1590,14 +1603,14 @@ static void UpdateHelperRoundTrip(bool is_enabled,
         const uint32_t sequence = timing.sequence.load(std::memory_order_acquire);
         const uint32_t frame_value = timing.frame_value.load(std::memory_order_relaxed);
         const uint32_t motion_vectors_ns = timing.motion_vectors_ns.load(std::memory_order_relaxed);
-        const uint32_t dlss_ns = timing.dlss_ns.load(std::memory_order_relaxed);
+        const uint32_t upscaler_ns = timing.upscaler_ns.load(std::memory_order_relaxed);
         const uint32_t color_conversion_ns = timing.color_conversion_ns.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (sequence % 2u == 0u && sequence == timing.sequence.load(std::memory_order_relaxed)
             && frame_value > session->last_timed_frame_value) {
           session->last_timed_frame_value = frame_value;
           performance.Add(ffxi_performance::TIMER_MOTION_VECTORS, motion_vectors_ns * 1e-6);
-          performance.Add(ffxi_performance::TIMER_DLSS, dlss_ns * 1e-6);
+          performance.Add(ffxi_performance::TIMER_UPSCALER, upscaler_ns * 1e-6);
           performance.Add(ffxi_performance::TIMER_COLOR_CONVERSION, color_conversion_ns * 1e-6);
         }
       }
@@ -1605,9 +1618,10 @@ static void UpdateHelperRoundTrip(bool is_enabled,
         performance.shown = std::exchange(performance.window, {});
         const auto& shown = performance.shown;
         // The three parts always have the same count.
-        if (shown[ffxi_performance::TIMER_DLAA].count != 0u && shown[ffxi_performance::TIMER_DLSS].count != 0u) {
-          const double rest_ms = shown[ffxi_performance::TIMER_DLAA].GetAverage()
-                                 - shown[ffxi_performance::TIMER_DLSS].GetAverage()
+        if (shown[ffxi_performance::TIMER_ANTI_ALIASING].count != 0u
+            && shown[ffxi_performance::TIMER_UPSCALER].count != 0u) {
+          const double rest_ms = shown[ffxi_performance::TIMER_ANTI_ALIASING].GetAverage()
+                                 - shown[ffxi_performance::TIMER_UPSCALER].GetAverage()
                                  - shown[ffxi_performance::TIMER_MOTION_VECTORS].GetAverage()
                                  - shown[ffxi_performance::TIMER_COLOR_CONVERSION].GetAverage();
           performance.shown[ffxi_performance::TIMER_COPIES_AND_WAITING] = {.count = 1u, .total_ms = std::max(rest_ms, 0.)};
@@ -1621,30 +1635,38 @@ static void UpdateHelperRoundTrip(bool is_enabled,
   const bool is_session_ready = session != nullptr && !session->stopping
                                 && ffxi_helper_bridge::bridge_state.status == ffxi_helper_bridge::SessionStatus::READY;
 
-  // A submitted frame also set can_jitter_next_frame, which is true only when the frame went through DLAA.
-  const bool is_dlaa_frame = split_state.has_submitted_since_present && split_state.can_jitter_next_frame;
-  split_state.presents_since_dlaa =
-      (is_dlaa_frame ? 0u : std::min(split_state.presents_since_dlaa + 1u, DLAA_ACTIVE_PRESENTS));
+  // A submitted frame also set can_jitter_next_frame, which is true only when the frame went through anti-aliasing.
+  const bool is_anti_aliased_frame = split_state.has_submitted_since_present && split_state.can_jitter_next_frame;
+  split_state.presents_since_anti_aliasing =
+      (is_anti_aliased_frame
+           ? 0u
+           : std::min(split_state.presents_since_anti_aliasing + 1u, ANTI_ALIASING_ACTIVE_PRESENTS));
   const auto helper_status = ffxi_helper_bridge::bridge_state.status;
-  auto new_dlaa_status = DlaaStatus::WAITING;
-  if (!is_enabled || !use_dlaa) {
-    new_dlaa_status = DlaaStatus::OFF;
+  auto new_anti_aliasing_status = AntiAliasingStatus::WAITING;
+  if (!is_enabled || !use_anti_aliasing) {
+    new_anti_aliasing_status = AntiAliasingStatus::OFF;
   } else if (split_state.disabled || !renodx::utils::state::use_snapshot) {
-    new_dlaa_status = DlaaStatus::RESTART_REQUIRED;
+    new_anti_aliasing_status = AntiAliasingStatus::RESTART_REQUIRED;
   } else if (helper_status == ffxi_helper_bridge::SessionStatus::FAILED) {
-    new_dlaa_status = DlaaStatus::HELPER_FAILED;
+    new_anti_aliasing_status = AntiAliasingStatus::HELPER_FAILED;
   } else if (helper_status == ffxi_helper_bridge::SessionStatus::STARTING) {
-    new_dlaa_status = DlaaStatus::STARTING;
-  } else if (is_session_ready && !session->has_dlaa) {
-    new_dlaa_status = DlaaStatus::UNAVAILABLE;
-  } else if (is_session_ready && split_state.presents_since_dlaa < DLAA_ACTIVE_PRESENTS) {
-    new_dlaa_status = DlaaStatus::ACTIVE;
+    new_anti_aliasing_status = AntiAliasingStatus::STARTING;
+  } else if (is_session_ready && !session->has_anti_aliasing) {
+    new_anti_aliasing_status = AntiAliasingStatus::DLAA_UNAVAILABLE;
+    if (method == ffxi_helper::AntiAliasingMethod::FSR_3) {
+      new_anti_aliasing_status = AntiAliasingStatus::FSR_3_UNAVAILABLE;
+    } else if (method == ffxi_helper::AntiAliasingMethod::FSR_4) {
+      new_anti_aliasing_status = AntiAliasingStatus::FSR_4_UNAVAILABLE;
+    }
+  } else if (is_session_ready && split_state.presents_since_anti_aliasing < ANTI_ALIASING_ACTIVE_PRESENTS) {
+    new_anti_aliasing_status = AntiAliasingStatus::ACTIVE;
   }
-  dlaa_status.store(new_dlaa_status, std::memory_order_relaxed);
+  anti_aliasing_status.store(new_anti_aliasing_status, std::memory_order_relaxed);
 
   const bool is_motion_mode =
       split_state.helper_mode == ffxi_helper::HelperMode::DEBUG_MOTION
-      || (split_state.helper_mode == ffxi_helper::HelperMode::DLAA && is_session_ready && session->has_dlaa);
+      || (split_state.helper_mode == ffxi_helper::HelperMode::ANTI_ALIASING && is_session_ready
+          && session->has_anti_aliasing);
   bool can_record_motion = is_enabled && use_object_motion && !split_state.disabled
                            && split_state.has_submitted_since_present && is_session_ready && is_motion_mode;
   if (can_record_motion && motion == nullptr) {
@@ -1754,9 +1776,9 @@ static void UpdateHelperRoundTrip(bool is_enabled,
   }
 }
 
-// Call before the final blit draw, and in DLAA mode before each scene text draw. Only the first text draw of a frame can
-// split. Returns true when the list was split and its state restored. scene_buffer is the bound render target at scene
-// text. At the blit it is the blit's source, or null when that is unknown.
+// Call before the final blit draw, and in anti-aliasing mode before each scene text draw. Only the first text draw of a
+// frame can split. Returns true when the list was split and its state restored. scene_buffer is the bound render target
+// at scene text. At the blit it is the blit's source, or null when that is unknown.
 static bool TrySplit(reshade::api::command_list* cmd_list,
                      SplitPoint point,
                      reshade::api::resource scene_buffer,
@@ -1784,12 +1806,15 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   const auto start_next_jitter = [] {
     if (!split_state.can_jitter_next_frame) return;
     split_state.jitter = JITTER_PATTERN[split_state.next_jitter_phase];
-    split_state.next_jitter_phase = (split_state.next_jitter_phase + 1u) % JITTER_PHASE_COUNT;
+    const uint32_t phase_count = (split_state.anti_aliasing_method == ffxi_helper::AntiAliasingMethod::DLAA
+                                      ? JITTER_PHASE_COUNT
+                                      : FSR_JITTER_PHASE_COUNT);
+    split_state.next_jitter_phase = (split_state.next_jitter_phase + 1u) % phase_count;
   };
   if (!is_text_split && text_split_status == TextSplitStatus::DONE && is_tracked_scene_buffer) {
     // The scene already went through the helper. Only the next frame has to be prepared.
     ResetFrameInputs(&split_state);
-    if (mode == ffxi_helper::HelperMode::DLAA) {
+    if (mode == ffxi_helper::HelperMode::ANTI_ALIASING) {
       start_next_jitter();
     }
     return false;
@@ -1797,7 +1822,7 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
 
   const auto skip_frame = [is_text_split](SkipReason reason, const char* message) {
     if (is_text_split) {
-      LogOnce(&split_state, SKIP_REASON_SCENE_TEXT_SPLIT, "Scene text goes through DLAA: ", message);
+      LogOnce(&split_state, SKIP_REASON_SCENE_TEXT_SPLIT, "Scene text goes through anti-aliasing: ", message);
       return false;
     }
     ++split_state.timing.skips;
@@ -1809,7 +1834,7 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
     const auto& bridge = ffxi_helper_bridge::bridge_state;
     // The blit split starts the helper and reports why it is not ready.
     if (bridge.status != ffxi_helper_bridge::SessionStatus::READY || bridge.session == nullptr
-        || !bridge.session->has_dlaa) {
+        || !bridge.session->has_anti_aliasing) {
       return false;
     }
     if (split_state.scene_buffer_usage != reshade::api::resource_usage::render_target) {
@@ -1834,7 +1859,8 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   const auto snapshot = renodx::utils::state::GetSnapshot(cmd_list);
   // Another addon can turn on the shared snapshots, but this addon's own events are added only at launch.
   if (!renodx::utils::state::use_snapshot || !snapshot.has_value()) {
-    return skip_frame(SKIP_REASON_NO_SNAPSHOT, "state tracking is off. Restart the game with DLAA on.");
+    return skip_frame(SKIP_REASON_NO_SNAPSHOT,
+                      "state tracking is off. Restart the game with Anti-Aliasing Method set.");
   }
 
   const auto get_root_layout = [cmd_list](renodx::utils::state::PipelineBindPoint bind_point,
@@ -1928,7 +1954,7 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
         split_state.timing.gpu_gap_total_ms += gap_ms;
         split_state.timing.gpu_gap_max_ms = std::max(split_state.timing.gpu_gap_max_ms, gap_ms);
         if (slot.measurement_id == split_state.performance.measurement_id) {
-          split_state.performance.Add(ffxi_performance::TIMER_DLAA, gap_ms);
+          split_state.performance.Add(ffxi_performance::TIMER_ANTI_ALIASING, gap_ms);
         }
       }
       const D3D12_RANGE written_range = {};
@@ -1964,8 +1990,9 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       // ReShade usages that include shader_resource_pixel, and render_target, have the same values as the D3D12
       // states.
       scene_buffer_state = static_cast<D3D12_RESOURCE_STATES>(split_state.scene_buffer_usage);
-      use_helper = ffxi_helper_bridge::PrepareFrame(native_device, static_cast<uint32_t>(desc.Width), desc.Height,
-                                                    split_state.dlss_preset);
+      use_helper = split_state.anti_aliasing_method != ffxi_helper::AntiAliasingMethod::OFF
+                   && ffxi_helper_bridge::PrepareFrame(native_device, static_cast<uint32_t>(desc.Width), desc.Height,
+                                                       split_state.anti_aliasing_method, split_state.dlss_preset);
     }
   }
   if (is_text_split && !use_helper) return false;
@@ -1985,9 +2012,11 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
     if (!split_state.has_submitted_before_present || split_state.helper_mode != mode) {
       frame.flags |= ffxi_helper::FRAME_FLAG_RESET_HISTORY;
     }
-    if (mode == ffxi_helper::HelperMode::DLAA && !ffxi_helper_bridge::bridge_state.session->has_dlaa) {
-      LogOnce(&split_state, WARNING_DLAA_UNAVAILABLE, "",
-              "DLAA is unavailable, so the scene is unchanged. renodx-ffxi-helper.log has the reason.");
+    if (mode == ffxi_helper::HelperMode::ANTI_ALIASING
+        && !ffxi_helper_bridge::bridge_state.session->has_anti_aliasing) {
+      LogOnce(&split_state, WARNING_ANTI_ALIASING_UNAVAILABLE, "",
+              "The selected anti-aliasing is unavailable, so the scene is unchanged. "
+              "renodx-ffxi-helper.log has the reason.");
     }
     const auto& inputs = split_state.frame_inputs;
     if (inputs.has_camera) {
@@ -2105,8 +2134,9 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
     ffxi_helper_bridge::RecordOutput(native_list, native_scene_buffer, scene_buffer_state, is_frame_submitted);
     constexpr uint32_t REQUIRED_FLAGS = ffxi_helper::FRAME_FLAG_HAS_CAMERA | ffxi_helper::FRAME_FLAG_HAS_DEPTH;
     split_state.can_jitter_next_frame =
-        is_frame_submitted && mode == ffxi_helper::HelperMode::DLAA
-        && ffxi_helper_bridge::bridge_state.session->has_dlaa && (frame.flags & REQUIRED_FLAGS) == REQUIRED_FLAGS;
+        is_frame_submitted && mode == ffxi_helper::HelperMode::ANTI_ALIASING
+        && ffxi_helper_bridge::bridge_state.session->has_anti_aliasing
+        && (frame.flags & REQUIRED_FLAGS) == REQUIRED_FLAGS;
     if (split_state.can_jitter_next_frame) {
       split_state.scene_width = ffxi_helper_bridge::bridge_state.session->width;
       split_state.scene_height = ffxi_helper_bridge::bridge_state.session->height;
@@ -2116,13 +2146,13 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       start_next_jitter();
     }
   }
-  const bool is_dlaa_frame = use_helper && split_state.can_jitter_next_frame;
+  const bool is_anti_aliased_frame = use_helper && split_state.can_jitter_next_frame;
   if (resources.timestamp_heap != nullptr) {
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp + 1u);
     native_list->ResolveQueryData(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp, 2u,
                                   resources.timestamp_readback.Get(), timestamp_offset);
     slot.has_timestamps = true;
-    slot.measurement_id = (is_dlaa_frame ? split_state.performance.measurement_id : 0u);
+    slot.measurement_id = (is_anti_aliased_frame ? split_state.performance.measurement_id : 0u);
   }
 
   // The restored viewports are the game's own.
@@ -2149,8 +2179,8 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   ++timing.splits;
   timing.cpu_total_ms += cpu_ms;
   timing.cpu_max_ms = std::max(timing.cpu_max_ms, cpu_ms);
-  if (is_dlaa_frame) {
-    split_state.performance.Add(ffxi_performance::TIMER_DLAA_FRAME, cpu_ms);
+  if (is_anti_aliased_frame) {
+    split_state.performance.Add(ffxi_performance::TIMER_ANTI_ALIASING_FRAME, cpu_ms);
   }
   if (timing.splits >= TIMING_LOG_INTERVAL_SPLITS) {
     renodx::utils::log::i(std::format(
@@ -2193,7 +2223,7 @@ static void Use(DWORD fdw_reason) {
       reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
       reshade::register_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
       reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
-      // On only when DLAA was on at launch.
+      // On only when anti-aliasing was on at launch.
       if (renodx::utils::state::use_snapshot) {
         reshade::register_event<reshade::addon_event::init_resource>(OnInitResource);
         reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);

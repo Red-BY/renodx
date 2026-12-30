@@ -32,7 +32,8 @@
 // Game-local overlay in the Falcom Engine+ style. Settings, presets and saving stay in renodx::utils::settings.
 namespace ffxi_ui {
 
-// A section that does not match a category name is shown in the first category.
+// The Graphics sections are assigned in is_active_row. Any other section that does not match a category name is shown
+// in the first category.
 constexpr const char* CATEGORIES[] = {
     "HDR",
     "Graphics",
@@ -42,6 +43,7 @@ constexpr const char* CATEGORIES[] = {
     "Debug",
 #endif
 };
+constexpr size_t GRAPHICS_CATEGORY = 1u;
 // These show status instead of settings.
 constexpr size_t INFO_CATEGORY = 2u;
 constexpr size_t PERFORMANCE_CATEGORY = 3u;
@@ -65,15 +67,15 @@ struct TimingRow {
 };
 
 constexpr TimingRow GPU_TIMING_ROWS[] = {
-    {.id = ffxi_performance::TIMER_DLAA, .label = "DLAA"},
-    {.id = ffxi_performance::TIMER_DLSS, .label = "DLSS", .is_part = true},
+    {.id = ffxi_performance::TIMER_ANTI_ALIASING, .label = "Anti-Aliasing"},
+    {.id = ffxi_performance::TIMER_UPSCALER, .label = "DLAA or FSR", .is_part = true},
     {.id = ffxi_performance::TIMER_MOTION_VECTORS, .label = "Motion Vectors", .is_part = true},
     {.id = ffxi_performance::TIMER_COLOR_CONVERSION, .label = "Color Conversion", .is_part = true},
     {.id = ffxi_performance::TIMER_COPIES_AND_WAITING, .label = "Copies and Waiting", .is_part = true},
 };
 constexpr TimingRow CPU_TIMING_ROWS[] = {
     {.id = ffxi_performance::TIMER_OBJECT_MOTION, .label = "Object Motion"},
-    {.id = ffxi_performance::TIMER_DLAA_FRAME, .label = "DLAA Frame"},
+    {.id = ffxi_performance::TIMER_ANTI_ALIASING_FRAME, .label = "Anti-Aliasing Frame"},
     {.id = ffxi_performance::TIMER_SCENE_DRAWS, .label = "Scene Draws"},
     {.id = ffxi_performance::TIMER_SCENE_TEXT, .label = "Scene Text"},
     {.id = ffxi_performance::TIMER_INTERFACE_DRAWS, .label = "Interface Draws"},
@@ -100,6 +102,20 @@ constexpr ImVec4 THEME_HOVER = ImVec4(1.000f, 1.000f, 1.000f, 0.060f);
 constexpr ImVec4 THEME_TRANSPARENT = ImVec4(0.000f, 0.000f, 0.000f, 0.000f);
 constexpr ImVec4 THEME_STATUS_GOOD = ImVec4(0.400f, 0.800f, 0.450f, 1.000f);
 constexpr ImVec4 THEME_STATUS_WARNING = ImVec4(1.000f, 0.700f, 0.250f, 1.000f);
+constexpr ImVec4 THEME_COST_LOW = ImVec4(0.950f, 0.850f, 0.350f, 1.000f);
+constexpr ImVec4 THEME_COST_HIGH = ImVec4(0.950f, 0.350f, 0.350f, 1.000f);
+
+struct SettingCost {
+  const char* key;
+  const char* text;
+  ImVec4 color;
+};
+
+// Shown next to the setting's label. Each one is for the feature when it is on.
+constexpr SettingCost SETTING_COSTS[] = {
+    {.key = "DLAA", .text = "Cost: High", .color = THEME_COST_HIGH},
+    {.key = "AnisotropicFiltering", .text = "Cost: Low", .color = THEME_COST_LOW},
+};
 
 constexpr std::pair<ImGuiCol, ImVec4> THEME_COLORS[] = {
     {ImGuiCol_Text, THEME_TEXT},
@@ -131,6 +147,9 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
     if (setting->is_visible != nullptr && !setting->is_visible()) return false;
 
     size_t setting_category = 0u;
+    if (setting->section == "Anti-Aliasing" || setting->section == "General") {
+      setting_category = GRAPHICS_CATEGORY;
+    }
     for (size_t i = 0u; i < std::size(CATEGORIES); ++i) {
       if (setting->section == CATEGORIES[i]) {
         setting_category = i;
@@ -347,9 +366,9 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::TextColored(THEME_ACCENT, "Status");
     ImGui::Spacing();
-    if (ImGui::BeginTable("##StatusRows", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoPadOuterX)) {
-      ImGui::TableSetupColumn("##Label", ImGuiTableColumnFlags_WidthFixed);
-      ImGui::TableSetupColumn("##Value", ImGuiTableColumnFlags_WidthStretch);
+    if (ImGui::BeginTable("##StatusRows", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoPadOuterX)) {
+      ImGui::TableSetupColumn("##Label", ImGuiTableColumnFlags_WidthStretch, 0.40f);
+      ImGui::TableSetupColumn("##Value", ImGuiTableColumnFlags_WidthStretch, 0.60f);
 
       if (is_memory_limited) {
         draw_status_row("4GB Patch", THEME_STATUS_WARNING, "Missing",
@@ -358,31 +377,39 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         draw_status_row("4GB Patch", THEME_STATUS_GOOD, "On", nullptr);
       }
 
-      switch (ffxi_split::dlaa_status.load(std::memory_order_relaxed)) {
-        case ffxi_split::DlaaStatus::OFF:
-          draw_status_row("DLAA", THEME_TEXT_DIM, "Off", nullptr);
+      switch (ffxi_split::anti_aliasing_status.load(std::memory_order_relaxed)) {
+        case ffxi_split::AntiAliasingStatus::OFF:
+          draw_status_row("Anti-Aliasing", THEME_TEXT_DIM, "Off", nullptr);
           break;
-        case ffxi_split::DlaaStatus::RESTART_REQUIRED:
-          draw_status_row("DLAA", THEME_STATUS_WARNING, "Restart Needed", "Restart the game to use DLAA.");
+        case ffxi_split::AntiAliasingStatus::RESTART_REQUIRED:
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Restart Needed",
+                          "Restart the game to use anti-aliasing.");
           break;
-        case ffxi_split::DlaaStatus::HELPER_FAILED:
-          draw_status_row("DLAA", THEME_STATUS_WARNING, "Helper Stopped",
-                          "Turn DLAA off and on in Graphics. If this returns, check ReShade.log.");
+        case ffxi_split::AntiAliasingStatus::HELPER_FAILED:
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Helper Stopped",
+                          "Set Anti-Aliasing Method to Off and back in Graphics. If this returns, check ReShade.log.");
           break;
-        case ffxi_split::DlaaStatus::STARTING:
-          draw_status_row("DLAA", THEME_TEXT_DIM, "Starting", nullptr);
+        case ffxi_split::AntiAliasingStatus::STARTING:
+          draw_status_row("Anti-Aliasing", THEME_TEXT_DIM, "Starting", nullptr);
           break;
-        case ffxi_split::DlaaStatus::UNAVAILABLE:
-          draw_status_row("DLAA", THEME_STATUS_WARNING, "Unavailable",
-                          "Needs an NVIDIA RTX GPU and nvngx_dlss.dll next to renodx-ffxi-helper.exe. "
-                          "Restart the game after adding the file.");
+        case ffxi_split::AntiAliasingStatus::DLAA_UNAVAILABLE:
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Unavailable",
+                          "DLAA needs an NVIDIA RTX GPU.");
           break;
-        case ffxi_split::DlaaStatus::WAITING:
-          draw_status_row("DLAA", THEME_TEXT_DIM, "Waiting for 3D Scene",
+        case ffxi_split::AntiAliasingStatus::FSR_3_UNAVAILABLE:
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Unavailable",
+                          "FSR 3 needs the Microsoft Visual C++ Redistributable (x64).");
+          break;
+        case ffxi_split::AntiAliasingStatus::FSR_4_UNAVAILABLE:
+          draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Unavailable",
+                          "FSR 4 needs a supported GPU, such as a Radeon RX 6000 or newer.");
+          break;
+        case ffxi_split::AntiAliasingStatus::WAITING:
+          draw_status_row("Anti-Aliasing", THEME_TEXT_DIM, "Waiting for 3D Scene",
                           "If this stays during play, check ReShade.log.");
           break;
-        case ffxi_split::DlaaStatus::ACTIVE:
-          draw_status_row("DLAA", THEME_STATUS_GOOD, "Active", nullptr);
+        case ffxi_split::AntiAliasingStatus::ACTIVE:
+          draw_status_row("Anti-Aliasing", THEME_STATUS_GOOD, "Active", nullptr);
           break;
       }
       ImGui::EndTable();
@@ -403,8 +430,8 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
       ImGui::TextDisabled("Measuring...");
     } else {
       const double frame_ms = frame_timer.GetAverage();
-      const bool is_dlaa_off =
-          (ffxi_split::dlaa_status.load(std::memory_order_relaxed) == ffxi_split::DlaaStatus::OFF);
+      const bool is_anti_aliasing_off = (ffxi_split::anti_aliasing_status.load(std::memory_order_relaxed)
+                                         == ffxi_split::AntiAliasingStatus::OFF);
       ImGui::PushStyleColor(ImGuiCol_ChildBg, THEME_CARD);
       ImGui::PushStyleColor(ImGuiCol_PlotHistogram, THEME_ACCENT_DIM);
       ImGui::BeginChild(
@@ -447,7 +474,7 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
             ImGui::TextUnformatted(row.label);
             ImGui::TableSetColumnIndex(1);
             if (timer.count == 0u) {
-              ImGui::TextDisabled("%s", is_dlaa_off ? "Off" : "N/A");
+              ImGui::TextDisabled("%s", is_anti_aliasing_off ? "Off" : "N/A");
               continue;
             }
             const double average_ms = timer.GetAverage();
@@ -511,6 +538,15 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         ImGui::TableSetColumnIndex(0);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(setting->label.c_str());
+        for (const auto& cost : SETTING_COSTS) {
+          if (setting->key != cost.key) continue;
+          const float cost_end_x = ImGui::GetItemRectSize().x + style.ItemSpacing.x + ImGui::CalcTextSize(cost.text).x;
+          // In a narrow column the cost goes below the label.
+          if (cost_end_x <= ImGui::GetContentRegionAvail().x) {
+            ImGui::SameLine();
+          }
+          ImGui::TextColored(cost.color, "%s", cost.text);
+        }
 
         ImGui::TableSetColumnIndex(1);
         ImGui::PushID(setting->key.c_str());

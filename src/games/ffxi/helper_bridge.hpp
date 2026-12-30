@@ -35,7 +35,8 @@ namespace ffxi_helper_bridge {
 
 using UniqueHandle = Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::HandleTraits::HANDLENullTraits>;
 
-constexpr std::chrono::milliseconds START_TIMEOUT(10000);
+// The first start can compile many shaders.
+constexpr std::chrono::milliseconds START_TIMEOUT(30000);
 constexpr std::chrono::milliseconds FRAME_TIMEOUT(2000);
 constexpr DWORD WATCHDOG_INTERVAL_MS = 250u;
 constexpr DWORD EXIT_TIMEOUT_MS = 1500u;
@@ -91,7 +92,7 @@ struct Session {
   bool is_motion_target_open = false;
   std::chrono::steady_clock::time_point start_time;
   // Set when the helper becomes ready.
-  bool has_dlaa = false;
+  bool has_anti_aliasing = false;
   bool stopping = false;
   std::optional<uint64_t> release_fence_value;
 
@@ -170,7 +171,7 @@ static DWORD WINAPI WatchSession(void* parameter) {
   TerminateProcess(session->process.Get(), 1u);
   if (!failure.empty()) {
     renodx::utils::log::e("ffxi_helper: The helper ", failure,
-                          ". Showing the original scene. Turn DLAA off and on to try again.");
+                          ". Showing the original scene. Set Anti-Aliasing Method to Off and back to try again.");
   }
   // Repeats until the process is gone, because its own signals can lower the fence value until then.
   for (uint32_t i = 0u; i < MAX_TERMINATE_WAITS; ++i) {
@@ -201,10 +202,11 @@ static bool JoinWatchdog(DWORD timeout_ms) {
 }
 
 // Starts the helper when needed, without waiting for it. Returns true when it can take a frame of this size.
-// dlss_preset is the preset that a new helper starts with.
+// method and dlss_preset are what a new helper starts with.
 static bool PrepareFrame(ID3D12Device* device,
                          uint32_t width,
                          uint32_t height,
+                         ffxi_helper::AntiAliasingMethod method,
                          ffxi_helper::DlssPreset dlss_preset) {
   if (bridge_state.status == SessionStatus::FAILED) return false;
 
@@ -228,12 +230,12 @@ static bool PrepareFrame(ID3D12Device* device,
     const auto elapsed = std::chrono::steady_clock::now() - session->start_time;
     const uint64_t completed_value = session->output_fence->GetCompletedValue();
     if (completed_value == ffxi_helper::READY_FENCE_VALUE
-        || completed_value == ffxi_helper::READY_DLAA_FENCE_VALUE) {
+        || completed_value == ffxi_helper::READY_ANTI_ALIASING_FENCE_VALUE) {
       bridge_state.status = SessionStatus::READY;
-      session->has_dlaa = (completed_value == ffxi_helper::READY_DLAA_FENCE_VALUE);
-      renodx::utils::log::i(std::format("ffxi_helper: Ready after {:.0f}ms, {}x{}, DLAA {}.",
+      session->has_anti_aliasing = (completed_value == ffxi_helper::READY_ANTI_ALIASING_FENCE_VALUE);
+      renodx::utils::log::i(std::format("ffxi_helper: Ready after {:.0f}ms, {}x{}, anti-aliasing {}.",
                                         std::chrono::duration<double, std::milli>(elapsed).count(), width, height,
-                                        (session->has_dlaa ? "available" : "unavailable")));
+                                        (session->has_anti_aliasing ? "available" : "unavailable")));
       return true;
     }
     if (elapsed >= START_TIMEOUT) {
@@ -413,6 +415,7 @@ static bool PrepareFrame(ID3D12Device* device,
       .adapter_luid_low = adapter_luid.LowPart,
       .adapter_luid_high = adapter_luid.HighPart,
       .dlss_preset = static_cast<uint32_t>(dlss_preset),
+      .anti_aliasing_method = static_cast<uint32_t>(method),
   };
   result = share_with_helper(session->input_texture.Get(), &init.input_texture);
   if (SUCCEEDED(result)) {
