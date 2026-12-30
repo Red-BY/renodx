@@ -1,19 +1,44 @@
 #include "./common.hlsli"
 
-float4 main(
-    float4 v0 : SV_POSITION,
-    float4 v1 : TEXCOORD8,
-    float4 v2 : COLOR0,
-    float3 v3 : COLOR1) : SV_TARGET {
-  float4 r1 = saturate(v2);
+// 3Dmigoto declarations
+#define cmp -
 
-  const bool unclamp = IsUnclamped();
-  float4 r0;
-  r0.rgb = r1.rgb * cb3[10].rgb;
-  r0.rgb = ClampColor(r0.rgb + r0.rgb, unclamp);
-  r0.a = saturate((r1.a * cb3[10].w) * 4.f);
+void main(
+  float4 v0 : SV_POSITION0,
+  float4 v1 : TEXCOORD8,
+  float4 v2 : COLOR0,
+  float4 v3 : COLOR1,
+  float4 v4 : TEXCOORD9,
+  float4 v5 : TEXCOORD0,
+  float4 v6 : TEXCOORD1,
+  float4 v7 : TEXCOORD2,
+  float4 v8 : TEXCOORD3,
+  float4 v9 : TEXCOORD4,
+  float4 v10 : TEXCOORD5,
+  float4 v11 : TEXCOORD6,
+  float4 v12 : TEXCOORD7,
+  out float4 o0 : SV_TARGET0)
+{
+  float4 r0,r1;
 
-  r0.rgb = ApplySpecular(r0.rgb, v3.rgb, unclamp);
+  // CUSTOM: Keep RGB above 1 unless Vanilla is selected. Alpha keeps every original clamp.
+  const bool custom_unclamp = IsUnclamped();
 
-  return FinalizeOutput(r0, unclamp);
+  r1.xyzw = saturate(v2.xyzw);
+  r0.xyz = cb3[10].xyz * r1.xyz;
+  // CUSTOM: Input of the clamp below.
+  const float3 custom_color = max(0.f, r0.xyz + r0.xyz);
+  r0.xyz = saturate(r0.xyz + r0.xyz);
+  r0.xyz = custom_unclamp ? custom_color : r0.xyz;  // CUSTOM
+  r0.w = cb3[10].w * r1.w;
+  r0.w = saturate(4 * r0.w);
+  r1.xyzw = saturate(v3.xyzx);
+  // CUSTOM: Input of the clamp below.
+  const float3 custom_lit = r0.xyz + r1.xyz;
+  r1.xyz = saturate(r0.xyz + r1.xyz);
+  r1.xyz = custom_unclamp ? custom_lit : r1.xyz;  // CUSTOM
+  r0.xyz = asuint(cb3[9].www) ? r1.xyz : r0.xyz;
+  o0.xyzw = saturate(r0.xyzw);
+  o0.xyz = custom_unclamp ? max(0.f, r0.xyz) : o0.xyz;  // CUSTOM
+  return;
 }
