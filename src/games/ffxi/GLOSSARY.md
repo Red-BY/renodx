@@ -13,7 +13,7 @@ A Direct3D 12 shader synthesized by dgVoodoo2 from Direct3D 8 fixed-function sta
 _Avoid_: translated shader, emulated shader
 
 **Scene Buffer**:
-A high-precision intermediate render target carrying unclamped 3D scene radiance prior to tonemapping and display encoding.
+A high-precision intermediate render target that holds the 3D scene as transfer-encoded RGB, with values above 1, before tone mapping and display encoding.
 _Avoid_: HDR buffer, working RT, float target
 
 **UI Boundary**:
