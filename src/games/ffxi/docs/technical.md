@@ -7,7 +7,7 @@ dgVoodoo2 makes the D3D12 shaders from Direct3D 8 fixed-function state, so shade
 ## How It Works
 
 1. `Default3DRenderFormat = argb16161616` allocates 64-bit `r16g16b16a16_typeless` render targets; `addon.cpp` upgrades full-size display and 3D scene targets (`min_dimensions = 1024×720`) from `r16g16b16a16_unorm` views to `r16g16b16a16_float`, leaving tiny dynamic textures untouched. The game's UI buffer may be upgraded too, so the interface is drawn into the addon's own `UNORM16` buffer instead.
-2. Twenty dgVoodoo2-generated `ps_5_1` shaders are replaced, with shared code in `common.hlsli`. Eighteen unclamp RGB (`D3DTOP_MODULATE2X`, `MODULATE4X`, specular, bump lighting, cubemap reflections) while keeping alpha clamped to `[0, 1]`; `0x607B2AA1` and `0xBCE32EDA` keep their original clamps and scale RGB when the UI buffer has headroom. The Vanilla tone mapper keeps the original saturation points.
+2. Twenty dgVoodoo2-generated `ps_5_1` shaders are replaced. See [Shader Files](#shader-files). Eighteen unclamp RGB (`D3DTOP_MODULATE2X`, `MODULATE4X`, specular, bump lighting, cubemap reflections) while keeping alpha clamped to `[0, 1]`; `0x607B2AA1` and `0xBCE32EDA` keep their original clamps and scale RGB when the UI buffer has headroom. The Vanilla tone mapper keeps the original saturation points.
 3. `SceneBlitModulate2x_0x8C5BA69F.ps_5_1.hlsl` serves several kinds of draw. `addon.cpp` classifies each one from the bound render target, the texture bound to `t0`, the vertex shader, and the resource last blitted to the display buffer (the Scene Buffer):
    - **Scene → Display blit** (window-sized target, `t0` is an upgraded render target, drawn with the screen-space vertex shader `0x150A0E4C`, and the target is not the Scene Buffer): decodes sRGB, applies the selected tone mapper, and encodes via `RenderIntermediatePass`. `Prism` (default in `HDR10`) calls `prism.hlsl` directly. `Vanilla` (default in `SDR`) and `RenoDRT` use RenoDX `ToneMapPass`, and `RenoDRT` always uses the `Neutwo` method.
    - **UI background** (after the display blit in the same frame, `t0` is the Scene Buffer, drawn with `0x150A0E4C` into any target other than the display buffer): takes the same path as the display blit into the addon's `UNORM16` UI buffer. When headroom is active (non-Vanilla HDR with **Peak Brightness** above **UI Brightness**), both the scene copy and `0x607B2AA1`/`0xBCE32EDA` interface layers divide RGB by `8` so highlights fit below `1.0`, and `0x41CE20BC` is replaced by a two-draw composite that limits each texel before filtering (`MIN` limited to `max(scene, 1)`, then `MAX` limited to `1`) so scene highlights stay behind transparent interface without letting additive layers exceed the display or brighten filtered glyph edges. Without headroom (Vanilla, SDR, Preset Off, or peak at or below UI white), RGB stays unscaled and clips at `[0, 1]`. When UI size equals the window size, the game draws `0x607B2AA1`/`0xBCE32EDA` layers straight onto the `float16` display buffer; on the first such draw the addon copies the display buffer into its own `UNORM16` buffer (divided by `8` whenever a preset is active, unscaled only with Preset Off), redirects the layers there, and composites back (`MIN` then `MAX`, preserving negative wide-gamut values) before any other shader, a barrier on the display buffer, or the end of the command list.
@@ -48,6 +48,18 @@ File names are `{Name}_{CRC32}.ps_5_1.hlsl`. The name says what the shader compu
 | `0xB69C7584` | `BumpLighting` | normal map lighting | |
 | `0x4D0594FE` | `BumpLightingVertexFog` | the same, vertex fog | |
 | `0x18587776` | `BumpLightingAlphaTestVertexFog` | the same, alpha test | |
+
+Each file keeps the decompiled original body, its registers and its statement order. Every addition is marked `// CUSTOM:` and only overrides the result of an original clamp or the output. `common.hlsli` holds the declarations that dgVoodoo2 shares between shaders, and the code used by several files.
+
+3Dmigoto's `cmd_Decompiler.exe` cannot read `ps_5_1` operands. To make a new baseline:
+
+1. Dump the original shader with the DevKit. Its CRC32 must match the hash in the file name.
+2. Disassemble it. Rewrite the declarations and register names to `ps_5_0` without changing an instruction, for example `CB3[3][9]` to `cb3[9]` and `T0[1]` to `t1`.
+3. Assemble and decompile the result with `cmd_Decompiler.exe`. It needs `d3dcompiler_46.dll` from its own zip file next to it.
+4. Put the register arrays and spaces back. Change conditions on `cb3` such as `cb3[9].www ? a : b` to `asuint(cb3[9].www) ? a : b`, because the original tests bits and not a float.
+5. Compile it as `ps_5_1` and compare its assembly with the original before adding custom code. dgVoodoo2 does not use Microsoft's compiler, so the instruction order differs. The inputs, resources, constants, clamps, alpha test and output must agree.
+
+Keep dumped files outside `src/games/ffxi`. The build also picks up `.cso` files from hidden folders.
 
 ## Known Limitations
 
