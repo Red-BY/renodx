@@ -16,6 +16,10 @@ target_compile_definitions(renodx-ffxi-helper PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_options(renodx-ffxi-helper PRIVATE /W3 /utf-8 /EHsc)
 set(DLSS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../external/DLSS")
 target_include_directories(renodx-ffxi-helper SYSTEM PRIVATE "${DLSS_DIR}/include")
+target_include_directories(renodx-ffxi-helper SYSTEM PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/ffx/api/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/ffx/upscalers/include"
+)
 target_link_libraries(renodx-ffxi-helper PRIVATE
   d3d12
   d3dcompiler

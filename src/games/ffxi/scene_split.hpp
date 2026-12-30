@@ -1970,7 +1970,7 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       // states.
       scene_buffer_state = static_cast<D3D12_RESOURCE_STATES>(split_state.scene_buffer_usage);
       use_helper = ffxi_helper_bridge::PrepareFrame(native_device, static_cast<uint32_t>(desc.Width), desc.Height,
-                                                    split_state.dlss_preset);
+                                                    ffxi_helper::AntiAliasingMethod::DLAA, split_state.dlss_preset);
     }
   }
   if (is_text_split && !use_helper) return false;

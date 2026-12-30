@@ -35,7 +35,8 @@ namespace ffxi_helper_bridge {
 
 using UniqueHandle = Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::HandleTraits::HANDLENullTraits>;
 
-constexpr std::chrono::milliseconds START_TIMEOUT(10000);
+// The first start can compile many shaders.
+constexpr std::chrono::milliseconds START_TIMEOUT(30000);
 constexpr std::chrono::milliseconds FRAME_TIMEOUT(2000);
 constexpr DWORD WATCHDOG_INTERVAL_MS = 250u;
 constexpr DWORD EXIT_TIMEOUT_MS = 1500u;
@@ -201,10 +202,11 @@ static bool JoinWatchdog(DWORD timeout_ms) {
 }
 
 // Starts the helper when needed, without waiting for it. Returns true when it can take a frame of this size.
-// dlss_preset is the preset that a new helper starts with.
+// method and dlss_preset are what a new helper starts with.
 static bool PrepareFrame(ID3D12Device* device,
                          uint32_t width,
                          uint32_t height,
+                         ffxi_helper::AntiAliasingMethod method,
                          ffxi_helper::DlssPreset dlss_preset) {
   if (bridge_state.status == SessionStatus::FAILED) return false;
 
@@ -413,6 +415,7 @@ static bool PrepareFrame(ID3D12Device* device,
       .adapter_luid_low = adapter_luid.LowPart,
       .adapter_luid_high = adapter_luid.HighPart,
       .dlss_preset = static_cast<uint32_t>(dlss_preset),
+      .anti_aliasing_method = static_cast<uint32_t>(method),
   };
   result = share_with_helper(session->input_texture.Get(), &init.input_texture);
   if (SUCCEEDED(result)) {

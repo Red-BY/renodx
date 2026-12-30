@@ -13,6 +13,9 @@
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
 
+#include <dx12/ffx_api_dx12.h>
+#include <ffx_upscale.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -23,11 +26,13 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "./protocol.h"
 #include "./shaders.hpp"
@@ -474,8 +479,27 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     list->SetComputeRootSignature(root_signature.Get());
     list->SetComputeRoot32BitConstants(0u, sizeof(constants) / sizeof(uint32_t), &constants, 0u);
   };
+  // Call only with a closed list. Runs it and waits until the GPU is done.
+  const auto submit_and_wait = [&]() -> HRESULT {
+    ID3D12CommandList* const submitted_lists[] = {list.Get()};
+    queue->ExecuteCommandLists(1u, submitted_lists);
+    ComPtr<ID3D12Fence> fence;
+    HRESULT wait_result = device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    if (SUCCEEDED(wait_result)) {
+      wait_result = queue->Signal(fence.Get(), 1u);
+    }
+    if (SUCCEEDED(wait_result)) {
+      wait_result = fence->SetEventOnCompletion(1u, fence_event);
+    }
+    if (SUCCEEDED(wait_result) && WaitForSingleObject(fence_event, ALLOCATOR_WAIT_TIMEOUT_MS) != WAIT_OBJECT_0) {
+      wait_result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    // Removing the device completes every fence.
+    return (SUCCEEDED(wait_result) ? device->GetDeviceRemovedReason() : wait_result);
+  };
 
-  // DLAA is optional. Without it the other modes still work, and DLAA frames pass through unchanged.
+  // Anti-aliasing is optional. Without it the other modes still work, and its frames pass through unchanged. Only the
+  // selected method starts, so each one works without the files of the other.
   const auto dlss_start = std::chrono::steady_clock::now();
   bool is_ngx_initialized = false;
   NVSDK_NGX_Parameter* dlss_parameters = nullptr;
@@ -528,19 +552,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     create_result = list->Close();
     if (FAILED(create_result) || NVSDK_NGX_FAILED(*ngx_result)) return create_result;
 
-    ID3D12CommandList* const creation_lists[] = {list.Get()};
-    queue->ExecuteCommandLists(1u, creation_lists);
-    ComPtr<ID3D12Fence> creation_fence;
-    create_result = device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&creation_fence));
-    if (SUCCEEDED(create_result)) {
-      create_result = queue->Signal(creation_fence.Get(), 1u);
-    }
-    if (SUCCEEDED(create_result)) {
-      create_result = creation_fence->SetEventOnCompletion(1u, fence_event);
-    }
-    if (SUCCEEDED(create_result) && WaitForSingleObject(fence_event, ALLOCATOR_WAIT_TIMEOUT_MS) != WAIT_OBJECT_0) {
-      create_result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-    }
+    create_result = submit_and_wait();
     if (SUCCEEDED(create_result)) {
       log(std::format("DLSS preset {} is ready after {:.0f}ms.", static_cast<char>('A' + preset - 1u),
                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()));
@@ -548,62 +560,218 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     return create_result;
   };
 
-  // NGX writes its logs here. The helper's folder is the game's, so NGX must not fall back to it.
-  std::filesystem::path ngx_data_path;
-  PWSTR local_app_data = nullptr;
-  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &local_app_data))) {
-    ngx_data_path = std::filesystem::path(local_app_data) / L"renodx-ffxi-helper";
-    std::error_code error;
-    std::filesystem::create_directories(ngx_data_path, error);
-    if (error) {
-      ngx_data_path.clear();
-    }
-  }
-  CoTaskMemFree(local_app_data);
-  if (ngx_data_path.empty()) {
-    log("DLAA is unavailable: no folder for NGX in the local application data.");
-  } else {
-    const std::wstring dlss_directory = std::filesystem::path(module_path).parent_path();
-    const wchar_t* const dlss_paths[] = {dlss_directory.c_str()};
-    const NVSDK_NGX_FeatureCommonInfo feature_info = {
-        .PathListInfo = {.Path = dlss_paths, .Length = static_cast<unsigned int>(std::size(dlss_paths))},
-    };
-    std::string_view operation = "NGX initialization";
-    NVSDK_NGX_Result ngx_result = NVSDK_NGX_D3D12_Init_with_ProjectID(
-        NGX_PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", ngx_data_path.c_str(), device.Get(), &feature_info);
-    is_ngx_initialized = NVSDK_NGX_SUCCEED(ngx_result);
-    if (NVSDK_NGX_SUCCEED(ngx_result)) {
-      operation = "NGX parameter creation";
-      ngx_result = NVSDK_NGX_D3D12_GetCapabilityParameters(&dlss_parameters);
-    }
-    if (NVSDK_NGX_SUCCEED(ngx_result)) {
-      operation = "Finding DLSS";
-      int is_available = 0;
-      ngx_result = dlss_parameters->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &is_available);
-      if (NVSDK_NGX_SUCCEED(ngx_result) && is_available == 0) {
-        int init_result = NVSDK_NGX_Result_FAIL_FeatureNotSupported;
-        dlss_parameters->Get(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &init_result);
-        ngx_result = static_cast<NVSDK_NGX_Result>(init_result);
+  if (init.anti_aliasing_method == static_cast<uint32_t>(ffxi_helper::AntiAliasingMethod::DLAA)) {
+    // NGX writes its logs here. The helper's folder is the game's, so NGX must not fall back to it.
+    std::filesystem::path ngx_data_path;
+    PWSTR local_app_data = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &local_app_data))) {
+      ngx_data_path = std::filesystem::path(local_app_data) / L"renodx-ffxi-helper";
+      std::error_code error;
+      std::filesystem::create_directories(ngx_data_path, error);
+      if (error) {
+        ngx_data_path.clear();
       }
     }
-    if (NVSDK_NGX_SUCCEED(ngx_result)) {
-      operation = "DLSS feature creation";
-      result = create_dlss_feature(init.dlss_preset, &ngx_result);
-      if (FAILED(result)) return fail("DLSS feature creation", result);
-    }
-    if (NVSDK_NGX_SUCCEED(ngx_result)) {
-      log(std::format(
-          "DLAA is available. NGX started in {:.0f}ms.",
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dlss_start).count()));
+    CoTaskMemFree(local_app_data);
+    if (ngx_data_path.empty()) {
+      log("DLAA is unavailable: no folder for NGX in the local application data.");
     } else {
-      log(std::format("DLAA is unavailable: {} failed, NGX result={:#010x}.", operation,
-                      static_cast<uint32_t>(ngx_result)));
-      release_dlss();
+      const std::wstring dlss_directory = std::filesystem::path(module_path).parent_path();
+      const wchar_t* const dlss_paths[] = {dlss_directory.c_str()};
+      const NVSDK_NGX_FeatureCommonInfo feature_info = {
+          .PathListInfo = {.Path = dlss_paths, .Length = static_cast<unsigned int>(std::size(dlss_paths))},
+      };
+      std::string_view operation = "NGX initialization";
+      NVSDK_NGX_Result ngx_result = NVSDK_NGX_D3D12_Init_with_ProjectID(
+          NGX_PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", ngx_data_path.c_str(), device.Get(), &feature_info);
+      is_ngx_initialized = NVSDK_NGX_SUCCEED(ngx_result);
+      if (NVSDK_NGX_SUCCEED(ngx_result)) {
+        operation = "NGX parameter creation";
+        ngx_result = NVSDK_NGX_D3D12_GetCapabilityParameters(&dlss_parameters);
+      }
+      if (NVSDK_NGX_SUCCEED(ngx_result)) {
+        operation = "Finding DLSS";
+        int is_available = 0;
+        ngx_result = dlss_parameters->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &is_available);
+        if (NVSDK_NGX_SUCCEED(ngx_result) && is_available == 0) {
+          int init_result = NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+          dlss_parameters->Get(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &init_result);
+          ngx_result = static_cast<NVSDK_NGX_Result>(init_result);
+        }
+      }
+      if (NVSDK_NGX_SUCCEED(ngx_result)) {
+        operation = "DLSS feature creation";
+        result = create_dlss_feature(init.dlss_preset, &ngx_result);
+        if (FAILED(result)) return fail("DLSS feature creation", result);
+      }
+      if (NVSDK_NGX_SUCCEED(ngx_result)) {
+        log(std::format(
+            "DLAA is available. NGX started in {:.0f}ms.",
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dlss_start).count()));
+      } else {
+        log(std::format("DLAA is unavailable: {} failed, NGX result={:#010x}.", operation,
+                        static_cast<uint32_t>(ngx_result)));
+        release_dlss();
+      }
     }
   }
 
-  result = output_fence->Signal(dlss_feature != nullptr ? ffxi_helper::READY_ANTI_ALIASING_FENCE_VALUE
-                                                        : ffxi_helper::READY_FENCE_VALUE);
+  PfnFfxDestroyContext ffx_destroy_context = nullptr;
+  PfnFfxDispatch ffx_dispatch = nullptr;
+  // Null when FSR is unavailable.
+  ffxContext fsr_context = nullptr;
+  // AMD requires the descriptions to exist as long as the context.
+  ffxOverrideVersion fsr_override_desc = {.header = {.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION}};
+  ffxCreateBackendDX12Desc fsr_backend_desc = {
+      .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12},
+      .device = device.Get(),
+  };
+  ffxCreateContextDescUpscaleVersion fsr_version_desc = {
+      .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION, .pNext = &fsr_backend_desc.header},
+      .version = FFX_UPSCALER_VERSION,
+  };
+  ffxCreateContextDescUpscale fsr_context_desc = {
+      .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, .pNext = &fsr_version_desc.header},
+      .flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE
+               | FFX_UPSCALE_ENABLE_DEPTH_INFINITE,
+      .maxRenderSize = {.width = width, .height = height},
+      .maxUpscaleSize = {.width = width, .height = height},
+  };
+  // Uses the same motion vectors and jitter as DLSS. The textures must be in their usual states, and the depth texture
+  // readable by compute shaders.
+  const auto record_fsr = [&](const ffxi_helper::FrameMessage& frame, float frame_time_ms, bool is_reset) {
+    const ffxDispatchDescUpscale dispatch_desc = {
+        .header = {.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE},
+        .commandList = list.Get(),
+        .color = ffxApiGetResourceDX12(upscaler_input_texture.Get()),
+        .depth = ffxApiGetResourceDX12(depth_texture.Get()),
+        .motionVectors = ffxApiGetResourceDX12(motion_texture.Get()),
+        .output = ffxApiGetResourceDX12(upscaler_output_texture.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS),
+        .jitterOffset = {.x = frame.jitter_x, .y = frame.jitter_y},
+        .motionVectorScale = {.x = 1.f, .y = 1.f},
+        .renderSize = {.width = width, .height = height},
+        .upscaleSize = {.width = width, .height = height},
+        .frameTimeDelta = frame_time_ms,
+        .preExposure = 1.f,
+        .reset = is_reset,
+        .cameraNear = frame.projection[11] / frame.projection[10],
+        // The game's far plane is infinite.
+        .cameraFar = std::numeric_limits<float>::max(),
+        .cameraFovAngleVertical = 2.f * std::atan(1.f / std::abs(frame.projection[5])),
+        .viewSpaceToMetersFactor = 1.f,
+    };
+    return ffx_dispatch(&fsr_context, &dispatch_desc.header);
+  };
+
+  const auto method = static_cast<ffxi_helper::AntiAliasingMethod>(init.anti_aliasing_method);
+  if (method == ffxi_helper::AntiAliasingMethod::FSR_3 || method == ffxi_helper::AntiAliasingMethod::FSR_4) {
+    HMODULE ffx_loader = nullptr;
+    // The upscaler comes first, so that AMD's loader uses this file.
+    for (const auto* name : {L"amd_fidelityfx_upscaler_dx12.dll", L"amd_fidelityfx_loader_dx12.dll"}) {
+      const auto path = std::filesystem::path(module_path).replace_filename(name);
+      // The DLLs that they import must also come from System32.
+      ffx_loader = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+      if (ffx_loader == nullptr) {
+        const DWORD load_error = GetLastError();
+        log(std::format("FSR is unavailable: loading {} failed, error {}.", path.filename().string(), load_error));
+        break;
+      }
+    }
+    PfnFfxCreateContext ffx_create_context = nullptr;
+    PfnFfxQuery ffx_query = nullptr;
+    if (ffx_loader != nullptr) {
+      ffx_create_context = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(ffx_loader, "ffxCreateContext"));
+      ffx_destroy_context = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(ffx_loader, "ffxDestroyContext"));
+      ffx_query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(ffx_loader, "ffxQuery"));
+      ffx_dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(ffx_loader, "ffxDispatch"));
+    }
+    if (ffx_create_context != nullptr && ffx_destroy_context != nullptr && ffx_query != nullptr
+        && ffx_dispatch != nullptr) {
+      uint64_t version_count = 0u;
+      ffxQueryDescGetVersions versions_query = {
+          .header = {.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS},
+          .createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE,
+          .device = device.Get(),
+          .outputCount = &version_count,
+      };
+      ffx_query(nullptr, &versions_query.header);
+      std::vector<uint64_t> version_ids(version_count);
+      std::vector<const char*> version_names(version_count);
+      if (version_count != 0u) {
+        versions_query.versionIds = version_ids.data();
+        versions_query.versionNames = version_names.data();
+        if (ffx_query(nullptr, &versions_query.header) != FFX_API_RETURN_OK) {
+          version_count = 0u;
+        }
+      }
+      // AMD sorts the list from new to old, so the first match is the newest one. It holds only what this GPU supports.
+      const std::string_view version_prefix = (method == ffxi_helper::AntiAliasingMethod::FSR_4 ? "4." : "3.");
+      std::optional<uint64_t> version_id;
+      for (size_t i = 0u; i < version_count; ++i) {
+        const std::string_view name = (version_names[i] != nullptr ? version_names[i] : "unknown");
+        log(std::format("FSR {} is offered.", name));
+        if (!version_id.has_value() && name.starts_with(version_prefix)) {
+          version_id = version_ids[i];
+        }
+      }
+
+      if (!version_id.has_value()) {
+        log(std::format("FSR is unavailable: this GPU is not offered a version {}x.", version_prefix));
+      } else {
+        const auto start = std::chrono::steady_clock::now();
+        fsr_override_desc.versionId = *version_id;
+        fsr_backend_desc.header.pNext = &fsr_override_desc.header;
+        ffxReturnCode_t ffx_result = ffx_create_context(&fsr_context, &fsr_context_desc.header, nullptr);
+        if (ffx_result != FFX_API_RETURN_OK) {
+          fsr_context = nullptr;
+          log(std::format("FSR is unavailable: context creation failed, FFX result={}.", ffx_result));
+        } else {
+          ffxQueryGetProviderVersion version_query = {.header = {.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION}};
+          ffx_query(&fsr_context, &version_query.header);
+          const std::string version_name =
+              (version_query.versionName != nullptr ? version_query.versionName : "unknown");
+
+          // Some errors appear only in a dispatch. This one uses empty textures, before the addon starts the jitter.
+          result = slots[0].allocator->Reset();
+          if (SUCCEEDED(result)) {
+            result = list->Reset(slots[0].allocator.Get(), nullptr);
+          }
+          if (FAILED(result)) return fail("FSR test list reset", result);
+          auto depth_barrier = make_transition(depth_texture, D3D12_RESOURCE_STATE_COMMON,
+                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+          list->ResourceBarrier(1u, &depth_barrier);
+          ffxi_helper::FrameMessage test_frame = {};
+          test_frame.projection[5] = 1.f;
+          test_frame.projection[10] = -1.f;
+          test_frame.projection[11] = -0.1f;
+          ffx_result = record_fsr(test_frame, 16.f, true);
+          std::swap(depth_barrier.Transition.StateBefore, depth_barrier.Transition.StateAfter);
+          list->ResourceBarrier(1u, &depth_barrier);
+          result = list->Close();
+          if (SUCCEEDED(result) && ffx_result == FFX_API_RETURN_OK) {
+            result = submit_and_wait();
+          }
+          if (FAILED(result)) return fail(std::format("FSR {} test", version_name), result);
+          if (ffx_result == FFX_API_RETURN_OK) {
+            log(std::format(
+                "FSR {} is available after {:.0f}ms.", version_name,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()));
+          } else {
+            log(std::format("FSR is unavailable: the {} test dispatch failed, FFX result={}.", version_name,
+                            ffx_result));
+            ffx_destroy_context(&fsr_context, nullptr);
+            fsr_context = nullptr;
+          }
+        }
+      }
+    } else if (ffx_loader != nullptr) {
+      log("FSR is unavailable: amd_fidelityfx_loader_dx12.dll is not the expected file.");
+    }
+  }
+
+  const bool has_anti_aliasing = dlss_feature != nullptr || fsr_context != nullptr;
+  result = output_fence->Signal(has_anti_aliasing ? ffxi_helper::READY_ANTI_ALIASING_FENCE_VALUE
+                                                  : ffxi_helper::READY_FENCE_VALUE);
   if (FAILED(result)) return fail("Ready signal", result);
   log(std::format("Ready, {}x{}.", width, height));
 
@@ -612,23 +780,28 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   auto previous_mode = ffxi_helper::HelperMode::COPY;
   uint32_t dlss_preset = init.dlss_preset;
   uint64_t last_frame_value = ffxi_helper::FIRST_FRAME_FENCE_VALUE - 1u;
+  auto previous_frame_time = std::chrono::steady_clock::now();
   for (uint32_t slot_index = 0u;; slot_index = (slot_index + 1u) % ALLOCATOR_RING_SIZE) {
     ffxi_helper::FrameMessage frame = {};
     const DWORD error = read_message(&frame, sizeof(frame));
     if (error == ERROR_HANDLE_EOF) break;
     if (error != ERROR_SUCCESS) return fail("Reading a frame message", HRESULT_FROM_WIN32(error));
     if (frame.frame_value <= last_frame_value) return fail("Checking a frame value", E_INVALIDARG);
+    const auto frame_time = std::chrono::steady_clock::now();
+    const float frame_time_ms = std::clamp(
+        std::chrono::duration<float, std::milli>(frame_time - std::exchange(previous_frame_time, frame_time)).count(),
+        1.f, 100.f);
 
     // Without all inputs, or in a mode that is unavailable, the frame passes through unchanged.
     constexpr uint32_t REQUIRED_FLAGS = ffxi_helper::FRAME_FLAG_HAS_CAMERA | ffxi_helper::FRAME_FLAG_HAS_DEPTH;
     auto mode = static_cast<ffxi_helper::HelperMode>(frame.mode);
     if ((frame.flags & REQUIRED_FLAGS) != REQUIRED_FLAGS
         || (mode != ffxi_helper::HelperMode::DEBUG_DEPTH && mode != ffxi_helper::HelperMode::DEBUG_MOTION
-            && (mode != ffxi_helper::HelperMode::ANTI_ALIASING || dlss_feature == nullptr))) {
+            && (mode != ffxi_helper::HelperMode::ANTI_ALIASING || !has_anti_aliasing))) {
       mode = ffxi_helper::HelperMode::COPY;
     }
 
-    if (mode == ffxi_helper::HelperMode::ANTI_ALIASING && frame.dlss_preset != dlss_preset) {
+    if (mode == ffxi_helper::HelperMode::ANTI_ALIASING && dlss_feature != nullptr && frame.dlss_preset != dlss_preset) {
       result = wait_for_frame(last_frame_value, ALLOCATOR_WAIT_TIMEOUT_MS);
       if (FAILED(result)) return fail("Waiting for the last frame", result);
       release_dlss_feature();
@@ -764,26 +937,33 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         list->ResourceBarrier(static_cast<UINT>(input_barriers.size()) - 1u, input_barriers.data());
         write_timestamp(TIMESTAMP_INDEX_DECODE_END);
 
-        NVSDK_NGX_D3D12_DLSS_Eval_Params eval_params = {
-            .Feature = {.pInColor = upscaler_input_texture.Get(), .pInOutput = upscaler_output_texture.Get()},
-            .pInDepth = depth_texture.Get(),
-            .pInMotionVectors = motion_texture.Get(),
-            .InJitterOffsetX = frame.jitter_x,
-            .InJitterOffsetY = frame.jitter_y,
-            .InRenderSubrectDimensions = {.Width = width, .Height = height},
-            .InReset = (is_reset ? 1 : 0),
-            .InMVScaleX = 1.f,
-            .InMVScaleY = 1.f,
-            .InPreExposure = 1.f,
-            .InExposureScale = 1.f,
-        };
-        const NVSDK_NGX_Result eval_result =
-            NGX_D3D12_EVALUATE_DLSS_EXT(list.Get(), dlss_feature, dlss_parameters, &eval_params);
-        // Ends the helper, so that the addon stops the jitter.
-        if (NVSDK_NGX_FAILED(eval_result)) return fail("DLSS evaluation", static_cast<HRESULT>(eval_result));
+        if (dlss_feature != nullptr) {
+          NVSDK_NGX_D3D12_DLSS_Eval_Params eval_params = {
+              .Feature = {.pInColor = upscaler_input_texture.Get(), .pInOutput = upscaler_output_texture.Get()},
+              .pInDepth = depth_texture.Get(),
+              .pInMotionVectors = motion_texture.Get(),
+              .InJitterOffsetX = frame.jitter_x,
+              .InJitterOffsetY = frame.jitter_y,
+              .InRenderSubrectDimensions = {.Width = width, .Height = height},
+              .InReset = (is_reset ? 1 : 0),
+              .InMVScaleX = 1.f,
+              .InMVScaleY = 1.f,
+              .InPreExposure = 1.f,
+              .InExposureScale = 1.f,
+          };
+          const NVSDK_NGX_Result eval_result =
+              NGX_D3D12_EVALUATE_DLSS_EXT(list.Get(), dlss_feature, dlss_parameters, &eval_params);
+          // Ends the helper, so that the addon stops the jitter.
+          if (NVSDK_NGX_FAILED(eval_result)) return fail("DLSS evaluation", static_cast<HRESULT>(eval_result));
+        } else {
+          // Ends the helper, so that the addon stops the jitter.
+          if (const auto ffx_result = record_fsr(frame, frame_time_ms, is_reset); ffx_result != FFX_API_RETURN_OK) {
+            return fail(std::format("FSR dispatch with FFX result {}", ffx_result), E_FAIL);
+          }
+        }
         write_timestamp(TIMESTAMP_INDEX_UPSCALER_END);
 
-        // NGX changed the list's bindings.
+        // DLSS and FSR change the list's bindings.
         bind_compute_state(constants);
         auto upscaler_output_barrier = make_transition(upscaler_output_texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -841,6 +1021,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   }
   if (SUCCEEDED(result)) {
     release_dlss();
+    if (fsr_context != nullptr) {
+      ffx_destroy_context(&fsr_context, nullptr);
+    }
   } else {
     log(std::format("The last frame did not finish before exit, HRESULT={:#010x}.", static_cast<uint32_t>(result)));
   }
