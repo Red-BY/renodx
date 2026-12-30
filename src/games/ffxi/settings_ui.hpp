@@ -102,6 +102,20 @@ constexpr ImVec4 THEME_HOVER = ImVec4(1.000f, 1.000f, 1.000f, 0.060f);
 constexpr ImVec4 THEME_TRANSPARENT = ImVec4(0.000f, 0.000f, 0.000f, 0.000f);
 constexpr ImVec4 THEME_STATUS_GOOD = ImVec4(0.400f, 0.800f, 0.450f, 1.000f);
 constexpr ImVec4 THEME_STATUS_WARNING = ImVec4(1.000f, 0.700f, 0.250f, 1.000f);
+constexpr ImVec4 THEME_COST_LOW = ImVec4(0.950f, 0.850f, 0.350f, 1.000f);
+constexpr ImVec4 THEME_COST_HIGH = ImVec4(0.950f, 0.350f, 0.350f, 1.000f);
+
+struct SettingCost {
+  const char* key;
+  const char* text;
+  ImVec4 color;
+};
+
+// Shown next to the setting's label. Each one is for the feature when it is on.
+constexpr SettingCost SETTING_COSTS[] = {
+    {.key = "DLAA", .text = "Cost: High", .color = THEME_COST_HIGH},
+    {.key = "AnisotropicFiltering", .text = "Cost: Low", .color = THEME_COST_LOW},
+};
 
 constexpr std::pair<ImGuiCol, ImVec4> THEME_COLORS[] = {
     {ImGuiCol_Text, THEME_TEXT},
@@ -380,19 +394,15 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
           break;
         case ffxi_split::AntiAliasingStatus::DLAA_UNAVAILABLE:
           draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Unavailable",
-                          "DLAA needs an NVIDIA RTX GPU and nvngx_dlss.dll next to renodx-ffxi-helper.exe. "
-                          "Restart the game after adding the file.");
+                          "DLAA needs an NVIDIA RTX GPU.");
           break;
         case ffxi_split::AntiAliasingStatus::FSR_3_UNAVAILABLE:
           draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Unavailable",
-                          "FSR 3 needs amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_upscaler_dx12.dll next to "
-                          "renodx-ffxi-helper.exe, and the Microsoft Visual C++ Redistributable (x64). "
-                          "Restart the game after adding them.");
+                          "FSR 3 needs the Microsoft Visual C++ Redistributable (x64).");
           break;
         case ffxi_split::AntiAliasingStatus::FSR_4_UNAVAILABLE:
           draw_status_row("Anti-Aliasing", THEME_STATUS_WARNING, "Unavailable",
-                          "FSR 4 needs a supported GPU, such as a Radeon RX 6000 or newer. "
-                          "Select FSR 3 for other GPUs. Both also need the files listed in the README.");
+                          "FSR 4 needs a supported GPU, such as a Radeon RX 6000 or newer.");
           break;
         case ffxi_split::AntiAliasingStatus::WAITING:
           draw_status_row("Anti-Aliasing", THEME_TEXT_DIM, "Waiting for 3D Scene",
@@ -528,6 +538,15 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         ImGui::TableSetColumnIndex(0);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(setting->label.c_str());
+        for (const auto& cost : SETTING_COSTS) {
+          if (setting->key != cost.key) continue;
+          const float cost_end_x = ImGui::GetItemRectSize().x + style.ItemSpacing.x + ImGui::CalcTextSize(cost.text).x;
+          // In a narrow column the cost goes below the label.
+          if (cost_end_x <= ImGui::GetContentRegionAvail().x) {
+            ImGui::SameLine();
+          }
+          ImGui::TextColored(cost.color, "%s", cost.text);
+        }
 
         ImGui::TableSetColumnIndex(1);
         ImGui::PushID(setting->key.c_str());

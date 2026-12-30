@@ -24,7 +24,7 @@ Set these in Final Fantasy XI Config, or in your launcher's settings if it has i
 
 - **Window mode**: `Borderless Window`.
 - **Background resolution**: with anti-aliasing on, start with your screen resolution, for example `3840x2160` on a 4K screen. Its cost grows with this resolution: `4096x4096` has about twice as many pixels as `3840x2160`. Raise it only if your GPU has room. The **Performance** page shows what it costs.
-- **Anti-Aliasing Method**: use `DLAA` on NVIDIA RTX GPUs and `FSR 4` on Radeon RX 6000 and newer. `FSR 3` also works on other GPUs. See [Anti-Aliasing Helper](#anti-aliasing-helper) for the files that each one needs.
+- **Anti-Aliasing Method**: use `DLAA` on NVIDIA RTX GPUs and `FSR 4` on Radeon RX 6000 and newer. `FSR 3` works on a wide variety of GPUs. See [Anti-Aliasing Helper](#anti-aliasing-helper) for the files that each one needs.
 - **DLAA Preset**: keep `K`, the best choice for most players. If your GPU struggles, try the lighter `E` or `F` (CNN). `L` and `M` are very heavy and are not recommended here: they are made for upscaling from low resolutions, which DLAA does not do.
 
 ### 4GB Patch

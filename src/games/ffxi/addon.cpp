@@ -267,9 +267,7 @@ auto* anti_aliasing_setting = new renodx::utils::settings::Setting{
     .section = "Anti-Aliasing",
     .tooltip = "Smooths jagged edges in the 3D scene.\n"
                "DLAA needs an NVIDIA RTX GPU. FSR 4 needs a Radeon RX 6000 or newer.\n"
-               "FSR 3 also works on other GPUs.\n"
-               "Needs extra files. See the README.\n"
-               "Performance cost: High",
+               "FSR 3 works on a wide variety of GPUs.",
     .labels = {"Off", "DLAA", "FSR 3", "FSR 4"},
     .is_global = true,
 };
@@ -905,8 +903,7 @@ auto* anisotropic_filtering_setting = new renodx::utils::settings::Setting{
     .section = "General",
     .tooltip = "Keeps distant and angled textures sharp. Higher levels are sharper.\n"
                "Off uses the game's own texture filtering.\n"
-               "Restart the game to apply.\n"
-               "Performance cost: Low",
+               "Restart the game to apply.",
     .labels = {"Off", "2x", "4x", "8x", "16x"},
     .is_global = true,
 };
