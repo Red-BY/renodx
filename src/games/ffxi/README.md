@@ -40,12 +40,13 @@ The patch changes `pol.exe`, so its Square Enix signature is no longer valid. To
    - **UI background** (after the display blit in the same frame, `t0` is the Scene Buffer, drawn with `0x150A0E4C` into any target other than the display buffer): takes the same path as the display blit into the addon's `UNORM16` UI buffer. When headroom is active (non-Vanilla HDR with **Peak Brightness** above **UI Brightness**), both the scene copy and `0x607B2AA1`/`0xBCE32EDA` interface layers divide RGB by `8` so highlights fit below `1.0`, and `0x41CE20BC` is replaced by a two-draw composite that limits each texel before filtering (`MIN` limited to `max(scene, 1)`, then `MAX` limited to `1`) so scene highlights stay behind transparent interface without letting additive layers exceed the display or brighten filtered glyph edges. Without headroom (Vanilla, SDR, Preset Off, or peak at or below UI white), RGB stays unscaled and clips at `[0, 1]`. When UI size equals the window size, the game draws `0x607B2AA1`/`0xBCE32EDA` layers straight onto the `float16` display buffer; on the first such draw the addon copies the display buffer into its own `UNORM16` buffer (divided by `8` whenever a preset is active, unscaled only with Preset Off), redirects the layers there, and composites back (`MIN` then `MAX`, preserving negative wide-gamut values) before any other shader, a barrier on the display buffer, or the end of the command list.
    - **SDR draws** (ordinary textures drawn to the display buffer, or any other draw to a non-square target narrower than the window that is not the Scene Buffer): clamps to SDR `[0, 1]` so UI panels do not blow out over HDR highlights.
    - **3D scene draws** (everything else, such as a `4096×4096` Scene Buffer): outputs unclamped RGB.
-4. Battle damage numbers are drawn into the Scene Buffer before tone mapping, with `0xA468F74B` and vertex shader `0x150A0E4C`. World particles use the same pixel shader with a different vertex shader and stay unclamped. For the numbers, `addon.cpp` sets a per-draw flag, and the shader clamps them to SDR and rescales them so the display blit puts them at **UI Brightness**. `OnCreatePipeline` switches their `SRC_ALPHA + ONE` blend to `MAX`, so they cannot add up with the scene into an HDR highlight; the blend is fixed when the pipeline is created, so it stays on with Preset Off. In the `DLAA` helper mode they are drawn after DLAA, so they stay sharp, unless **[Dev] Draw Nameplates After DLAA** is off.
-5. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged. In the `DLAA` helper mode they are also drawn after DLAA, with the same setting.
+4. Battle damage numbers are drawn into the Scene Buffer before tone mapping, with `0xA468F74B` and vertex shader `0x150A0E4C`. World particles use the same pixel shader with a different vertex shader and stay unclamped. For the numbers, `addon.cpp` sets a per-draw flag, and the shader clamps them to SDR and rescales them so the display blit puts them at **UI Brightness**. `OnCreatePipeline` switches their `SRC_ALPHA + ONE` blend to `MAX`, so they cannot add up with the scene into an HDR highlight; the blend is fixed when the pipeline is created, so it stays on with Preset Off. With **DLAA** on, they are drawn after it, so they stay sharp.
+5. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged. With **DLAA** on, they are also drawn after it.
 6. `OnCreateSampler` upgrades two groups of samplers to anisotropic filtering at the level set by **Anisotropic Filtering** (default 16×): every mipmapped sampler (`max_lod > 0`), and every bilinear sampler (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit). Mipmapped `MAG=POINT` samplers (`0x1`) are included, so those textures are also smoothed up close. Point samplers without mips (`0x0`, `0x10`: map, slider brackets, logo, text) are untouched.
 7. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime **Output Mode** toggle. On swapchain initialization (falling back to the first present if display info is not yet available), `addon.cpp` queries the display via `GetDisplayInfo` and updates **Output Mode** when Windows display HDR state has changed since the last detection (`HDR10` when Windows HDR is active, `SDR` otherwise). **Gamma Correction** defaults to `2.2` in `HDR10`, and is disabled and forced off in `SDR`. Detection only fills it in when the preset has no saved value yet.
-8. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **HDR** holds the Display Output, Tone Mapping and Color Grading sections, and **Graphics** holds the setting in item 9. A new section appears under **HDR** unless its name is added to `CATEGORIES`.
+8. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **HDR** holds the Display Output, Tone Mapping and Color Grading sections, and **Graphics** holds the settings in items 9 and 10. Debug builds also have a **Debug** page with test settings. A new section appears under **HDR** unless its name is added to `CATEGORIES`.
 9. **Anisotropic Filtering** changes state that is fixed when a sampler is created. `DllMain` reads it once at startup, so changes apply after a game restart, and the overlay shows a notice until then. It is global: presets, Preset Off and **Reset All** do not change it. **Off** leaves the game's own sampler state unmodified.
+10. **DLAA** (off by default) sends the 3D scene through the 64-bit `renodx-ffxi-helper.exe`, which anti-aliases it with NVIDIA DLAA. To do this, `scene_split.hpp` submits dgVoodoo2's D3D12 command list before the first name plate or damage number, or before the scene is drawn to the display buffer when there is none, and then reopens it with the same state. The state tracking this needs is added at startup only when **DLAA** is on, so turning it on for the first time needs a game restart. After that it can be turned off and on while playing. The tracking stays until the next start. Presets, Preset Off and **Reset All** do not change **DLAA**. **DLAA Preset** (default `K`) selects the DLSS model and applies without a restart: the helper replaces only the DLSS feature and starts a new history. The list holds the presets that give different images in `nvngx_dlss.dll` 310.9.16. All other presets are the same as `K`. With DLL 310.3.0, `L` and `M` are also the same as `K`. Check this again when the DLL version changes.
 
 ## Known Limitations
 
@@ -94,9 +95,9 @@ cmake --build --preset clang-x86-release --target ffxi
 
 Output artifact: `build32/Release/renodx-ffxi.addon32` (use `clang-x86-debug` when running alongside `renodx-devkit.addon32` so both addons share the same Debug CRT/ABI).
 
-### Helper (developer test)
+### DLAA Helper
 
-`renodx-ffxi-helper.exe` is a separate 64-bit program, needed only for **[Dev] Helper Round Trip** and **[Dev] Helper Mode**. Build it from an **x64** VS 2022 Developer Prompt with LLVM on `PATH`:
+`renodx-ffxi-helper.exe` is a separate 64-bit program, needed only for **DLAA**. Build it from an **x64** VS 2022 Developer Prompt with LLVM on `PATH`:
 
 ```powershell
 cmake -S src/games/ffxi/helper -B build/ffxi-helper -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl.exe
@@ -105,7 +106,7 @@ cmake --build build/ffxi-helper
 
 Output artifact: `build/ffxi-helper/renodx-ffxi-helper.exe`. Copy it next to `renodx-ffxi.addon32`, and always use an addon and helper from the same build.
 
-The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to the helper. Copy it from `external/DLSS/lib/Windows_x86_64/rel/`. Never commit it or add it to a release. NGX writes its logs to `%LOCALAPPDATA%\renodx-ffxi-helper`.
+**DLAA** also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to the helper. Use version 310.9.16 from NVIDIA's official repository: download `lib/Windows_x86_64/rel/nvngx_dlss.dll` at the tag [v310.9.16](https://github.com/NVIDIA/DLSS/tree/v310.9.16/lib/Windows_x86_64/rel). The `external/DLSS` submodule has an older version, in which presets `L` and `M` are the same as `K`. Never commit it or add it to a release. NGX writes its logs to `%LOCALAPPDATA%\renodx-ffxi-helper`.
 
 ## Manual Verification
 
@@ -122,12 +123,12 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 11. Stand near several characters with **UI Brightness** at `100` and then `300`, and confirm their names follow the slider. Repeat over a bright sky and over a dark background, with names partly hidden behind scenery, and confirm the glyph edges and occlusion look the same as before.
 12. With names on screen, confirm that nearby world geometry and effects do not change with **UI Brightness**. Note any other in-world text or marker that does.
 13. Repeat step 11 with the `Vanilla` tone mapper, where names stay at Game Brightness, and in `SDR` output mode.
-14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics**, **Info** and **Discord**. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
+14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics**, **Info** and **Discord**. A Debug build also has **Debug**, and a Release build does not. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
 15. Change a value in `Preset #1`, switch to `Preset #2`, set a different value, and switch back. Confirm each preset keeps its own value. Restart the game and confirm `Preset #1` and **Settings Mode** are restored.
 16. Select the `Off` preset. Confirm tone mapping and grading go to the vanilla look, and that every row, reset button and **Settings Mode** is locked while the preset control still works. Return to `Preset #1` and confirm its values are unchanged.
 17. Confirm a row reset, **Reset Category** and **Reset All** restore defaults, that **Reset Category** leaves hidden rows alone, that **Output Mode** and **Peak Brightness** are never reset, and that **Reset All** keeps the **Graphics** settings.
 18. Make the overlay narrow, then wide. Confirm the header controls move below the title instead of covering it, and that every row stays usable.
-19. With no saved **Graphics** values, confirm **Anisotropic Filtering** is `16x`, no restart notice is shown, and the image matches the previous version.
+19. With no saved **Graphics** values, confirm **Anisotropic Filtering** is `16x`, **DLAA** is `Off`, no restart notice is shown, and the image matches the previous version.
 20. Change **Anisotropic Filtering**. Confirm the image does not change, the restart notice appears, and it disappears when the original value is selected again. Switch presets and confirm the value stays the same.
 21. Restart with **Anisotropic Filtering** at `Off`, `4x`, `8x` and `16x`. Compare ground textures at a shallow angle, and confirm the value is kept and no notice is shown.
 22. After damage numbers have been shown, confirm `ReShade.log` has the `Overrode 0xA468F74B` line and no other `Overrode` line, and confirm damage numbers do not glow over bright areas and have no solid or dark boxes.
@@ -148,36 +149,37 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 31. With an unpatched `pol.exe`, confirm the **HDR** page shows **4GB Patch Missing** above **Output Mode**, **Info** shows **4GB Patch** as `Missing` in amber with what to do, and `ReShade.log` has one `The 4GB patch is missing` line. Apply the patch and restart. Confirm the notice and the log line are gone, and **Info** shows `On` in green. Confirm **Info** has no **Reset Category** button, is not dimmed with the `Off` preset, and its text wraps when the overlay is narrow.
 32. With the patch applied, a 4K window and Lilium's HDR Analysis enabled, play for a while and change zones. Then switch **Output Mode** 10 times, waiting for the effects to load each time. Confirm the game does not crash and the image is correct in both modes.
 
-### Split Scene Command List (developer test)
+### DLAA
 
-**[Dev] Split Scene Command List** (`Advanced` > **Graphics**, off by default) submits dgVoodoo2's D3D12 command list just before the scene is drawn to the display buffer, then reopens it with the same state. It changes no pixels. In the `DLAA` helper mode it splits before the first name plate or damage number instead, when there is one and **[Dev] Draw Nameplates After DLAA** is on.
+Steps marked **Debug build** need the Debug addon. Do not load a Debug `renodx-devkit.addon32` with the Release addon.
 
-1. Leave the setting off, start the game, and confirm the image, HDR, Prism and the UI are unchanged and `ReShade.log` has no `ffxi_split` line.
-2. Turn it on and restart the game. Then switch it `Off` and `On` while playing, and confirm the image does not change in town, outdoors, in combat, while zoning, in menus, after a window resize or alt-tab, and with the `Off` preset.
-3. Confirm `ReShade.log` has `ffxi_split` timing lines with `skips=0` and no errors, and that frame pacing with `relimiter.addon32` is unchanged. A `Skipped` line gives the reason a frame was not split.
+1. Start the game with **DLAA** off. Confirm the image, HDR, Prism and the UI are unchanged, and `ReShade.log` has no `ffxi_split` or `ffxi_helper` line.
+2. Turn **DLAA** on. Confirm the image does not change, the restart notice appears in **Graphics**, **Info** shows `Restart Needed`, and no helper runs. Turn it off and confirm the notice disappears.
+3. Turn it on and restart the game. Confirm `ReShade.log` has one `ffxi_helper: Ready` line, **Info** shows `Active` in a 3D scene, and there is no restart notice.
+4. Turn **DLAA** off and on several times while playing. Confirm the scene switches cleanly, the helper leaves Task Manager after each off, and a new `ffxi_helper: Ready` line appears after each on. No restart notice may appear.
+5. End `renodx-ffxi-helper.exe` in Task Manager while playing. Confirm the game continues with the original scene and no shaking, `ReShade.log` has one line about it, and **Info** shows `Helper Stopped`. Up to a few frames that were in flight can show an older scene. Turn **DLAA** off and on and confirm `Active` returns.
+6. Exit the game and confirm the helper is gone from Task Manager.
+7. Move `renodx-ffxi-helper.exe` away and start the game with **DLAA** on. Confirm the original scene, `Helper Stopped` and one error line.
+8. Select the `Off` preset, then use **Reset All** in `Preset #1`. Confirm **DLAA** stays on both times. Use **Reset Category** in **Graphics** and confirm it turns off.
+9. Confirm `ReShade.log` has `ffxi_split` timing lines with `skips=0` and no errors, and that frame pacing with `relimiter.addon32` is unchanged. A `Skipped` line gives the reason a frame was not split. `gpu_gap` covers the whole added GPU time: the copies, the helper's work and both waits.
+10. **Debug build**: set **Helper Mode** to `Copy`. Confirm the image is identical to **DLAA** off and panning the camera has no added lag in town, outdoors, in combat, while zoning, in menus and after a window resize or alt-tab.
+11. With `DevHelperMode=1` saved in `ReShade.ini`, start a Release build with **DLAA** on. Confirm the normal scene with DLAA, not the depth view.
+12. With **DLAA** off, confirm **DLAA Preset** is greyed out. Turn **DLAA** on and confirm the list has E, F, J, K, L and M, with K selected.
+13. With `nvngx_dlss.dll` 310.9.16, stand still and select each preset. Confirm at most a short pause, no black or old picture, and no lasting shaking. Confirm **Info** stays `Active`, and `renodx-ffxi-helper.log` has one `DLSS preset ... is ready` line with the right letter for each change. Every time must be well below 2000 ms, also with a `4096×4096` background.
+14. Change the preset several times in quick succession, also while the camera moves and while zoning. Confirm the helper keeps running.
+15. Select `F`, restart the game, and confirm `F` is still selected and the helper log starts with preset F only. Turn **DLAA** off and on and confirm the same.
+16. Use the new addon with a helper from before **DLAA Preset** was added. Confirm the original scene, `Helper Stopped`, and a protocol version line in the helper log. Repeat with the old addon and the new helper.
 
-### Helper Round Trip (developer test)
+### Debug Page (Debug builds)
 
-**[Dev] Helper Round Trip** (`Advanced` > **Graphics**, off by default) needs **[Dev] Split Scene Command List**. Between the two halves of the frame it copies the Scene Buffer to `renodx-ffxi-helper.exe`, which copies it back before the scene is drawn to the display buffer. It changes no pixels.
-
-1. Start the game with both settings on. Confirm `ReShade.log` has one `ffxi_helper: Ready` line. Without it, the round trip is not running. Look for an `ffxi_helper` error or a `Helper round trip skipped` line, and in `renodx-ffxi-helper.log` next to the helper.
-2. Confirm the image is identical and panning the camera has no added lag, in the same situations as the split test above.
-3. End `renodx-ffxi-helper.exe` in Task Manager while playing. Confirm the game continues with the original scene and `ReShade.log` has one line about it. Up to a few frames that were in flight can show an older scene.
-4. Turn the setting `Off` and `On`, and confirm a new `ffxi_helper: Ready` line.
-5. Exit the game and confirm the helper is gone from Task Manager.
-6. Compare the `ffxi_split` timing lines with the setting off and on. With it on, `gpu_gap` covers the whole added GPU time: the color and depth copies to the helper, the helper's work, both waits and the copy back to the Scene Buffer.
-7. Move `renodx-ffxi-helper.exe` away, start the game with both settings on, and confirm the original scene and one error line.
-
-### Helper Mode (developer test)
-
-**[Dev] Helper Mode** (`Advanced` > **Graphics**, `Copy` by default) needs both settings above. It selects what `renodx-ffxi-helper.exe` returns:
+**Helper Mode** (**Debug** page, `DLAA` by default) needs **DLAA**. It selects what `renodx-ffxi-helper.exe` returns:
 
 - **Copy**: the scene, unchanged.
 - **Depth Debug**: the scene depth. The far plane is magenta. Other surfaces go from black at 1 world unit from the camera to white at 1000.
-- **Motion Debug**: motion since the last frame. Dark gray is no motion. The color is the direction, and it is brighter and more saturated at higher speeds, up to 64 pixels per frame. White marks an invalid value. Scenery shows camera motion. With **[Dev] Object Motion Vectors** on, characters and moving scenery, such as doors, ships and windmills, show their own motion.
-- **DLAA**: the scene, anti-aliased by NVIDIA DLAA (Preset K). While it runs, the addon moves the viewport of Scene Buffer draws by less than half a pixel, differently in each frame. Without DLAA, the scene is unchanged and there is no movement. Name plates and damage numbers are drawn on top of the result, without the movement. Turn off **[Dev] Draw Nameplates After DLAA** (on by default) to send them through DLAA with the scene.
+- **Motion Debug**: motion since the last frame. Dark gray is no motion. The color is the direction, and it is brighter and more saturated at higher speeds, up to 64 pixels per frame. White marks an invalid value. Scenery shows camera motion. With **Object Motion Vectors** on, characters and moving scenery, such as doors, ships and windmills, show their own motion.
+- **DLAA**: the scene, anti-aliased by NVIDIA DLAA with the selected **DLAA Preset**. While it runs, the addon moves the viewport of Scene Buffer draws by less than half a pixel, differently in each frame. Without DLAA, the scene is unchanged and there is no movement. Name plates and damage numbers are drawn on top of the result, without the movement. Turn off **Nameplates After DLAA** (on by default) to send them through DLAA with the scene.
 
-**[Dev] Object Motion Vectors** (`Advanced` > **Graphics**, on by default) works in `Motion Debug` and `DLAA`. Characters and other models that the game animates on the CPU then also write motion vectors to a texture, and so does scenery that moves, such as doors, ships, lifts and windmills. The helper uses them instead of camera motion where the model is visible. They include walking and animation. `ReShade.log` has these `ffxi_motion` lines:
+**Object Motion Vectors** (**Debug** page, on by default) works in `Motion Debug` and `DLAA`. Characters and other models that the game animates on the CPU then also write motion vectors to a texture, and so does scenery that moves, such as doors, ships, lifts and windmills. The helper uses them instead of camera motion where the model is visible. They include walking and animation. `ReShade.log` has these `ffxi_motion` lines:
 
 - `Motion vectors for vertex shader ... with pixel shader ...`: a shader pair that writes motion vectors, once per pipeline.
 - `No motion vectors for vertex shader ... with pixel shader ...`: a pair that keeps the game's own shaders, with the reason.
@@ -185,11 +187,11 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 
 The addon reads the view and projection matrices from the first scene draw that has a complete camera, and copies the scene depth buffer to a texture shared with the helper. A frame without a camera or without depth is shown unchanged. This is expected on the first frames. `no_camera` in the `ffxi_split` timing lines counts the frames without a camera.
 
-1. Start the game with both settings above on and **[Dev] Helper Mode** at `Copy`. Confirm the image is unchanged and `ReShade.log` has no `Scene depth skipped` or `The scene depth buffer is` line.
+1. Start the game with **DLAA** on and **Helper Mode** at `Copy`. Confirm the image is unchanged and `ReShade.log` has no `Scene depth skipped` or `The scene depth buffer is` line.
 2. Select `Depth Debug`. Confirm distant scenery has clean shading that is not blank, flickering or overwritten by shadows. Note whether the sky is magenta.
 3. Select `Motion Debug`. Stand still and confirm the screen is an even dark gray. Pan the camera in each direction and confirm the scenery and sky light up smoothly, with the opposite color for the opposite direction and no white pixels.
 4. Zone or teleport in `Motion Debug`. Confirm at most a brief return to dark gray, with no motion colors that stay.
-5. End `renodx-ffxi-helper.exe` in Task Manager in `Motion Debug`. Confirm the original scene returns, then turn **[Dev] Helper Round Trip** `Off` and `On` and confirm the debug view returns.
+5. End `renodx-ffxi-helper.exe` in Task Manager in `Motion Debug`. Confirm the original scene returns, then turn **DLAA** `Off` and `On` and confirm the debug view returns.
 6. Compare `gpu_gap_avg` in the `ffxi_split` timing lines between the modes at `3840×2160`.
 7. Copy `nvngx_dlss.dll` next to the helper, restart the game and select `DLAA`. Confirm `renodx-ffxi-helper.log` has `DLAA is available` and `ReShade.log` has `DLAA available`.
 8. Stand still and switch between `Copy` and `DLAA`. Confirm jagged scenery edges become smooth without shaking, blur or a shifted border, and that lanterns, spells and the sky keep their brightness. Confirm the interface does not move.
@@ -201,8 +203,8 @@ The addon reads the view and projection matrices from the first scene draw that 
 14. In `DLAA`, fight and confirm damage numbers are sharp and scenery stays anti-aliased while they show. Check the `misses DLAA` lines in `ReShade.log`, and note any shader pair other than the effect particles in **Known Limitations**.
 15. In `DLAA`, turn the camera so that names appear and disappear, and confirm no flash, shake or old picture. Confirm the `ffxi_split` timing lines still have `skips=0` and there is no `Scene text goes through DLAA` line.
 16. With names on screen in `DLAA`, repeat steps 10 to 12.
-17. In `DLAA`, turn **[Dev] Draw Nameplates After DLAA** off and on. Confirm names get softer and then sharp again, with no flash or shake. Confirm the setting is locked in the other modes.
-18. In `Motion Debug`, stand still and watch characters walk by. With **[Dev] Object Motion Vectors** on, confirm they have color and their surroundings are dark gray. Turn it off and confirm they are dark gray too.
+17. In `DLAA`, turn **Nameplates After DLAA** off and on. Confirm names get softer and then sharp again, with no flash or shake. Confirm the setting is locked in the other modes.
+18. In `Motion Debug`, stand still and watch characters walk by. With **Object Motion Vectors** on, confirm they have color and their surroundings are dark gray. Turn it off and confirm they are dark gray too.
 19. In `Motion Debug` with the setting on, run with your own character and follow it with the camera. Confirm it is close to dark gray and the ground has color.
 20. In `DLAA`, watch walking and fighting characters with the setting off and on. Confirm they smear less with it on, do not flicker, and that scenery looks the same.
 21. With the setting on, repeat step 10 and end the helper as in step 11. Confirm no wrong motion or old picture stays.
@@ -211,8 +213,8 @@ The addon reads the view and projection matrices from the first scene draw that 
 24. Stand still at the windmills in Jeuno in `Motion Debug` with the setting on. Confirm sails and wheels have color that is brighter toward the tips, while their towers and surroundings stay dark gray, and that a wheel that stops turns dark gray. Confirm `scenery_patched` is above 0 and close to `scenery_moving`, and `scenery_unsure` is near 0. Select `DLAA` and confirm the sails smear less than with the setting off.
 25. In `Motion Debug`, stand still and watch a door, a lift and a ship move. Confirm they have color while their surroundings stay dark gray, and that `scenery_moving` is 0 when nothing moves.
 26. Open the **Info** page and check the **DLAA** row:
-    - With **[Dev] Helper Mode** at `Copy`, or either setting above it off, confirm `Off`.
-    - Start the game with **[Dev] Split Scene Command List** off, turn it on and select `DLAA` with **[Dev] Helper Round Trip** on. Confirm `Restart Needed`.
-    - Restart with all three settings on. Confirm `Waiting for 3D Scene` until a 3D scene is shown, perhaps `Starting` for a moment, and then a steady `Active` in town, in combat and while the camera moves.
-    - End `renodx-ffxi-helper.exe` in Task Manager while a 3D scene is shown. Confirm `Helper Stopped`. Turn **[Dev] Helper Round Trip** `Off` and `On` and confirm `Active` returns.
+    - With **Helper Mode** at `Copy`, or **DLAA** off, confirm `Off`.
+    - Start the game with **DLAA** off and turn it on. Confirm `Restart Needed`.
+    - Restart with **DLAA** on and **Helper Mode** at `DLAA`. Confirm `Waiting for 3D Scene` until a 3D scene is shown, perhaps `Starting` for a moment, and then a steady `Active` in town, in combat and while the camera moves.
+    - End `renodx-ffxi-helper.exe` in Task Manager while a 3D scene is shown. Confirm `Helper Stopped`. Turn **DLAA** `Off` and `On` and confirm `Active` returns.
     - Close the game, move `nvngx_dlss.dll` away and start the game. Confirm `Unavailable` once a 3D scene is shown. Put the file back afterward.
