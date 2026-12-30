@@ -620,6 +620,31 @@ bool DrawDisplayCopy(reshade::api::command_list* cmd_list, const InterfaceListSt
   return true;
 }
 
+// A color as blend factor would be scaled twice, or not at all.
+bool HasColorBlendFactor(const reshade::api::blend_desc& blend_desc) {
+  const auto is_color = [](reshade::api::blend_factor factor) {
+    return factor == reshade::api::blend_factor::source_color
+           || factor == reshade::api::blend_factor::one_minus_source_color
+           || factor == reshade::api::blend_factor::dest_color
+           || factor == reshade::api::blend_factor::one_minus_dest_color;
+  };
+  return is_color(blend_desc.source_color_blend_factor[0]) || is_color(blend_desc.dest_color_blend_factor[0]);
+}
+
+// For a bound INTERFACE_FILL_PS_HASH pipeline. An unknown pipeline counts as unsupported.
+bool IsInterfaceFillBlendSupported(reshade::api::command_list* cmd_list,
+                                   renodx::utils::state::CommandListStateCache* cache = nullptr) {
+  const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
+      cmd_list, reshade::api::pipeline_stage::pixel_shader, cache);
+  if (pipeline_info == nullptr) return false;
+  for (const auto& subobject : pipeline_info->details.subobjects) {
+    if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
+    const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
+    return blend_desc == nullptr || !blend_desc->blend_enable[0] || !HasColorBlendFactor(*blend_desc);
+  }
+  return true;
+}
+
 bool OnInterfaceLayer(reshade::api::command_list* cmd_list) {
   ffxi_performance::DrawCallbackTimer timer(ffxi_performance::DRAW_CALLBACK_INTERFACE);
   auto* list = renodx::utils::data::Get<InterfaceListState>(cmd_list);
@@ -634,7 +659,11 @@ bool OnInterfaceLayer(reshade::api::command_list* cmd_list) {
             || (!is_ui_headroom_blocked.load(std::memory_order_relaxed)
                 && ui_headroom_pause_frames.load(std::memory_order_relaxed) == 0u))
         && list->has_viewport && list->has_scissor_rect
-        && list->topology != reshade::api::primitive_topology::undefined) {
+        && list->topology != reshade::api::primitive_topology::undefined
+        // ON_INTERFACE_DRAW runs first and has already closed an open copy for an unsupported fill. Do not reopen it.
+        && (renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::pixel_shader)
+                != INTERFACE_FILL_PS_HASH
+            || IsInterfaceFillBlendSupported(cmd_list))) {
       bool is_supported = false;
       renodx::utils::resource::GetLiveResourceInfo(
           list->target, [&](const renodx::utils::resource::ResourceInfo& info) {
@@ -1313,17 +1342,6 @@ bool OnCreateSampler(reshade::api::device* device, reshade::api::sampler_desc& d
   return true;
 }
 
-// A color as blend factor would be scaled twice, or not at all.
-bool HasColorBlendFactor(const reshade::api::blend_desc& blend_desc) {
-  const auto is_color = [](reshade::api::blend_factor factor) {
-    return factor == reshade::api::blend_factor::source_color
-           || factor == reshade::api::blend_factor::one_minus_source_color
-           || factor == reshade::api::blend_factor::dest_color
-           || factor == reshade::api::blend_factor::one_minus_dest_color;
-  };
-  return is_color(blend_desc.source_color_blend_factor[0]) || is_color(blend_desc.dest_color_blend_factor[0]);
-}
-
 bool OnCreatePipeline(reshade::api::device* device,
                       reshade::api::pipeline_layout layout,
                       uint32_t subobject_count,
@@ -1620,16 +1638,8 @@ constexpr auto ON_INTERFACE_DRAW = []<typename Context>
       cmd_list, reshade::api::pipeline_stage::pixel_shader, &context.bound_state_cache);
 
   const auto is_supported_interface_fill = [&] {
-    if (pixel_shader_hash != INTERFACE_FILL_PS_HASH) return false;
-    const auto* pipeline_info = renodx::utils::state::GetBoundPipelineInfo(
-        cmd_list, reshade::api::pipeline_stage::pixel_shader, &context.bound_state_cache);
-    if (pipeline_info == nullptr) return false;
-    for (const auto& subobject : pipeline_info->details.subobjects) {
-      if (subobject.type != reshade::api::pipeline_subobject_type::blend_state) continue;
-      const auto* blend_desc = static_cast<const reshade::api::blend_desc*>(subobject.data);
-      return blend_desc == nullptr || !blend_desc->blend_enable[0] || !HasColorBlendFactor(*blend_desc);
-    }
-    return true;
+    return pixel_shader_hash == INTERFACE_FILL_PS_HASH
+           && IsInterfaceFillBlendSupported(cmd_list, &context.bound_state_cache);
   };
 
   if (list->display_copy.has_value() && list->display_copy->display.handle == list->target.handle) {
