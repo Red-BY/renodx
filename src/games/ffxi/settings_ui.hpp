@@ -29,7 +29,14 @@
 namespace ffxi_ui {
 
 // A section that does not match a category name is shown in the first category.
-constexpr const char* CATEGORIES[] = {"HDR", "Graphics", "Info"};
+constexpr const char* CATEGORIES[] = {
+    "HDR",
+    "Graphics",
+    "Info",
+#ifndef NDEBUG
+    "Debug",
+#endif
+};
 // Shows status instead of settings.
 constexpr size_t INFO_CATEGORY = 2u;
 
@@ -326,8 +333,7 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
           break;
         case ffxi_split::DlaaStatus::HELPER_FAILED:
           draw_status_row("DLAA", THEME_STATUS_WARNING, "Helper Stopped",
-                          "Turn [Dev] Helper Round Trip off and on in Graphics. "
-                          "If this returns, check ReShade.log.");
+                          "Turn DLAA off and on in Graphics. If this returns, check ReShade.log.");
           break;
         case ffxi_split::DlaaStatus::STARTING:
           draw_status_row("DLAA", THEME_TEXT_DIM, "Starting", nullptr);

@@ -250,6 +250,8 @@ struct SplitState {
       depth_buffer_usages;
   std::atomic<bool> is_tracking_depth = false;
   ffxi_helper::HelperMode helper_mode = ffxi_helper::HelperMode::COPY;
+  // Set on every present, so that all splits of a frame use the same one.
+  ffxi_helper::DlssPreset dlss_preset = ffxi_helper::DlssPreset::K;
   bool has_submitted_since_present = false;
   bool has_submitted_before_present = false;
 
@@ -1425,8 +1427,12 @@ static bool OnDrawIndexed(reshade::api::command_list* cmd_list,
 }
 
 // Call on every present. Stops the helper when the round trip is off, and releases its objects once the GPU is done.
-static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion, bool use_dlaa) {
+static void UpdateHelperRoundTrip(bool is_enabled,
+                                  bool use_object_motion,
+                                  bool use_dlaa,
+                                  ffxi_helper::DlssPreset dlss_preset) {
   const std::unique_lock lock(split_state.mutex);
+  split_state.dlss_preset = dlss_preset;
   if (!is_enabled) {
     split_state.scene_buffer_handle.store(0u, std::memory_order_relaxed);
     split_state.logged_skip_reasons &=
@@ -1683,7 +1689,7 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion, bool 
 
 // Call before the final blit draw, and in DLAA mode before each scene text draw. Only the first text draw of a frame can
 // split. Returns true when the list was split and its state restored. scene_buffer is the bound render target at scene
-// text. At the blit it is the blit's source, or null when the helper round trip is off.
+// text. At the blit it is the blit's source, or null when that is unknown.
 static bool TrySplit(reshade::api::command_list* cmd_list,
                      SplitPoint point,
                      reshade::api::resource scene_buffer,
@@ -1759,9 +1765,9 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
     return skip_frame(SKIP_REASON_OPEN_RENDER_PASS, "a render pass is open.");
   }
   const auto snapshot = renodx::utils::state::GetSnapshot(cmd_list);
-  if (!snapshot.has_value()) {
-    return skip_frame(SKIP_REASON_NO_SNAPSHOT,
-                      "state tracking is off. Restart the game with [Dev] Split Scene Command List on.");
+  // Another addon can turn on the shared snapshots, but this addon's own events are added only at launch.
+  if (!renodx::utils::state::use_snapshot || !snapshot.has_value()) {
+    return skip_frame(SKIP_REASON_NO_SNAPSHOT, "state tracking is off. Restart the game with DLAA on.");
   }
 
   const auto get_root_layout = [cmd_list](renodx::utils::state::PipelineBindPoint bind_point,
@@ -1888,7 +1894,8 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       // ReShade usages that include shader_resource_pixel, and render_target, have the same values as the D3D12
       // states.
       scene_buffer_state = static_cast<D3D12_RESOURCE_STATES>(split_state.scene_buffer_usage);
-      use_helper = ffxi_helper_bridge::PrepareFrame(native_device, static_cast<uint32_t>(desc.Width), desc.Height);
+      use_helper = ffxi_helper_bridge::PrepareFrame(native_device, static_cast<uint32_t>(desc.Width), desc.Height,
+                                                    split_state.dlss_preset);
     }
   }
   if (is_text_split && !use_helper) return false;
@@ -1897,6 +1904,7 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       .mode = static_cast<uint32_t>(mode),
       .jitter_x = jitter_x,
       .jitter_y = jitter_y,
+      .dlss_preset = static_cast<uint32_t>(split_state.dlss_preset),
   };
   ID3D12Resource* native_depth_buffer = nullptr;
   auto depth_buffer_state = D3D12_RESOURCE_STATE_COMMON;
@@ -2107,7 +2115,7 @@ static void Use(DWORD fdw_reason) {
       reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
       reshade::register_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
       reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
-      // On only when the split setting was on at launch.
+      // On only when DLAA was on at launch.
       if (renodx::utils::state::use_snapshot) {
         reshade::register_event<reshade::addon_event::init_resource>(OnInitResource);
         reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);

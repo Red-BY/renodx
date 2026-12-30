@@ -71,6 +71,15 @@ constexpr uint32_t INTERFACE_COMPOSITE_PS_HASH = 0x41CE20BCu;
 constexpr uint32_t UI_HEADROOM_PAUSE_FRAMES = 60u;
 // Indexed by the Anisotropic Filtering setting. The first entry is Off.
 constexpr float ANISOTROPY_LEVELS[] = {0.f, 4.f, 8.f, 16.f};
+// Indexed by the DLAA Preset setting. The index is saved, so add new presets at the end.
+constexpr ffxi_helper::DlssPreset DLSS_PRESETS[] = {
+    ffxi_helper::DlssPreset::E,
+    ffxi_helper::DlssPreset::F,
+    ffxi_helper::DlssPreset::J,
+    ffxi_helper::DlssPreset::K,
+    ffxi_helper::DlssPreset::L,
+    ffxi_helper::DlssPreset::M,
+};
 
 ShaderInjectData shader_injection;
 
@@ -242,52 +251,46 @@ bool IsHeadroomWanted() {
 // changing it cannot mix old and new state in one session.
 float active_anisotropic_filtering = 0.f;
 
-auto* split_scene_command_list_setting = new renodx::utils::settings::Setting{
-    .key = "DevSplitSceneCommandList",
+auto* dlaa_setting = new renodx::utils::settings::Setting{
+    .key = "DLAA",
     .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
     .default_value = 0.f,
-    .can_reset = false,
-    .label = "[Dev] Split Scene Command List",
+    .label = "DLAA",
     .section = "Graphics",
-    .tooltip = "Developer test. Submits the 3D scene to the GPU before the interface is drawn. The image should not change.\n"
-               "If this was off when the game started, restart the game after turning it on.",
+    .tooltip = "Smooths jagged edges in the 3D scene with NVIDIA DLAA.\n"
+               "Needs an NVIDIA RTX GPU, renodx-ffxi-helper.exe and nvngx_dlss.dll.",
     .is_global = true,
-    .is_visible = []() { return current_settings_mode >= 2.f; },
 };
 
-auto* helper_round_trip_setting = new renodx::utils::settings::Setting{
-    .key = "DevHelperRoundTrip",
-    .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
-    .default_value = 0.f,
-    .can_reset = false,
-    .label = "[Dev] Helper Round Trip",
+auto* dlaa_preset_setting = new renodx::utils::settings::Setting{
+    .key = "DLAAPreset",
+    .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+    .default_value = 3.f,
+    .label = "DLAA Preset",
     .section = "Graphics",
-    .tooltip = "Developer test. Sends the 3D scene through renodx-ffxi-helper.exe and back. The image should not change.\n"
-               "Needs [Dev] Split Scene Command List. If the helper stopped, turn this off and on to try again.",
-    .is_enabled = []() { return split_scene_command_list_setting->GetValue() != 0.f; },
+    .tooltip = "Selects the DLSS model for DLAA. Transformer models are newer than CNN models.\n"
+               "The game can pause briefly after a change.",
+    .labels = {"E (CNN)", "F (CNN)", "J (Transformer)", "K (Transformer)", "L (Transformer)", "M (Transformer)"},
+    .is_enabled = []() { return dlaa_setting->GetValue() != 0.f; },
     .is_global = true,
-    .is_visible = []() { return current_settings_mode >= 2.f; },
 };
 
+#ifndef NDEBUG
 auto* helper_mode_setting = new renodx::utils::settings::Setting{
     .key = "DevHelperMode",
     .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-    .default_value = 0.f,
+    .default_value = static_cast<float>(ffxi_helper::HelperMode::DLAA),
     .can_reset = false,
-    .label = "[Dev] Helper Mode",
-    .section = "Graphics",
-    .tooltip = "Developer test. Selects what the helper returns.\n"
+    .label = "Helper Mode",
+    .section = "Debug",
+    .tooltip = "Selects what the helper returns.\n"
                "Copy returns the 3D scene unchanged.\n"
                "Depth Debug shows the scene depth. The farthest depth is magenta.\n"
-               "Motion Debug shows camera and character motion. The color is the direction and the brightness is the speed.\n"
-               "DLAA anti-aliases the 3D scene. It needs an NVIDIA RTX GPU and nvngx_dlss.dll beside the helper.\n"
-               "Needs [Dev] Helper Round Trip.",
+               "Motion Debug shows motion. The color is the direction and the brightness is the speed.\n"
+               "Needs DLAA.",
     .labels = {"Copy", "Depth Debug", "Motion Debug", "DLAA"},
-    .is_enabled = []() {
-      return split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f;
-    },
+    .is_enabled = []() { return dlaa_setting->GetValue() != 0.f; },
     .is_global = true,
-    .is_visible = []() { return current_settings_mode >= 2.f; },
 };
 
 auto* nameplates_after_dlaa_setting = new renodx::utils::settings::Setting{
@@ -295,17 +298,15 @@ auto* nameplates_after_dlaa_setting = new renodx::utils::settings::Setting{
     .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
     .default_value = 1.f,
     .can_reset = false,
-    .label = "[Dev] Draw Nameplates After DLAA",
-    .section = "Graphics",
-    .tooltip = "Developer test. Keeps character names and damage numbers as sharp and bright as without DLAA.\n"
-               "Off sends them through DLAA with the 3D scene, which makes them softer.\n"
-               "Needs [Dev] Helper Mode at DLAA.",
+    .label = "Nameplates After DLAA",
+    .section = "Debug",
+    .tooltip = "Off sends character names and damage numbers through DLAA with the 3D scene.\n"
+               "Needs Helper Mode at DLAA.",
     .is_enabled = []() {
-      return split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f
+      return dlaa_setting->GetValue() != 0.f
              && helper_mode_setting->GetValue() == static_cast<float>(ffxi_helper::HelperMode::DLAA);
     },
     .is_global = true,
-    .is_visible = []() { return current_settings_mode >= 2.f; },
 };
 
 auto* object_motion_setting = new renodx::utils::settings::Setting{
@@ -313,19 +314,27 @@ auto* object_motion_setting = new renodx::utils::settings::Setting{
     .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
     .default_value = 1.f,
     .can_reset = false,
-    .label = "[Dev] Object Motion Vectors",
-    .section = "Graphics",
-    .tooltip = "Developer test. Lets DLAA and Motion Debug follow how characters and moving scenery move.\n"
-               "Needs [Dev] Helper Mode at Motion Debug or DLAA.",
+    .label = "Object Motion Vectors",
+    .section = "Debug",
+    .tooltip = "Lets DLAA and Motion Debug follow how characters and moving scenery move.\n"
+               "Needs Helper Mode at Motion Debug or DLAA.",
     .is_enabled = []() {
       const float helper_mode = helper_mode_setting->GetValue();
-      return split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f
+      return dlaa_setting->GetValue() != 0.f
              && (helper_mode == static_cast<float>(ffxi_helper::HelperMode::DEBUG_MOTION)
                  || helper_mode == static_cast<float>(ffxi_helper::HelperMode::DLAA));
     },
     .is_global = true,
-    .is_visible = []() { return current_settings_mode >= 2.f; },
 };
+#endif
+
+ffxi_helper::HelperMode GetHelperMode() {
+#ifndef NDEBUG
+  return static_cast<ffxi_helper::HelperMode>(static_cast<uint32_t>(helper_mode_setting->GetValue()));
+#else
+  return ffxi_helper::HelperMode::DLAA;
+#endif
+}
 
 // Must be the callback of every shader that reads custom_scene_text_mode, so no draw sees a stale value.
 bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
@@ -337,7 +346,11 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   if (vertex_shader_hash != ffxi_split::SCREEN_SPACE_VS_HASH) return true;
 
   shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_ALPHA;
-  if (nameplates_after_dlaa_setting->GetValue() != 0.f && nameplates_after_dlaa_setting->is_enabled()) {
+  bool use_text_split = dlaa_setting->GetValue() != 0.f && GetHelperMode() == ffxi_helper::HelperMode::DLAA;
+#ifndef NDEBUG
+  use_text_split = use_text_split && nameplates_after_dlaa_setting->GetValue() != 0.f;
+#endif
+  if (use_text_split) {
     const auto target = renodx::utils::resource::GetResourceFromView(
         cmd_list->get_device(), renodx::utils::state::GetRenderTarget(cmd_list, 0u));
     ffxi_split::TrySplit(cmd_list, ffxi_split::SplitPoint::SCENE_TEXT, target, ffxi_helper::HelperMode::DLAA);
@@ -750,13 +763,10 @@ renodx::mods::shader::CustomShaders custom_shaders = {
         if (is_screen_space && (is_source_upgraded || !is_source_known)) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_DISPLAY;
           display_buffer_handle.store(target.handle, std::memory_order_relaxed);
-          if (source.handle != 0u && split_scene_command_list_setting->GetValue() != 0.f) {
+          if (source.handle != 0u && dlaa_setting->GetValue() != 0.f) {
             // An unknown source may no longer exist, so only a known one is passed on.
-            const bool use_helper = is_source_upgraded && helper_round_trip_setting->GetValue() != 0.f;
-            const auto helper_mode = static_cast<ffxi_helper::HelperMode>(
-                static_cast<uint32_t>(helper_mode_setting->GetValue()));
             ffxi_split::TrySplit(cmd_list, ffxi_split::SplitPoint::SCENE_BLIT,
-                                 (use_helper ? source : reshade::api::resource{0u}), helper_mode);
+                                 (is_source_upgraded ? source : reshade::api::resource{0u}), GetHelperMode());
           }
         } else if (!is_source_upgraded) {
           shader_injection.custom_is_scene_blit = SCENE_BLIT_MODE_SDR;
@@ -1099,11 +1109,13 @@ renodx::utils::settings::Settings settings = {
         .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_RENO_DRT; },
     },
     anisotropic_filtering_setting,
-    split_scene_command_list_setting,
-    helper_round_trip_setting,
+    dlaa_setting,
+    dlaa_preset_setting,
+#ifndef NDEBUG
     helper_mode_setting,
     nameplates_after_dlaa_setting,
     object_motion_setting,
+#endif
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::LABEL,
         .can_reset = false,
@@ -1111,7 +1123,8 @@ renodx::utils::settings::Settings settings = {
         .section = "Graphics",
         .labels = {"Restart the game to apply your changes."},
         .is_visible = []() {
-          return anisotropic_filtering_setting->GetValue() != active_anisotropic_filtering;
+          return anisotropic_filtering_setting->GetValue() != active_anisotropic_filtering
+                 || (dlaa_setting->GetValue() != 0.f && !renodx::utils::state::use_snapshot);
         },
     },
 };
@@ -1215,10 +1228,13 @@ void OnPresent(reshade::api::command_queue* queue,
                                                             std::memory_order_relaxed)) {
   }
 
-  ffxi_split::UpdateHelperRoundTrip(
-      split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f,
-      object_motion_setting->GetValue() != 0.f,
-      helper_mode_setting->GetValue() == static_cast<float>(ffxi_helper::HelperMode::DLAA));
+  bool use_object_motion = true;
+#ifndef NDEBUG
+  use_object_motion = object_motion_setting->GetValue() != 0.f;
+#endif
+  ffxi_split::UpdateHelperRoundTrip(dlaa_setting->GetValue() != 0.f, use_object_motion,
+                                    GetHelperMode() == ffxi_helper::HelperMode::DLAA,
+                                    DLSS_PRESETS[static_cast<size_t>(dlaa_preset_setting->GetValue())]);
 
   if (swapchain == nullptr || !renodx::mods::swapchain::IsUpgraded(swapchain)) return;
 
@@ -1851,7 +1867,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     active_anisotropic_filtering = anisotropic_filtering_setting->GetValue();
-    if (split_scene_command_list_setting->GetValue() != 0.f) {
+    if (dlaa_setting->GetValue() != 0.f) {
       renodx::utils::state::use_snapshot = true;
       for (auto& [shader_hash, custom_shader] : custom_shaders) {
         custom_shader.get_replacement_pipeline = &ffxi_split::GetMotionPipeline;

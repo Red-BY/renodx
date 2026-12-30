@@ -44,6 +44,19 @@ constexpr double CAMERA_CUT_DISTANCE = 25.;
 constexpr double CAMERA_CUT_FORWARD_DOT = 0.5;
 constexpr double PROJECTION_CHANGE_THRESHOLD = 1e-3;
 
+// NVIDIA numbers its presets consecutively, so these also check E, whose name is deprecated.
+static_assert(static_cast<uint32_t>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default) == 0u);
+static_assert(static_cast<uint32_t>(NVSDK_NGX_DLSS_Hint_Render_Preset_F)
+              == static_cast<uint32_t>(ffxi_helper::DlssPreset::F));
+static_assert(static_cast<uint32_t>(NVSDK_NGX_DLSS_Hint_Render_Preset_J)
+              == static_cast<uint32_t>(ffxi_helper::DlssPreset::J));
+static_assert(static_cast<uint32_t>(NVSDK_NGX_DLSS_Hint_Render_Preset_K)
+              == static_cast<uint32_t>(ffxi_helper::DlssPreset::K));
+static_assert(static_cast<uint32_t>(NVSDK_NGX_DLSS_Hint_Render_Preset_L)
+              == static_cast<uint32_t>(ffxi_helper::DlssPreset::L));
+static_assert(static_cast<uint32_t>(NVSDK_NGX_DLSS_Hint_Render_Preset_M)
+              == static_cast<uint32_t>(ffxi_helper::DlssPreset::M));
+
 // Never rewritten after creation, so every frame in flight can use them.
 enum DescriptorIndex : uint32_t {
   DESCRIPTOR_INDEX_DEPTH_SRV,
@@ -424,13 +437,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   // Null when DLAA is unavailable.
   NVSDK_NGX_Handle* dlss_feature = nullptr;
   // Call only when the GPU is done with the feature.
-  const auto release_dlss = [&] {
-    if (dlss_feature != nullptr) {
-      if (const auto release_result = NVSDK_NGX_D3D12_ReleaseFeature(dlss_feature); NVSDK_NGX_FAILED(release_result)) {
-        log(std::format("DLSS feature release failed, NGX result={:#010x}.", static_cast<uint32_t>(release_result)));
-      }
-      dlss_feature = nullptr;
+  const auto release_dlss_feature = [&] {
+    if (dlss_feature == nullptr) return;
+    if (const auto release_result = NVSDK_NGX_D3D12_ReleaseFeature(dlss_feature); NVSDK_NGX_FAILED(release_result)) {
+      log(std::format("DLSS feature release failed, NGX result={:#010x}.", static_cast<uint32_t>(release_result)));
     }
+    dlss_feature = nullptr;
+  };
+  // Call only when the GPU is done with the feature.
+  const auto release_dlss = [&] {
+    release_dlss_feature();
     if (dlss_parameters != nullptr) {
       NVSDK_NGX_D3D12_DestroyParameters(dlss_parameters);
       dlss_parameters = nullptr;
@@ -441,6 +457,50 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
       }
       is_ngx_initialized = false;
     }
+  };
+  // Call only when the GPU is idle and there is no feature. Waits until the new feature can be used. Returns errors of
+  // Direct3D, and sets *ngx_result to the result of NGX.
+  const auto create_dlss_feature = [&](uint32_t preset, NVSDK_NGX_Result* ngx_result) -> HRESULT {
+    const auto start = std::chrono::steady_clock::now();
+    HRESULT create_result = slots[0].allocator->Reset();
+    if (SUCCEEDED(create_result)) {
+      create_result = list->Reset(slots[0].allocator.Get(), nullptr);
+    }
+    if (FAILED(create_result)) return create_result;
+    dlss_parameters->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, static_cast<unsigned int>(preset));
+    NVSDK_NGX_DLSS_Create_Params create_params = {
+        .Feature = {
+            .InWidth = width,
+            .InHeight = height,
+            .InTargetWidth = width,
+            .InTargetHeight = height,
+            .InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_DLAA,
+        },
+        .InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+                                | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure,
+    };
+    *ngx_result = NGX_D3D12_CREATE_DLSS_EXT(list.Get(), 1u, 1u, &dlss_feature, dlss_parameters, &create_params);
+    create_result = list->Close();
+    if (FAILED(create_result) || NVSDK_NGX_FAILED(*ngx_result)) return create_result;
+
+    ID3D12CommandList* const creation_lists[] = {list.Get()};
+    queue->ExecuteCommandLists(1u, creation_lists);
+    ComPtr<ID3D12Fence> creation_fence;
+    create_result = device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&creation_fence));
+    if (SUCCEEDED(create_result)) {
+      create_result = queue->Signal(creation_fence.Get(), 1u);
+    }
+    if (SUCCEEDED(create_result)) {
+      create_result = creation_fence->SetEventOnCompletion(1u, fence_event);
+    }
+    if (SUCCEEDED(create_result) && WaitForSingleObject(fence_event, ALLOCATOR_WAIT_TIMEOUT_MS) != WAIT_OBJECT_0) {
+      create_result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    if (SUCCEEDED(create_result)) {
+      log(std::format("DLSS preset {} is ready after {:.0f}ms.", static_cast<char>('A' + preset - 1u),
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()));
+    }
+    return create_result;
   };
 
   // NGX writes its logs here. The helper's folder is the game's, so NGX must not fall back to it.
@@ -483,40 +543,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     if (NVSDK_NGX_SUCCEED(ngx_result)) {
       operation = "DLSS feature creation";
-      result = list->Reset(slots[0].allocator.Get(), nullptr);
-      if (FAILED(result)) return fail("Command list reset", result);
-      dlss_parameters->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
-                           static_cast<unsigned int>(NVSDK_NGX_DLSS_Hint_Render_Preset_K));
-      NVSDK_NGX_DLSS_Create_Params create_params = {
-          .Feature = {
-              .InWidth = width,
-              .InHeight = height,
-              .InTargetWidth = width,
-              .InTargetHeight = height,
-              .InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_DLAA,
-          },
-          .InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
-                                  | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure,
-      };
-      ngx_result = NGX_D3D12_CREATE_DLSS_EXT(list.Get(), 1u, 1u, &dlss_feature, dlss_parameters, &create_params);
-      result = list->Close();
-      if (FAILED(result)) return fail("Command list close", result);
+      result = create_dlss_feature(init.dlss_preset, &ngx_result);
+      if (FAILED(result)) return fail("DLSS feature creation", result);
     }
     if (NVSDK_NGX_SUCCEED(ngx_result)) {
-      ID3D12CommandList* const creation_lists[] = {list.Get()};
-      queue->ExecuteCommandLists(1u, creation_lists);
-      ComPtr<ID3D12Fence> creation_fence;
-      result = device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&creation_fence));
-      if (SUCCEEDED(result)) {
-        result = queue->Signal(creation_fence.Get(), 1u);
-      }
-      if (SUCCEEDED(result)) {
-        result = creation_fence->SetEventOnCompletion(1u, fence_event);
-      }
-      if (SUCCEEDED(result) && WaitForSingleObject(fence_event, ALLOCATOR_WAIT_TIMEOUT_MS) != WAIT_OBJECT_0) {
-        result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-      }
-      if (FAILED(result)) return fail("Waiting for the DLSS feature", result);
       log(std::format(
           "DLAA is available. NGX started in {:.0f}ms.",
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dlss_start).count()));
@@ -535,6 +565,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   // The camera of the last frame when it can be used for motion vectors.
   std::optional<Camera> previous_camera;
   auto previous_mode = ffxi_helper::HelperMode::COPY;
+  uint32_t dlss_preset = init.dlss_preset;
   uint64_t last_frame_value = ffxi_helper::FIRST_FRAME_FENCE_VALUE - 1u;
   for (uint32_t slot_index = 0u;; slot_index = (slot_index + 1u) % ALLOCATOR_RING_SIZE) {
     ffxi_helper::FrameMessage frame = {};
@@ -550,6 +581,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         || (mode != ffxi_helper::HelperMode::DEBUG_DEPTH && mode != ffxi_helper::HelperMode::DEBUG_MOTION
             && (mode != ffxi_helper::HelperMode::DLAA || dlss_feature == nullptr))) {
       mode = ffxi_helper::HelperMode::COPY;
+    }
+
+    if (mode == ffxi_helper::HelperMode::DLAA && frame.dlss_preset != dlss_preset) {
+      result = wait_for_frame(last_frame_value, ALLOCATOR_WAIT_TIMEOUT_MS);
+      if (FAILED(result)) return fail("Waiting for the last frame", result);
+      release_dlss_feature();
+      auto ngx_result = NVSDK_NGX_Result_Success;
+      result = create_dlss_feature(frame.dlss_preset, &ngx_result);
+      if (SUCCEEDED(result) && NVSDK_NGX_FAILED(ngx_result)) {
+        result = static_cast<HRESULT>(ngx_result);
+      }
+      // Ends the helper, so that the addon stops the jitter.
+      if (FAILED(result)) return fail(std::format("Creating DLSS preset {}", frame.dlss_preset), result);
+      dlss_preset = frame.dlss_preset;
+      // Starts a new history.
+      previous_camera.reset();
     }
 
     ShaderConstants constants = {
