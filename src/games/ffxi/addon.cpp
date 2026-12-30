@@ -887,6 +887,14 @@ renodx::utils::settings::Settings settings = {
         .labels = {"Simple", "Intermediate", "Advanced"},
         .is_global = true,
     },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::LABEL,
+        .can_reset = false,
+        .label = "4GB Patch Missing",
+        .section = "Memory",
+        .labels = {"Apply NTCore's 4GB Patch to pol.exe and restart. The game can run out of memory and crash without it."},
+        .is_visible = []() { return ffxi_ui::is_memory_limited; },
+    },
     output_mode_setting,
     tone_map_type_setting,
     new renodx::utils::settings::Setting{
@@ -1306,9 +1314,10 @@ void OnPresent(reshade::api::command_queue* queue,
                                                             std::memory_order_relaxed)) {
   }
 
-  ffxi_split::UpdateHelperRoundTrip(split_scene_command_list_setting->GetValue() != 0.f
-                                        && helper_round_trip_setting->GetValue() != 0.f,
-                                    object_motion_setting->GetValue() != 0.f);
+  ffxi_split::UpdateHelperRoundTrip(
+      split_scene_command_list_setting->GetValue() != 0.f && helper_round_trip_setting->GetValue() != 0.f,
+      object_motion_setting->GetValue() != 0.f,
+      helper_mode_setting->GetValue() == static_cast<float>(ffxi_helper::HelperMode::DLAA));
 
   if (swapchain == nullptr || !renodx::mods::swapchain::IsUpgraded(swapchain)) return;
 
@@ -1832,6 +1841,16 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (!reshade::register_addon(h_module)) return FALSE;
 
       if (!initialized) {
+        SYSTEM_INFO system_info = {};
+        GetSystemInfo(&system_info);
+        ffxi_ui::is_memory_limited =
+            reinterpret_cast<uintptr_t>(system_info.lpMaximumApplicationAddress) <= 0x7FFFFFFFu;
+        if (ffxi_ui::is_memory_limited) {
+          renodx::utils::log::w(
+              "The 4GB patch is missing: the game is limited to 2 GB of memory and can crash. "
+              "Apply NTCore's 4GB Patch to pol.exe. See the README.");
+        }
+
         renodx::mods::shader::force_pipeline_cloning = true;
         renodx::mods::shader::expected_constant_buffer_space = 50;
         renodx::mods::shader::expected_constant_buffer_index = 13;

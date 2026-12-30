@@ -23,12 +23,15 @@
 #include "../../utils/mutex.hpp"
 #include "../../utils/platform.hpp"
 #include "../../utils/settings.hpp"
+#include "./scene_split.hpp"
 
 // Game-local overlay in the Falcom Engine+ style. Settings, presets and saving stay in renodx::utils::settings.
 namespace ffxi_ui {
 
 // A section that does not match a category name is shown in the first category.
-constexpr const char* CATEGORIES[] = {"HDR", "Graphics"};
+constexpr const char* CATEGORIES[] = {"HDR", "Graphics", "Info"};
+// Shows status instead of settings.
+constexpr size_t INFO_CATEGORY = 2u;
 
 constexpr float SIDEBAR_MIN_WIDTH = 130.f;
 constexpr float SIDEBAR_MAX_WIDTH = 200.f;
@@ -54,6 +57,8 @@ constexpr ImVec4 THEME_TEXT_SELECTED = ImVec4(1.000f, 1.000f, 1.000f, 1.000f);
 constexpr ImVec4 THEME_SELECTED = ImVec4(0.298f, 0.553f, 1.000f, 0.180f);
 constexpr ImVec4 THEME_HOVER = ImVec4(1.000f, 1.000f, 1.000f, 0.060f);
 constexpr ImVec4 THEME_TRANSPARENT = ImVec4(0.000f, 0.000f, 0.000f, 0.000f);
+constexpr ImVec4 THEME_STATUS_GOOD = ImVec4(0.400f, 0.800f, 0.450f, 1.000f);
+constexpr ImVec4 THEME_STATUS_WARNING = ImVec4(1.000f, 0.700f, 0.250f, 1.000f);
 
 constexpr std::pair<ImGuiCol, ImVec4> THEME_COLORS[] = {
     {ImGuiCol_Text, THEME_TEXT},
@@ -75,6 +80,8 @@ constexpr std::pair<ImGuiCol, ImVec4> THEME_COLORS[] = {
 };
 
 static size_t active_category = 0u;
+// True when the process is limited to 2 GB of memory. DllMain sets this once.
+static bool is_memory_limited = false;
 
 static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
   const auto is_active_row = [](const renodx::utils::settings::Setting* setting) {
@@ -227,26 +234,96 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
       CATEGORIES[active_category],
       ImVec2(0.f, content_height),
       ImGuiChildFlags_AlwaysUseWindowPadding);
-  ImGui::BeginDisabled(is_preset_off);
+  const bool is_info_page = (active_category == INFO_CATEGORY);
+  ImGui::BeginDisabled(is_preset_off && !is_info_page);
 
   ImGui::PushFont(nullptr, style.FontSizeBase * 1.2f);
   ImGui::TextColored(THEME_ACCENT, "%s", CATEGORIES[active_category]);
   ImGui::PopFont();
-  align_right(ImGui::CalcTextSize("Reset Category").x + (style.FramePadding.x * 2.f));
-  if (ImGui::Button("Reset Category")) {
-    // Collect the rows first. Resetting Tone Mapper changes which rows are visible.
-    std::vector<const renodx::utils::settings::Setting*> rows_to_reset;
-    for (const auto* setting : *renodx::utils::settings::settings) {
-      if (!setting->can_reset || !is_active_row(setting)) continue;
-      rows_to_reset.push_back(setting);
+  if (!is_info_page) {
+    align_right(ImGui::CalcTextSize("Reset Category").x + (style.FramePadding.x * 2.f));
+    if (ImGui::Button("Reset Category")) {
+      // Collect the rows first. Resetting Tone Mapper changes which rows are visible.
+      std::vector<const renodx::utils::settings::Setting*> rows_to_reset;
+      for (const auto* setting : *renodx::utils::settings::settings) {
+        if (!setting->can_reset || !is_active_row(setting)) continue;
+        rows_to_reset.push_back(setting);
+      }
+      for (const auto* setting : rows_to_reset) {
+        renodx::utils::settings::UpdateSetting(setting->key, setting->default_value);
+      }
+      any_change = true;
     }
-    for (const auto* setting : rows_to_reset) {
-      renodx::utils::settings::UpdateSetting(setting->key, setting->default_value);
-    }
-    any_change = true;
+    ImGui::SetItemTooltip("Reset the settings shown in this category.");
   }
-  ImGui::SetItemTooltip("Reset the settings shown in this category.");
   ImGui::Spacing();
+
+  if (is_info_page) {
+    const auto draw_status_row = [](const char* label, const ImVec4& color, const char* value, const char* help) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextUnformatted(label);
+      ImGui::TableSetColumnIndex(1);
+      ImGui::PushStyleColor(ImGuiCol_Text, color);
+      ImGui::TextWrapped("%s", value);
+      ImGui::PopStyleColor();
+      if (help != nullptr) {
+        ImGui::TextWrapped("%s", help);
+      }
+    };
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, THEME_CARD);
+    ImGui::BeginChild(
+        "##StatusCard",
+        ImVec2(0.f, 0.f),
+        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::TextColored(THEME_ACCENT, "Status");
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##StatusRows", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoPadOuterX)) {
+      ImGui::TableSetupColumn("##Label", ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn("##Value", ImGuiTableColumnFlags_WidthStretch);
+
+      if (is_memory_limited) {
+        draw_status_row("4GB Patch", THEME_STATUS_WARNING, "Missing",
+                        "Apply NTCore's 4GB Patch to pol.exe and restart the game.");
+      } else {
+        draw_status_row("4GB Patch", THEME_STATUS_GOOD, "On", nullptr);
+      }
+
+      switch (ffxi_split::dlaa_status.load(std::memory_order_relaxed)) {
+        case ffxi_split::DlaaStatus::OFF:
+          draw_status_row("DLAA", THEME_TEXT_DIM, "Off", nullptr);
+          break;
+        case ffxi_split::DlaaStatus::RESTART_REQUIRED:
+          draw_status_row("DLAA", THEME_STATUS_WARNING, "Restart Needed", "Restart the game to use DLAA.");
+          break;
+        case ffxi_split::DlaaStatus::HELPER_FAILED:
+          draw_status_row("DLAA", THEME_STATUS_WARNING, "Helper Stopped",
+                          "Turn [Dev] Helper Round Trip off and on in Graphics. "
+                          "If this returns, check ReShade.log.");
+          break;
+        case ffxi_split::DlaaStatus::STARTING:
+          draw_status_row("DLAA", THEME_TEXT_DIM, "Starting", nullptr);
+          break;
+        case ffxi_split::DlaaStatus::UNAVAILABLE:
+          draw_status_row("DLAA", THEME_STATUS_WARNING, "Unavailable",
+                          "Needs an NVIDIA RTX GPU and nvngx_dlss.dll next to renodx-ffxi-helper.exe. "
+                          "Restart the game after adding the file.");
+          break;
+        case ffxi_split::DlaaStatus::WAITING:
+          draw_status_row("DLAA", THEME_TEXT_DIM, "Waiting for 3D Scene",
+                          "If this stays during play, check ReShade.log.");
+          break;
+        case ffxi_split::DlaaStatus::ACTIVE:
+          draw_status_row("DLAA", THEME_STATUS_GOOD, "Active", nullptr);
+          break;
+      }
+      ImGui::EndTable();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+  }
 
   std::vector<std::string> sections;
   for (const auto* setting : *renodx::utils::settings::settings) {

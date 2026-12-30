@@ -47,6 +47,8 @@ namespace ffxi_split {
 constexpr uint32_t ALLOCATOR_RING_SIZE = ffxi_helper_bridge::INPUT_SLOT_COUNT;
 constexpr DWORD ALLOCATOR_WAIT_TIMEOUT_MS = 100u;
 constexpr uint32_t TIMING_LOG_INTERVAL_SPLITS = 120u;
+// DLAA counts as active for this many presents after its last frame, so that single skipped frames do not show.
+constexpr uint32_t DLAA_ACTIVE_PRESENTS = 30u;
 // dgVoodoo2 vertex shaders of 3D scene draws.
 constexpr uint32_t SCENE_VS_HASH_A = 0x89A3DD61u;
 constexpr uint32_t SCENE_VS_HASH_B = 0x4CE3AA3Bu;
@@ -267,9 +269,24 @@ struct SplitState {
   std::atomic<ObjectMotionStatus> object_motion_status = ObjectMotionStatus::OFF;
   // True while ObjectMotion exists. Its vertex counts must follow the game's index buffers also when the status is OFF.
   std::atomic<bool> has_vertex_counts = false;
+  // Stops counting at DLAA_ACTIVE_PRESENTS.
+  uint32_t presents_since_dlaa = DLAA_ACTIVE_PRESENTS;
 };
 
 static SplitState split_state;
+
+enum class DlaaStatus : uint8_t {
+  OFF,
+  RESTART_REQUIRED,
+  HELPER_FAILED,
+  STARTING,
+  UNAVAILABLE,
+  WAITING,
+  ACTIVE,
+};
+
+// Updated on every present. Atomic so that the overlay can read it without the mutex.
+static std::atomic<DlaaStatus> dlaa_status = DlaaStatus::OFF;
 
 // The functions below that take SplitState expect its mutex to be held.
 
@@ -1408,7 +1425,7 @@ static bool OnDrawIndexed(reshade::api::command_list* cmd_list,
 }
 
 // Call on every present. Stops the helper when the round trip is off, and releases its objects once the GPU is done.
-static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
+static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion, bool use_dlaa) {
   const std::unique_lock lock(split_state.mutex);
   if (!is_enabled) {
     split_state.scene_buffer_handle.store(0u, std::memory_order_relaxed);
@@ -1530,6 +1547,28 @@ static void UpdateHelperRoundTrip(bool is_enabled, bool use_object_motion) {
   }
   const bool is_session_ready = session != nullptr && !session->stopping
                                 && ffxi_helper_bridge::bridge_state.status == ffxi_helper_bridge::SessionStatus::READY;
+
+  // A submitted frame also set can_jitter_next_frame, which is true only when the frame went through DLAA.
+  const bool is_dlaa_frame = split_state.has_submitted_since_present && split_state.can_jitter_next_frame;
+  split_state.presents_since_dlaa =
+      (is_dlaa_frame ? 0u : std::min(split_state.presents_since_dlaa + 1u, DLAA_ACTIVE_PRESENTS));
+  const auto helper_status = ffxi_helper_bridge::bridge_state.status;
+  auto new_dlaa_status = DlaaStatus::WAITING;
+  if (!is_enabled || !use_dlaa) {
+    new_dlaa_status = DlaaStatus::OFF;
+  } else if (split_state.disabled || !renodx::utils::state::use_snapshot) {
+    new_dlaa_status = DlaaStatus::RESTART_REQUIRED;
+  } else if (helper_status == ffxi_helper_bridge::SessionStatus::FAILED) {
+    new_dlaa_status = DlaaStatus::HELPER_FAILED;
+  } else if (helper_status == ffxi_helper_bridge::SessionStatus::STARTING) {
+    new_dlaa_status = DlaaStatus::STARTING;
+  } else if (is_session_ready && !session->has_dlaa) {
+    new_dlaa_status = DlaaStatus::UNAVAILABLE;
+  } else if (is_session_ready && split_state.presents_since_dlaa < DLAA_ACTIVE_PRESENTS) {
+    new_dlaa_status = DlaaStatus::ACTIVE;
+  }
+  dlaa_status.store(new_dlaa_status, std::memory_order_relaxed);
+
   const bool is_motion_mode =
       split_state.helper_mode == ffxi_helper::HelperMode::DEBUG_MOTION
       || (split_state.helper_mode == ffxi_helper::HelperMode::DLAA && is_session_ready && session->has_dlaa);

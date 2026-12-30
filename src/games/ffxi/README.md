@@ -9,6 +9,7 @@ See [GLOSSARY.md](./GLOSSARY.md) for project terminology and [docs/adr/0001-wrap
 Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function state, shader hashes depend on the dgVoodoo2 version and backend:
 
 - **Launcher**: Ashita 4 in **Windowed / Borderless** mode (`pol.exe`, 32-bit `x86`).
+- **4GB patch**: `...\SquareEnix\PlayOnlineViewer\pol.exe` must be patched with [NTCore's 4GB Patch](https://ntcore.com/software/4gb-patch/). See [4GB Patch](#4gb-patch).
 - **dgVoodoo2**: Version `0x287` (`v2.87`) with the following baseline settings in `dgVoodoo.conf`:
   - `[General]` `OutputAPI = d3d12_fl12_0`, `FullScreenMode = false`
   - `[GeneralExt]` `PresentationModel = flip_discard`, `ColorSpace = appdriven`
@@ -16,6 +17,19 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
   - `[DirectXExt]` `Default3DRenderFormat = argb16161616`, `Dithering = disabled`
 - **ReShade**: 32-bit ReShade loaded as `dxgi.dll` in `...\SquareEnix\PlayOnlineViewer\`.
 - **Unsupported addons**: Disable **Display Commander** and **ReshadeEffectShaderToggler (REST)** alongside RenoDX (`relimiter.addon32` is fine).
+
+### 4GB Patch
+
+Without the patch, the game can use only 2 GB of memory. It can then crash when ReShade reloads its effects, for example after a change of **Output Mode**.
+
+1. Close the game and PlayOnline.
+2. If `pol.exe.Backup` already exists next to `pol.exe` and PlayOnline has updated `pol.exe` since it was made, delete or rename that backup. The tool keeps an existing backup, so undoing the patch would otherwise restore an outdated `pol.exe`.
+3. Download the tool from the [official page](https://ntcore.com/software/4gb-patch/) and select `...\SquareEnix\PlayOnlineViewer\pol.exe`. Do not select Ashita's `bootloader\pol.exe`. The tool saves the original as `pol.exe.Backup`.
+4. Start the game, open the RenoDX overlay and select **Info**. **4GB Patch** is `On` when the running game can use more than 2 GB of memory. If it is `Missing`, the patch is not active. The **HDR** page then also shows a notice, and `ReShade.log` has a line that starts with `The 4GB patch is missing`.
+
+A PlayOnline update can replace `pol.exe` and remove the patch. If **4GB Patch** is `Missing` again, repeat these steps.
+
+The patch changes `pol.exe`, so its Square Enix signature is no longer valid. To undo the patch, delete `pol.exe` and rename `pol.exe.Backup` to `pol.exe`. If the patched game does not start, NTCore's separate 4GB Loader may help because it does not change the file, but it has not been tested with Ashita.
 
 ## How It Works
 
@@ -109,7 +123,7 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 11. Stand near several characters with **UI Brightness** at `100` and then `300`, and confirm their names follow the slider. Repeat over a bright sky and over a dark background, with names partly hidden behind scenery, and confirm the glyph edges and occlusion look the same as before.
 12. With names on screen, confirm that nearby world geometry and effects do not change with **UI Brightness**. Note any other in-world text or marker that does.
 13. Repeat step 11 with the `Vanilla` tone mapper, where names stay at Game Brightness, and in `SDR` output mode.
-14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics** and **Discord**. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
+14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics**, **Info** and **Discord**. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
 15. Change a value in `Preset #1`, switch to `Preset #2`, set a different value, and switch back. Confirm each preset keeps its own value. Restart the game and confirm `Preset #1` and **Settings Mode** are restored.
 16. Select the `Off` preset. Confirm tone mapping and grading go to the vanilla look, and that every row, reset button and **Settings Mode** is locked while the preset control still works. Return to `Preset #1` and confirm its values are unchanged.
 17. Confirm a row reset, **Reset Category** and **Reset All** restore defaults, that **Reset Category** leaves hidden rows alone, that **Output Mode** and **Peak Brightness** are never reset, and that **Reset All** keeps the **Graphics** settings.
@@ -126,6 +140,8 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 28. With `Prism`, repeat step 8, then select the `Off` preset and confirm the vanilla look returns.
 29. Across UI sizes (`960×540`, `1024×720`, `1920×1080`, `3840×2160`, `5120×2880` with a 4K window and background, and with UI size equal to the window size using both the same and another background size): on character select at **Game Brightness** `203` with **UI Brightness** `120`, `203` and `300`, confirm hair and collar highlights match the scene; confirm the compass has no edges; confirm shadows, bars, chat and cursor glow look the same at every size and match Preset Off at Game = UI = `203`; confirm white text over bright sky and snow at UI `120` stays readable; confirm Preset Off at `1920×1080` and above no longer darkens text over shadows compared to `960×540`; open and close the map: no flash; switch presets and tone mappers with a menu open, zone, alt-tab and resize with no flash, missing or frozen interface; confirm `ReShade.log` has no `Highlights behind the interface are off` line (temporary fallback `while it is used` or `until restart`) and no UI buffer or composite pipeline creation error; confirm DLAA on shows no regression.
 30. With the background resolution equal to the window size, watch a cross-fade and a depth of field scene. Confirm brightness and color do not jump when the effect starts or ends.
+31. With an unpatched `pol.exe`, confirm the **HDR** page shows **4GB Patch Missing** above **Output Mode**, **Info** shows **4GB Patch** as `Missing` in amber with what to do, and `ReShade.log` has one `The 4GB patch is missing` line. Apply the patch and restart. Confirm the notice and the log line are gone, and **Info** shows `On` in green. Confirm **Info** has no **Reset Category** button, is not dimmed with the `Off` preset, and its text wraps when the overlay is narrow.
+32. With the patch applied, a 4K window and Lilium's HDR Analysis enabled, play for a while and change zones. Then switch **Output Mode** 10 times, waiting for the effects to load each time. Confirm the game does not crash and the image is correct in both modes.
 
 ### Split Scene Command List (developer test)
 
@@ -189,3 +205,9 @@ The addon reads the view and projection matrices from the first scene draw that 
 23. In Ceizak Battlegrounds at K-7, face the city in `Motion Debug` and look around. Confirm the screen is gray or has motion colors, not the normal picture, and that the `ffxi_split` timing lines have `no_camera=0`.
 24. Stand still at the windmills in Jeuno in `Motion Debug` with the setting on. Confirm sails and wheels have color that is brighter toward the tips, while their towers and surroundings stay dark gray, and that a wheel that stops turns dark gray. Confirm `scenery_patched` is above 0 and close to `scenery_moving`, and `scenery_unsure` is near 0. Select `DLAA` and confirm the sails smear less than with the setting off.
 25. In `Motion Debug`, stand still and watch a door, a lift and a ship move. Confirm they have color while their surroundings stay dark gray, and that `scenery_moving` is 0 when nothing moves.
+26. Open the **Info** page and check the **DLAA** row:
+    - With **[Dev] Helper Mode** at `Copy`, or either setting above it off, confirm `Off`.
+    - Start the game with **[Dev] Split Scene Command List** off, turn it on and select `DLAA` with **[Dev] Helper Round Trip** on. Confirm `Restart Needed`.
+    - Restart with all three settings on. Confirm `Waiting for 3D Scene` until a 3D scene is shown, perhaps `Starting` for a moment, and then a steady `Active` in town, in combat and while the camera moves.
+    - End `renodx-ffxi-helper.exe` in Task Manager while a 3D scene is shown. Confirm `Helper Stopped`. Turn **[Dev] Helper Round Trip** `Off` and `On` and confirm `Active` returns.
+    - Close the game, move `nvngx_dlss.dll` away and start the game. Confirm `Unavailable` once a 3D scene is shown. Put the file back afterward.
