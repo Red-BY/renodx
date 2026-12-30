@@ -5,15 +5,18 @@
   "category": "game",
   "compatibility": "in-progress",
   "status": "experimental",
-  "summary": "HDR and tone mapping mod for Final Fantasy XI running through dgVoodoo2 (D3D12).",
+  "summary": "HDR, tone mapping and anti-aliasing (DLAA, FSR 3 and FSR 4) mod for Final Fantasy XI running through dgVoodoo2 (D3D12).",
   "tags": [
     "HDR",
+    "DLAA",
+    "FSR",
     "dgVoodoo2",
     "Ashita"
   ],
   "notes": [
     "Requires 32-bit dgVoodoo2 v2.87 (0x287) with OutputAPI = d3d12_fl12_0 and Windowed/Borderless mode.",
     "Developed and tested only with Ashita 4. The vanilla client and Windower are untested.",
+    "DLAA needs an NVIDIA RTX GPU, and FSR 4 needs a Radeon RX 6000 or newer. FSR 4 and AMD and Intel GPUs are untested.",
     "Display Commander and ReshadeEffectShaderToggler (REST) are unsupported alongside RenoDX."
   ],
   "deploy": {
