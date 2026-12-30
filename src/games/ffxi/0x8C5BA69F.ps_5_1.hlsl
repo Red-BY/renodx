@@ -77,12 +77,8 @@ float4 main(
           RENODX_PRISM_HIGHLIGHT_DEFINITION,
           RENODX_PRISM_SHADOW_SOFTNESS);
 
-      // Both settings are 0 = BT709, 1 = Display P3, 2 = BT2020, in the same order as the Prism constants.
-      prism_config.input_gamut_mode = renodx::tonemap::prism::INPUT_GAMUT_BT709 + (int)RENODX_PRISM_INPUT_GAMUT;
+      prism_config.input_gamut_mode = renodx::tonemap::prism::INPUT_GAMUT_BT709;
       prism_config.output_gamut_mode = renodx::tonemap::prism::GAMUT_TARGET_BT709;
-      if (RENODX_SWAP_CHAIN_OUTPUT_PRESET != renodx::draw::SWAP_CHAIN_OUTPUT_PRESET_SDR) {
-        prism_config.output_gamut_mode += (int)RENODX_PRISM_OUTPUT_GAMUT;
-      }
       prism_config.shoulder_mode = (RENODX_PRISM_SHOULDER > 0.5f)
                                        ? renodx::tonemap::prism::SHOUDER_CINFINITY_ROLLOFF
                                        : renodx::tonemap::prism::SHOULDER_CINFINITY_REINHARD;
