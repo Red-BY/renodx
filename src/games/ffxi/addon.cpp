@@ -19,6 +19,8 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -54,6 +56,8 @@ constexpr float SWAP_CHAIN_OUTPUT_PRESET_SDR = 0.f;
 constexpr float SWAP_CHAIN_OUTPUT_PRESET_HDR10 = 1.f;
 constexpr float GAMMA_CORRECTION_OFF = 0.f;
 constexpr float GAMMA_CORRECTION_2_2 = 1.f;
+// Added to the config key of each look setting in SDR, so SDR and HDR keep separate values.
+constexpr std::string_view SDR_KEY_SUFFIX = "SDR";
 constexpr float TONE_MAP_TYPE_RENO_DRT = 3.f;
 constexpr float TONE_MAP_TYPE_PRISM = 4.f;
 constexpr float SCENE_BLIT_MODE_NONE = 0.f;
@@ -85,6 +89,8 @@ ShaderInjectData shader_injection;
 
 float current_settings_mode = 0.f;
 std::optional<bool> detected_display_hdr;
+// True while the look settings use their SDR keys. Only SyncOutputMode changes it.
+bool is_sdr_look_active = false;
 std::atomic<uint64_t> swapchain_size = 0u;
 // Resource last blitted to the display buffer. Identifies the Scene Buffer when size alone is ambiguous.
 std::atomic<uint64_t> scene_buffer_handle = 0u;
@@ -1130,24 +1136,60 @@ renodx::utils::settings::Settings settings = {
 };
 
 void OnPresetOff() {
-  renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
+  const auto update_look_setting = [](std::string key, float value) {
+    if (is_sdr_look_active) {
+      key += SDR_KEY_SUFFIX;
+    }
+    renodx::utils::settings::UpdateSetting(key, value);
+  };
   renodx::utils::settings::UpdateSetting("ToneMapPeakNits", 203.f);
   renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
   renodx::utils::settings::UpdateSetting("ToneMapUINits", 203.f);
-  renodx::utils::settings::UpdateSetting("GammaCorrection", 0.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeExposure", 1.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeHighlights", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeShadows", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeContrast", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeSaturation", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeHighlightSaturation", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeBlowout", 0.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeFlare", 0.f);
+  update_look_setting("ToneMapType", 0.f);
+  update_look_setting("GammaCorrection", 0.f);
+  update_look_setting("ColorGradeExposure", 1.f);
+  update_look_setting("ColorGradeHighlights", 50.f);
+  update_look_setting("ColorGradeShadows", 50.f);
+  update_look_setting("ColorGradeContrast", 50.f);
+  update_look_setting("ColorGradeSaturation", 50.f);
+  update_look_setting("ColorGradeHighlightSaturation", 50.f);
+  update_look_setting("ColorGradeBlowout", 0.f);
+  update_look_setting("ColorGradeFlare", 0.f);
 }
 
 void SyncOutputMode() {
   const bool is_hdr_output = output_mode_setting->GetValue() != 0.f;
-  gamma_correction_setting->default_value = is_hdr_output ? GAMMA_CORRECTION_2_2 : GAMMA_CORRECTION_OFF;
+  if (is_sdr_look_active == is_hdr_output) {
+    const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+    is_sdr_look_active = !is_hdr_output;
+    // Label indexes: 2 is Prism, 0 is Vanilla.
+    tone_map_type_setting->default_value = is_hdr_output ? 2.f : 0.f;
+    gamma_correction_setting->default_value = is_hdr_output ? GAMMA_CORRECTION_2_2 : GAMMA_CORRECTION_OFF;
+    // Both modes share these, and they only apply in HDR. A reset in SDR must not change them.
+    tone_map_game_nits_setting->can_reset = is_hdr_output;
+    tone_map_ui_nits_setting->can_reset = is_hdr_output;
+
+    // Empty with Preset Off, which has no saved values.
+    const auto preset_name = renodx::utils::settings::GetCurrentPresetName();
+    for (auto* setting : settings) {
+      if (setting->key.empty() || setting->is_global) continue;
+      if (setting == tone_map_peak_nits_setting
+          || setting == tone_map_game_nits_setting
+          || setting == tone_map_ui_nits_setting) {
+        continue;
+      }
+
+      // The key and the value change together, so a save never mixes the two modes.
+      if (is_hdr_output) {
+        setting->key.resize(setting->key.size() - SDR_KEY_SUFFIX.size());
+      } else {
+        setting->key += SDR_KEY_SUFFIX;
+      }
+      if (!preset_name.empty()) {
+        setting->ReadFromConfig(preset_name)->Write();
+      }
+    }
+  }
   if (is_hdr_output) {
     shader_injection.peak_white_nits = tone_map_peak_nits_setting->GetValue();
     shader_injection.diffuse_white_nits = tone_map_game_nits_setting->GetValue();
@@ -1186,17 +1228,6 @@ void DetectDisplayOutputMode(reshade::api::swapchain* swapchain) {
     const std::unique_lock lock(renodx::utils::mutex::global_mutex);
     output_mode_setting->default_value = detected_output_mode;
     output_mode_setting->Set(detected_output_mode)->Write();
-    gamma_correction_setting->default_value = is_display_hdr ? GAMMA_CORRECTION_2_2 : GAMMA_CORRECTION_OFF;
-    if (!renodx::utils::settings::IsPresetOff()) {
-      const auto preset_name = renodx::utils::settings::GetCurrentPresetName();
-      if (!preset_name.empty()) {
-        int saved_value = 0;
-        if (!reshade::get_config_value(nullptr, preset_name.c_str(), gamma_correction_setting->key.c_str(),
-                                       saved_value)) {
-          gamma_correction_setting->Set(gamma_correction_setting->default_value)->Write();
-        }
-      }
-    }
   }
 
   renodx::utils::log::i(is_display_hdr
