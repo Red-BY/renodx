@@ -35,9 +35,11 @@ constexpr size_t INFO_CATEGORY = 2u;
 
 constexpr float SIDEBAR_MIN_WIDTH = 130.f;
 constexpr float SIDEBAR_MAX_WIDTH = 200.f;
-constexpr float SIDEBAR_ITEM_HEIGHT = 30.f;
+constexpr float SIDEBAR_ITEM_MIN_HEIGHT = 30.f;
+// Right edge of the selection line, from the left edge of the row.
+constexpr float SIDEBAR_LINE_END = 4.f;
+constexpr float SIDEBAR_TEXT_MIN_GAP = 8.f;
 constexpr float HEADER_COMBO_MIN_WIDTH = 60.f;
-constexpr float HEADER_COMBO_MAX_WIDTH = 132.f;
 constexpr float CONTENT_MIN_HEIGHT = 160.f;
 constexpr float LABEL_MIN_WIDTH = 120.f;
 constexpr float CONTROL_MIN_WIDTH = 150.f;
@@ -136,16 +138,29 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
   ImGui::SameLine();
   ImGui::TextDisabled("Final Fantasy XI");
 
+  auto* mode_setting = renodx::utils::settings::FindSetting("SettingsMode");
+  // Fits the longest label and the arrow button.
+  const auto get_combo_width = [&style](const std::vector<std::string>& labels) {
+    float label_width = 0.f;
+    for (const auto& label : labels) {
+      label_width = std::max(label_width, ImGui::CalcTextSize(label.c_str()).x);
+    }
+    return label_width + (style.FramePadding.x * 2.f) + ImGui::GetFrameHeight();
+  };
+  const float preset_combo_width = get_combo_width(renodx::utils::settings::preset_strings);
+  const float mode_combo_width = (mode_setting != nullptr) ? get_combo_width(mode_setting->labels) : 0.f;
+  const float header_combos_width = preset_combo_width + mode_combo_width;
   const float header_fixed_width = ImGui::CalcTextSize("Reset All").x
                                    + (style.FramePadding.x * 2.f)
                                    + (style.ItemSpacing.x * 2.f);
-  const float header_combo_width = std::clamp(
-      (ImGui::GetContentRegionAvail().x - header_fixed_width) * 0.5f,
-      HEADER_COMBO_MIN_WIDTH,
-      HEADER_COMBO_MAX_WIDTH);
-  align_right(header_fixed_width + (header_combo_width * 2.f));
+  // On a narrow overlay both combos shrink by the same factor, so Reset All stays in view.
+  const float header_combo_scale = std::min(
+      1.f,
+      std::max(ImGui::GetContentRegionAvail().x - header_fixed_width, HEADER_COMBO_MIN_WIDTH * 2.f)
+          / header_combos_width);
+  align_right(header_fixed_width + (header_combos_width * header_combo_scale));
 
-  ImGui::SetNextItemWidth(header_combo_width);
+  ImGui::SetNextItemWidth(preset_combo_width * header_combo_scale);
   if (draw_label_combo(
           "##Preset",
           &renodx::utils::settings::preset_index,
@@ -164,9 +179,9 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
 
   const bool is_preset_off = renodx::utils::settings::IsPresetOff();
   ImGui::BeginDisabled(is_preset_off);
-  if (auto* mode_setting = renodx::utils::settings::FindSetting("SettingsMode"); mode_setting != nullptr) {
+  if (mode_setting != nullptr) {
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(header_combo_width);
+    ImGui::SetNextItemWidth(mode_combo_width * header_combo_scale);
     if (draw_label_combo("##SettingsMode", &mode_setting->value_as_int, mode_setting->labels)) {
       const std::unique_lock lock(renodx::utils::mutex::global_mutex);
       mode_setting->Write();
@@ -194,23 +209,34 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
       SIDEBAR_MAX_WIDTH);
   ImGui::PushStyleColor(ImGuiCol_ChildBg, THEME_SURFACE);
   ImGui::BeginChild("##FfxiSidebar", ImVec2(sidebar_width, content_height), ImGuiChildFlags_Borders);
+  const float sidebar_item_height = std::max(SIDEBAR_ITEM_MIN_HEIGHT, ImGui::GetFrameHeight());
+  const float sidebar_text_offset = SIDEBAR_LINE_END + std::max(SIDEBAR_TEXT_MIN_GAP, ImGui::GetFontSize() * 0.5f);
   for (size_t i = 0u; i < std::size(CATEGORIES); ++i) {
     const bool is_selected = (i == active_category);
     ImGui::PushStyleColor(ImGuiCol_Header, is_selected ? THEME_SELECTED : THEME_TRANSPARENT);
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, is_selected ? THEME_SELECTED : THEME_HOVER);
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, is_selected ? THEME_SELECTED : THEME_HOVER);
-    ImGui::PushStyleColor(ImGuiCol_Text, is_selected ? THEME_TEXT_SELECTED : THEME_TEXT);
-    if (ImGui::Selectable(CATEGORIES[i], is_selected, ImGuiSelectableFlags_None, ImVec2(0.f, SIDEBAR_ITEM_HEIGHT))) {
+    ImGui::PushID(CATEGORIES[i]);
+    if (ImGui::Selectable("##Category", is_selected, ImGuiSelectableFlags_None, ImVec2(0.f, sidebar_item_height))) {
       active_category = i;
     }
-    ImGui::PopStyleColor(4);
+    ImGui::PopID();
+    ImGui::PopStyleColor(3);
+
+    // Selectable cannot indent its label without moving the highlight, so the label is drawn here.
+    const ImVec2 item_min = ImGui::GetItemRectMin();
+    const ImVec2 item_max = ImGui::GetItemRectMax();
+    ImGui::GetWindowDrawList()->AddText(
+        ImVec2(
+            item_min.x + sidebar_text_offset,
+            (item_min.y + item_max.y - ImGui::GetTextLineHeight()) * 0.5f),
+        ImGui::GetColorU32(is_selected ? THEME_TEXT_SELECTED : THEME_TEXT),
+        CATEGORIES[i]);
 
     if (is_selected) {
-      const ImVec2 item_min = ImGui::GetItemRectMin();
-      const ImVec2 item_max = ImGui::GetItemRectMax();
       ImGui::GetWindowDrawList()->AddRectFilled(
           ImVec2(item_min.x + 1.f, item_min.y + 4.f),
-          ImVec2(item_min.x + 4.f, item_max.y - 4.f),
+          ImVec2(item_min.x + SIDEBAR_LINE_END, item_max.y - 4.f),
           ImGui::GetColorU32(THEME_ACCENT),
           1.5f);
     }
