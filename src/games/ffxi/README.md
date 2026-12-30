@@ -9,6 +9,7 @@ See [GLOSSARY.md](./GLOSSARY.md) for project terminology and [docs/adr/0001-wrap
 Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function state, shader hashes depend on the dgVoodoo2 version and backend:
 
 - **Launcher**: Ashita 4 in **Windowed / Borderless** mode (`pol.exe`, 32-bit `x86`).
+- **4GB patch**: `...\SquareEnix\PlayOnlineViewer\pol.exe` must be patched with [NTCore's 4GB Patch](https://ntcore.com/software/4gb-patch/). See [4GB Patch](#4gb-patch).
 - **dgVoodoo2**: Version `0x287` (`v2.87`) with the following baseline settings in `dgVoodoo.conf`:
   - `[General]` `OutputAPI = d3d12_fl12_0`, `FullScreenMode = false`
   - `[GeneralExt]` `PresentationModel = flip_discard`, `ColorSpace = appdriven`
@@ -16,6 +17,19 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
   - `[DirectXExt]` `Default3DRenderFormat = argb16161616`, `Dithering = disabled`
 - **ReShade**: 32-bit ReShade loaded as `dxgi.dll` in `...\SquareEnix\PlayOnlineViewer\`.
 - **Unsupported addons**: Disable **Display Commander** and **ReshadeEffectShaderToggler (REST)** alongside RenoDX (`relimiter.addon32` is fine).
+
+### 4GB Patch
+
+Without the patch, the game can use only 2 GB of memory. It can then crash when ReShade reloads its effects, for example after a change of **Output Mode**.
+
+1. Close the game and PlayOnline.
+2. If `pol.exe.Backup` already exists next to `pol.exe` and PlayOnline has updated `pol.exe` since it was made, delete or rename that backup. The tool keeps an existing backup, so undoing the patch would otherwise restore an outdated `pol.exe`.
+3. Download the tool from the [official page](https://ntcore.com/software/4gb-patch/) and select `...\SquareEnix\PlayOnlineViewer\pol.exe`. Do not select Ashita's `bootloader\pol.exe`. The tool saves the original as `pol.exe.Backup`.
+4. Start the game, open the RenoDX overlay and select **Info**. **4GB Patch** is `On` when the running game can use more than 2 GB of memory. If it is `Missing`, the patch is not active. The **HDR** page then also shows a notice, and `ReShade.log` has a line that starts with `The 4GB patch is missing`.
+
+A PlayOnline update can replace `pol.exe` and remove the patch. If **4GB Patch** is `Missing` again, repeat these steps.
+
+The patch changes `pol.exe`, so its Square Enix signature is no longer valid. To undo the patch, delete `pol.exe` and rename `pol.exe.Backup` to `pol.exe`. If the patched game does not start, NTCore's separate 4GB Loader may help because it does not change the file, but it has not been tested with Ashita.
 
 ## How It Works
 
@@ -29,7 +43,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 4. Battle damage numbers are drawn into the Scene Buffer before tone mapping, with `0xA468F74B` and vertex shader `0x150A0E4C`. World particles use the same pixel shader with a different vertex shader and stay unclamped. For the numbers, `addon.cpp` sets a per-draw flag, and the shader clamps them to SDR and rescales them so the display blit puts them at **UI Brightness**. `OnCreatePipeline` switches their `SRC_ALPHA + ONE` blend to `MAX`, so they cannot add up with the scene into an HDR highlight; the blend is fixed when the pipeline is created, so it stays on with Preset Off. In the `DLAA` helper mode they are drawn after DLAA, so they stay sharp, unless **[Dev] Draw Nameplates After DLAA** is off.
 5. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged. In the `DLAA` helper mode they are also drawn after DLAA, with the same setting.
 6. `OnCreateSampler` upgrades two groups of samplers to anisotropic filtering at the level set by **Anisotropic Filtering** (default 16×): every mipmapped sampler (`max_lod > 0`), and every bilinear sampler (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit). Mipmapped `MAG=POINT` samplers (`0x1`) are included, so those textures are also smoothed up close. Point samplers without mips (`0x0`, `0x10`: map, slider brackets, logo, text) are untouched.
-7. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime `Output Mode` toggle.
+7. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime **Output Mode** toggle. On swapchain initialization (falling back to the first present if display info is not yet available), `addon.cpp` queries the display via `GetDisplayInfo` and updates **Output Mode** when Windows display HDR state has changed since the last detection (`HDR10` when Windows HDR is active, `SDR` otherwise). **Gamma Correction** defaults to `2.2` in `HDR10`, and is disabled and forced off in `SDR`. Detection only fills it in when the preset has no saved value yet.
 8. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **HDR** holds the Display Output, Tone Mapping and Color Grading sections, and **Graphics** holds the setting in item 9. A new section appears under **HDR** unless its name is added to `CATEGORIES`.
 9. **Anisotropic Filtering** changes state that is fixed when a sampler is created. `DllMain` reads it once at startup, so changes apply after a game restart, and the overlay shows a notice until then. It is global: presets, Preset Off and **Reset All** do not change it. **Off** leaves the game's own sampler state unmodified.
 
@@ -58,20 +72,7 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
 
 ## Prism
 
-`prism.hlsl` is an unmodified copy of [Prism](https://oopydoopy.github.io/Prism-Primary-Tool/) v1.1.1 by OopyDoopy (MIT). Do not edit it. The FFXI wiring is in `0x8C5BA69F.ps_5_1.hlsl`, `shared.h` and `addon.cpp`.
-
-### Prism looks
-
-The **HDR Look** and **Neutral** buttons below the Color Grading rows apply the web tool's curve presets to the current settings preset. **HDR Look** is the tool's "Prism Recommended". Both select `Prism`, turn **Gamma Correction** off, and set every Color Grading row that Prism uses, except **Exposure**. Brightness, **Output Mode** and gamut settings are kept.
-
-| Look | Contrast | Shadow Softness | Shadows | Other rows |
-|---|---|---|---|---|
-| HDR Look | 53.75 (shown as 54) | 28 | 36 | Neutral |
-| Neutral (default) | 50 | 50 | 50 | Neutral |
-
-- **HDR Look** and **Gamma Correction** both darken shadows, so using them together makes shadows darker than intended.
-- The web tool's recommended preset also lowers the output anchor from `0.18` to `0.175`. The addon keeps `0.18`, so mid-gray is about 3% brighter (0.04 stops).
-- **Tone Mapper** and **Gamma Correction** are hidden in `Simple`. To undo a look there, use **Reset All**, which resets the whole preset.
+`prism.hlsl` is an unmodified copy of [Prism](https://oopydoopy.github.io/Prism-Primary-Tool/) v1.1.1 by OopyDoopy (MIT). Do not edit it. The FFXI wiring is in `0x8C5BA69F.ps_5_1.hlsl`, `shared.h` and `addon.cpp`. **Primaries** (`Intermediate` and `Advanced`, when `Prism` is selected) switches between `Prism Default` and tool-generated `Neutral` (`0°` Oklab hue drift) primaries, and **Shoulder** switches between `Reinhard` and `C-Infinity Rolloff`. The defaults are `Neutral` and `C-Infinity Rolloff`. As in the Prism tool, **White Clip** (1 to 100, default 100) applies to both shoulders, and **Compression Strength** (1 to 5, default 1.5) appears only with `C-Infinity Rolloff`. The tool's Prism Default preset sets the strength to 5, but its Reinhard shoulder ignores that value, so **Primaries** does not change it here.
 
 ### Tuning Prism primaries
 
@@ -122,7 +123,7 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 11. Stand near several characters with **UI Brightness** at `100` and then `300`, and confirm their names follow the slider. Repeat over a bright sky and over a dark background, with names partly hidden behind scenery, and confirm the glyph edges and occlusion look the same as before.
 12. With names on screen, confirm that nearby world geometry and effects do not change with **UI Brightness**. Note any other in-world text or marker that does.
 13. Repeat step 11 with the `Vanilla` tone mapper, where names stay at Game Brightness, and in `SDR` output mode.
-14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics** and **Discord**. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
+14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics**, **Info** and **Discord**. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
 15. Change a value in `Preset #1`, switch to `Preset #2`, set a different value, and switch back. Confirm each preset keeps its own value. Restart the game and confirm `Preset #1` and **Settings Mode** are restored.
 16. Select the `Off` preset. Confirm tone mapping and grading go to the vanilla look, and that every row, reset button and **Settings Mode** is locked while the preset control still works. Return to `Preset #1` and confirm its values are unchanged.
 17. Confirm a row reset, **Reset Category** and **Reset All** restore defaults, that **Reset Category** leaves hidden rows alone, that **Output Mode** and **Peak Brightness** are never reset, and that **Reset All** keeps the **Graphics** settings.
@@ -131,18 +132,16 @@ The `DLAA` helper mode also needs an NVIDIA RTX GPU and `nvngx_dlss.dll` next to
 20. Change **Anisotropic Filtering**. Confirm the image does not change, the restart notice appears, and it disappears when the original value is selected again. Switch presets and confirm the value stays the same.
 21. Restart with **Anisotropic Filtering** at `Off`, `4x`, `8x` and `16x`. Compare ground textures at a shallow angle, and confirm the value is kept and no notice is shown.
 22. After damage numbers have been shown, confirm `ReShade.log` has the `Overrode 0xA468F74B` line and no other `Overrode` line, and confirm damage numbers do not glow over bright areas and have no solid or dark boxes.
-23. With no saved values, confirm **Tone Mapper** is `Prism`, **Gamma Correction** is `Off`, and applying the **Neutral** look does not change the image. Switch between `Prism` and every other tone mapper and confirm the image changes at once, with no black, flashing or wrongly colored pixels.
-24. In `Advanced`, select `Prism`. Confirm **Attenuation**, **Input Gamut**, **Output Gamut**, **Highlight Definition**, **Shadow Softness** and **Deep Shadow** appear. Confirm **RenoDRT Method**, **Scaling**, **Working Color Space**, **Hue Processor**, **Hue Correction**, **Hue Shift**, **Clamp Color Space**, **Clamp Peak**, **Blowout** and **Flare** disappear. Select `RenoDRT` and confirm the reverse.
+23. With no saved values, confirm **Tone Mapper** is `Prism` in both output modes, with **Primaries** `Neutral` and **Shoulder** `C-Infinity Rolloff`. Confirm **Gamma Correction** is `2.2` in `HDR10` and disabled in `SDR`. Confirm **Reset All** gives the same values in each mode. Switch between `Prism` and every other tone mapper and confirm the image changes at once, with no black, flashing or wrongly colored pixels.
+24. In `Advanced`, select `Prism`. Confirm **Primaries**, **Shoulder**, **White Clip**, **Attenuation**, **Input Gamut**, **Output Gamut**, **Highlight Definition**, **Shadow Softness** and **Deep Shadow** appear. Confirm **RenoDRT Method**, **Scaling**, **Working Color Space**, **Hue Processor**, **Hue Correction**, **Hue Shift**, **Clamp Color Space**, **Clamp Peak**, **Blowout** and **Flare** disappear. Set **Shoulder** to `C-Infinity Rolloff` and confirm **Compression Strength** appears and changes highlights, then set it back to `Reinhard` and confirm it disappears. Select `RenoDRT` and confirm the reverse.
 25. With `Prism`, move each visible Color Grading slider, including **Attenuation**, and confirm each affects the scene. Use Lilium's HDR Analysis to confirm the scene does not exceed **Peak Brightness** with each **Gamma Correction** option.
-26. With `Prism`, switch **Output Mode** to `SDR`. Confirm **Output Gamut** is disabled and the image looks correct.
+26. With `Prism`, switch **Output Mode** to `SDR`. Confirm **Output Gamut** and **Gamma Correction** are disabled and the image looks correct without double-darkened shadows. Confirm launching in Windows SDR mode starts directly in `SDR`, and launching in Windows HDR mode starts in `HDR10`.
 27. In `Advanced`, select `RenoDRT` and change **Blowout**. Select `Prism`, change **Attenuation**, and use **Reset Category**. Confirm **Tone Mapper** stays on `Prism` and **Attenuation** is `50`. Select `RenoDRT` and confirm **Blowout** kept its changed value. Use **Reset Category** again and confirm **Tone Mapper** returns to `Prism`.
 28. With `Prism`, repeat step 8, then select the `Off` preset and confirm the vanilla look returns.
-29. In `Advanced`, select `RenoDRT` and change **Exposure**. Below the Color Grading rows, click **HDR Look**. Confirm **Tone Mapper** is `Prism`, **Gamma Correction** is `Off`, **Contrast** is `54`, **Shadow Softness** is `28` and **Shadows** is `36`. Confirm **Exposure**, brightness, **Output Mode** and gamut settings are unchanged.
-30. Click **Neutral** and confirm those three rows are `50`. Alternate between both looks and confirm the image changes at once and only the clicked button reacts.
-31. Apply **HDR Look** in `Preset #1` and **Neutral** in `Preset #2`. Switch between them, then restart the game, and confirm each preset keeps its look.
-32. Confirm both buttons sit side by side below the Color Grading rows at equal width, also in a narrow overlay. Confirm they work in `Simple` and are disabled with the `Off` preset. Confirm **Reset All** gives the same result as **Neutral**, and also resets **Exposure**.
-33. Across UI sizes (`960×540`, `1024×720`, `1920×1080`, `3840×2160`, `5120×2880` with a 4K window and background, and with UI size equal to the window size using both the same and another background size): on character select at **Game Brightness** `203` with **UI Brightness** `120`, `203` and `300`, confirm hair and collar highlights match the scene; confirm the compass has no edges; confirm shadows, bars, chat and cursor glow look the same at every size and match Preset Off at Game = UI = `203`; confirm white text over bright sky and snow at UI `120` stays readable; confirm Preset Off at `1920×1080` and above no longer darkens text over shadows compared to `960×540`; open and close the map: no flash; switch presets and tone mappers with a menu open, zone, alt-tab and resize with no flash, missing or frozen interface; confirm `ReShade.log` has no `Highlights behind the interface are off` line (temporary fallback `while it is used` or `until restart`) and no UI buffer or composite pipeline creation error; confirm DLAA on shows no regression.
-34. With the background resolution equal to the window size, watch a cross-fade and a depth of field scene. Confirm brightness and color do not jump when the effect starts or ends.
+29. Across UI sizes (`960×540`, `1024×720`, `1920×1080`, `3840×2160`, `5120×2880` with a 4K window and background, and with UI size equal to the window size using both the same and another background size): on character select at **Game Brightness** `203` with **UI Brightness** `120`, `203` and `300`, confirm hair and collar highlights match the scene; confirm the compass has no edges; confirm shadows, bars, chat and cursor glow look the same at every size and match Preset Off at Game = UI = `203`; confirm white text over bright sky and snow at UI `120` stays readable; confirm Preset Off at `1920×1080` and above no longer darkens text over shadows compared to `960×540`; open and close the map: no flash; switch presets and tone mappers with a menu open, zone, alt-tab and resize with no flash, missing or frozen interface; confirm `ReShade.log` has no `Highlights behind the interface are off` line (temporary fallback `while it is used` or `until restart`) and no UI buffer or composite pipeline creation error; confirm DLAA on shows no regression.
+30. With the background resolution equal to the window size, watch a cross-fade and a depth of field scene. Confirm brightness and color do not jump when the effect starts or ends.
+31. With an unpatched `pol.exe`, confirm the **HDR** page shows **4GB Patch Missing** above **Output Mode**, **Info** shows **4GB Patch** as `Missing` in amber with what to do, and `ReShade.log` has one `The 4GB patch is missing` line. Apply the patch and restart. Confirm the notice and the log line are gone, and **Info** shows `On` in green. Confirm **Info** has no **Reset Category** button, is not dimmed with the `Off` preset, and its text wraps when the overlay is narrow.
+32. With the patch applied, a 4K window and Lilium's HDR Analysis enabled, play for a while and change zones. Then switch **Output Mode** 10 times, waiting for the effects to load each time. Confirm the game does not crash and the image is correct in both modes.
 
 ### Split Scene Command List (developer test)
 
@@ -206,3 +205,9 @@ The addon reads the view and projection matrices from the first scene draw that 
 23. In Ceizak Battlegrounds at K-7, face the city in `Motion Debug` and look around. Confirm the screen is gray or has motion colors, not the normal picture, and that the `ffxi_split` timing lines have `no_camera=0`.
 24. Stand still at the windmills in Jeuno in `Motion Debug` with the setting on. Confirm sails and wheels have color that is brighter toward the tips, while their towers and surroundings stay dark gray, and that a wheel that stops turns dark gray. Confirm `scenery_patched` is above 0 and close to `scenery_moving`, and `scenery_unsure` is near 0. Select `DLAA` and confirm the sails smear less than with the setting off.
 25. In `Motion Debug`, stand still and watch a door, a lift and a ship move. Confirm they have color while their surroundings stay dark gray, and that `scenery_moving` is 0 when nothing moves.
+26. Open the **Info** page and check the **DLAA** row:
+    - With **[Dev] Helper Mode** at `Copy`, or either setting above it off, confirm `Off`.
+    - Start the game with **[Dev] Split Scene Command List** off, turn it on and select `DLAA` with **[Dev] Helper Round Trip** on. Confirm `Restart Needed`.
+    - Restart with all three settings on. Confirm `Waiting for 3D Scene` until a 3D scene is shown, perhaps `Starting` for a moment, and then a steady `Active` in town, in combat and while the camera moves.
+    - End `renodx-ffxi-helper.exe` in Task Manager while a 3D scene is shown. Confirm `Helper Stopped`. Turn **[Dev] Helper Round Trip** `Off` and `On` and confirm `Active` returns.
+    - Close the game, move `nvngx_dlss.dll` away and start the game. Confirm `Unavailable` once a 3D scene is shown. Put the file back afterward.
