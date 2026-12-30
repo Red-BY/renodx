@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -70,6 +71,15 @@ enum DescriptorIndex : uint32_t {
   DESCRIPTOR_INDEX_COUNT,
 };
 
+enum TimestampIndex : uint32_t {
+  TIMESTAMP_INDEX_BEGIN,
+  TIMESTAMP_INDEX_MOTION_VECTORS_END,
+  TIMESTAMP_INDEX_DECODE_END,
+  TIMESTAMP_INDEX_DLSS_END,
+  TIMESTAMP_INDEX_END,
+  TIMESTAMP_INDEX_COUNT,
+};
+
 // Row-major storage for column vectors, like FrameMessage.
 using Matrix = std::array<double, 16u>;
 constexpr Matrix IDENTITY = {1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.};
@@ -77,6 +87,7 @@ constexpr Matrix IDENTITY = {1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0.,
 struct AllocatorSlot {
   ComPtr<ID3D12CommandAllocator> allocator;
   uint64_t frame_value = 0u;
+  bool has_timestamps = false;
 };
 
 struct Camera {
@@ -184,6 +195,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   ComPtr<ID3D12Resource> object_motion_texture;
   result = open_shared(init.motion_texture, object_motion_texture.GetAddressOf());
   if (FAILED(result)) return fail("Opening the object motion texture", result);
+  const auto timing_mapping = reinterpret_cast<HANDLE>(init.timing_mapping);
+  auto* frame_timing = static_cast<ffxi_helper::FrameTiming*>(
+      MapViewOfFile(timing_mapping, FILE_MAP_WRITE, 0u, 0u, sizeof(ffxi_helper::FrameTiming)));
+  if (frame_timing == nullptr) return fail("Timing memory mapping", HRESULT_FROM_WIN32(GetLastError()));
+  CloseHandle(timing_mapping);
 
   const auto texture_desc = input_texture->GetDesc();
   const auto width = static_cast<uint32_t>(texture_desc.Width);
@@ -332,6 +348,35 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   ComPtr<ID3D12CommandQueue> queue;
   result = device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue));
   if (FAILED(result)) return fail("Queue creation", result);
+  uint64_t timestamp_frequency = 0u;
+  result = queue->GetTimestampFrequency(&timestamp_frequency);
+  if (FAILED(result)) return fail("Reading the timestamp frequency", result);
+  const D3D12_QUERY_HEAP_DESC timestamp_heap_desc = {
+      .Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+      .Count = ALLOCATOR_RING_SIZE * TIMESTAMP_INDEX_COUNT,
+  };
+  ComPtr<ID3D12QueryHeap> timestamp_heap;
+  result = device->CreateQueryHeap(&timestamp_heap_desc, IID_PPV_ARGS(&timestamp_heap));
+  if (FAILED(result)) return fail("Timestamp heap creation", result);
+  const D3D12_HEAP_PROPERTIES readback_heap = {.Type = D3D12_HEAP_TYPE_READBACK};
+  const D3D12_RESOURCE_DESC timestamp_buffer_desc = {
+      .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+      .Width = timestamp_heap_desc.Count * sizeof(uint64_t),
+      .Height = 1u,
+      .DepthOrArraySize = 1u,
+      .MipLevels = 1u,
+      .Format = DXGI_FORMAT_UNKNOWN,
+      .SampleDesc = {.Count = 1u},
+      .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+  };
+  ComPtr<ID3D12Resource> timestamp_buffer;
+  result = device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &timestamp_buffer_desc,
+                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&timestamp_buffer));
+  if (FAILED(result)) return fail("Timestamp buffer creation", result);
+  // Stays mapped.
+  void* timestamp_data = nullptr;
+  result = timestamp_buffer->Map(0u, nullptr, &timestamp_data);
+  if (FAILED(result)) return fail("Timestamp buffer mapping", result);
   std::array<AllocatorSlot, ALLOCATOR_RING_SIZE> slots;
   for (auto& slot : slots) {
     result = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator));
@@ -643,10 +688,41 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     auto& slot = slots[slot_index];
     result = wait_for_frame(slot.frame_value, ALLOCATOR_WAIT_TIMEOUT_MS);
     if (FAILED(result)) return fail("Waiting for a command allocator", result);
+    const uint32_t first_timestamp = slot_index * TIMESTAMP_INDEX_COUNT;
+    if (std::exchange(slot.has_timestamps, false)) {
+      const auto* timestamps = static_cast<const uint64_t*>(timestamp_data) + first_timestamp;
+      if (std::is_sorted(timestamps, timestamps + TIMESTAMP_INDEX_COUNT)) {
+        const auto get_ns = [&](TimestampIndex begin, TimestampIndex end) {
+          const double time_ns =
+              static_cast<double>(timestamps[end] - timestamps[begin]) * 1e9 / static_cast<double>(timestamp_frequency);
+          return static_cast<uint32_t>(std::min(time_ns, 4e9));
+        };
+        const uint32_t sequence = frame_timing->sequence.load(std::memory_order_relaxed);
+        frame_timing->sequence.store(sequence + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        frame_timing->frame_value.store(static_cast<uint32_t>(slot.frame_value), std::memory_order_relaxed);
+        frame_timing->motion_vectors_ns.store(
+            get_ns(TIMESTAMP_INDEX_BEGIN, TIMESTAMP_INDEX_MOTION_VECTORS_END), std::memory_order_relaxed);
+        frame_timing->dlss_ns.store(get_ns(TIMESTAMP_INDEX_DECODE_END, TIMESTAMP_INDEX_DLSS_END),
+                                    std::memory_order_relaxed);
+        frame_timing->color_conversion_ns.store(
+            get_ns(TIMESTAMP_INDEX_MOTION_VECTORS_END, TIMESTAMP_INDEX_DECODE_END)
+                + get_ns(TIMESTAMP_INDEX_DLSS_END, TIMESTAMP_INDEX_END),
+            std::memory_order_relaxed);
+        frame_timing->sequence.store(sequence + 2u, std::memory_order_release);
+      }
+    }
     result = slot.allocator->Reset();
     if (FAILED(result)) return fail("Command allocator reset", result);
     result = list->Reset(slot.allocator.Get(), nullptr);
     if (FAILED(result)) return fail("Command list reset", result);
+    const bool is_timed = mode == ffxi_helper::HelperMode::DLAA
+                          && (frame.flags & ffxi_helper::FRAME_FLAG_MEASURE_TIME) != 0u;
+    const auto write_timestamp = [&](TimestampIndex index) {
+      if (!is_timed) return;
+      list->EndQuery(timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp + index);
+    };
+    write_timestamp(TIMESTAMP_INDEX_BEGIN);
 
     // Shared textures are in COMMON whenever the other process can use them.
     const bool is_copy = (mode == ffxi_helper::HelperMode::COPY);
@@ -674,12 +750,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         list->ResourceBarrier(static_cast<UINT>(input_barriers.size()), input_barriers.data());
         list->SetComputeRootDescriptorTable(3u, get_gpu_descriptor(DESCRIPTOR_INDEX_OBJECT_MOTION_SRV));
         dispatch(motion_vectors_pipeline, DESCRIPTOR_INDEX_DEPTH_SRV, DESCRIPTOR_INDEX_MOTION_UAV);
+        if (is_timed) {
+          // Keeps the two passes from overlapping, so that each has its own time.
+          const D3D12_RESOURCE_BARRIER uav_barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {}};
+          list->ResourceBarrier(1u, &uav_barrier);
+        }
+        write_timestamp(TIMESTAMP_INDEX_MOTION_VECTORS_END);
         dispatch(srgb_decode_pipeline, DESCRIPTOR_INDEX_INPUT_SRV, DESCRIPTOR_INDEX_DLSS_INPUT_UAV);
         for (auto& barrier : input_barriers) {
           std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         }
         // The last one is for the input texture, which the encode pass still reads.
         list->ResourceBarrier(static_cast<UINT>(input_barriers.size()) - 1u, input_barriers.data());
+        write_timestamp(TIMESTAMP_INDEX_DECODE_END);
 
         NVSDK_NGX_D3D12_DLSS_Eval_Params eval_params = {
             .Feature = {.pInColor = dlss_input_texture.Get(), .pInOutput = dlss_output_texture.Get()},
@@ -698,6 +781,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             NGX_D3D12_EVALUATE_DLSS_EXT(list.Get(), dlss_feature, dlss_parameters, &eval_params);
         // Ends the helper, so that the addon stops the jitter.
         if (NVSDK_NGX_FAILED(eval_result)) return fail("DLSS evaluation", static_cast<HRESULT>(eval_result));
+        write_timestamp(TIMESTAMP_INDEX_DLSS_END);
 
         // NGX changed the list's bindings.
         bind_compute_state(constants);
@@ -732,6 +816,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
     list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    write_timestamp(TIMESTAMP_INDEX_END);
+    if (is_timed) {
+      list->ResolveQueryData(timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp, TIMESTAMP_INDEX_COUNT,
+                             timestamp_buffer.Get(), first_timestamp * sizeof(uint64_t));
+      slot.has_timestamps = true;
+    }
     result = list->Close();
     if (FAILED(result)) return fail("Command list close", result);
 

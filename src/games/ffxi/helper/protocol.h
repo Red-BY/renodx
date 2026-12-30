@@ -5,14 +5,16 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 // Shared by the 32-bit addon and the 64-bit helper. The addon writes one InitMessage to the helper's standard input,
-// then one FrameMessage per frame. Closing the pipe asks the helper to exit.
+// then one FrameMessage per frame. Closing the pipe asks the helper to exit. The helper returns times through shared
+// memory, which neither side waits for.
 namespace ffxi_helper {
 
-constexpr uint32_t PROTOCOL_VERSION = 4u;
+constexpr uint32_t PROTOCOL_VERSION = 5u;
 constexpr wchar_t EXECUTABLE_NAME[] = L"renodx-ffxi-helper.exe";
 constexpr wchar_t LOG_NAME[] = L"renodx-ffxi-helper.log";
 
@@ -45,6 +47,7 @@ enum FrameFlags : uint32_t {
   FRAME_FLAG_HAS_DEPTH = 1u << 1u,
   FRAME_FLAG_RESET_HISTORY = 1u << 2u,
   FRAME_FLAG_HAS_OBJECT_MOTION = 1u << 3u,
+  FRAME_FLAG_MEASURE_TIME = 1u << 4u,
 };
 
 struct InitMessage {
@@ -59,9 +62,10 @@ struct InitMessage {
   uint64_t motion_texture;
   uint64_t input_fence;
   uint64_t output_fence;
+  uint64_t timing_mapping;
 };
 
-static_assert(sizeof(InitMessage) == 64u);
+static_assert(sizeof(InitMessage) == 72u);
 static_assert(offsetof(InitMessage, version) == 0u);
 static_assert(offsetof(InitMessage, adapter_luid_low) == 4u);
 static_assert(offsetof(InitMessage, adapter_luid_high) == 8u);
@@ -72,6 +76,7 @@ static_assert(offsetof(InitMessage, depth_texture) == 32u);
 static_assert(offsetof(InitMessage, motion_texture) == 40u);
 static_assert(offsetof(InitMessage, input_fence) == 48u);
 static_assert(offsetof(InitMessage, output_fence) == 56u);
+static_assert(offsetof(InitMessage, timing_mapping) == 64u);
 
 struct FrameMessage {
   uint64_t frame_value;
@@ -97,5 +102,24 @@ static_assert(offsetof(FrameMessage, view) == 24u);
 static_assert(offsetof(FrameMessage, projection) == 88u);
 static_assert(offsetof(FrameMessage, dlss_preset) == 152u);
 static_assert(offsetof(FrameMessage, padding) == 156u);
+
+// GPU times of the last measured DLAA frame, in shared memory that starts as zeros. Only the helper writes it.
+struct FrameTiming {
+  // Odd while the helper writes the other fields.
+  std::atomic<uint32_t> sequence;
+  // The low half of FrameMessage::frame_value.
+  std::atomic<uint32_t> frame_value;
+  std::atomic<uint32_t> motion_vectors_ns;
+  std::atomic<uint32_t> dlss_ns;
+  std::atomic<uint32_t> color_conversion_ns;
+};
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(sizeof(FrameTiming) == 20u);
+static_assert(offsetof(FrameTiming, sequence) == 0u);
+static_assert(offsetof(FrameTiming, frame_value) == 4u);
+static_assert(offsetof(FrameTiming, motion_vectors_ns) == 8u);
+static_assert(offsetof(FrameTiming, dlss_ns) == 12u);
+static_assert(offsetof(FrameTiming, color_conversion_ns) == 16u);
 
 }  // namespace ffxi_helper

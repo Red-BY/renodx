@@ -35,6 +35,7 @@
 #include "../../utils/state.hpp"
 #include "./helper_bridge.hpp"
 #include "./object_motion.hpp"
+#include "./performance.hpp"
 
 // Splits dgVoodoo2's D3D12 command list at the final scene blit: submits what is recorded so far, reopens the same
 // list on an addon-owned allocator and restores its state. The Scene Buffer can make a round trip through the 64-bit
@@ -176,6 +177,8 @@ struct AllocatorSlot {
   bool in_use_by_list = false;
   uint64_t retire_fence_value = 0u;
   bool has_timestamps = false;
+  // The page measurement that the timestamps belong to, or 0 when the frame did not go through DLAA.
+  uint32_t measurement_id = 0u;
 };
 
 struct SplitResources {
@@ -235,6 +238,7 @@ struct SplitState {
   // A raw pointer, so that unloading the addon never releases D3D12 objects.
   SplitResources* resources = nullptr;
   TimingWindow timing;
+  ffxi_performance::PageState performance;
   // The resource whose state is tracked, or 0 when the round trip is off. Atomic so that OnBarrier can ignore other
   // resources without taking the mutex.
   std::atomic<uint64_t> scene_buffer_handle = 0u;
@@ -1549,7 +1553,70 @@ static void UpdateHelperRoundTrip(bool is_enabled,
     ++motion->timing.frames;
     motion->timing.cpu_total_ms += motion->frame_cpu_ms;
     motion->timing.cpu_max_ms = std::max(motion->timing.cpu_max_ms, motion->frame_cpu_ms);
+    if (motion->frame_cpu_ms > 0.) {
+      split_state.performance.Add(ffxi_performance::TIMER_OBJECT_MOTION, motion->frame_cpu_ms);
+    }
     motion->frame_cpu_ms = 0.;
+  }
+  auto& performance = split_state.performance;
+  const bool was_measuring = std::exchange(performance.is_measuring, std::exchange(performance.is_drawn, false));
+  ffxi_performance::is_timing_draws.store(performance.is_measuring, std::memory_order_relaxed);
+  if (performance.is_measuring) {
+    const auto now = std::chrono::steady_clock::now();
+    const uint64_t now_ticks = __rdtsc();
+    if (!was_measuring) {
+      ++performance.measurement_id;
+      performance.window = {};
+      performance.shown = {};
+      performance.window_start = now;
+      for (auto& ticks : ffxi_performance::draw_callback_ticks) {
+        ticks.store(0u, std::memory_order_relaxed);
+      }
+      if (session != nullptr) {
+        session->last_timed_frame_value = static_cast<uint32_t>(session->last_frame_value);
+      }
+    } else {
+      const double frame_ms = std::chrono::duration<double, std::milli>(now - performance.last_present).count();
+      performance.Add(ffxi_performance::TIMER_FRAME, frame_ms);
+      const double ms_per_tick = frame_ms / static_cast<double>(now_ticks - performance.last_present_ticks);
+      for (uint32_t i = 0u; i < ffxi_performance::DRAW_CALLBACK_COUNT; ++i) {
+        const uint32_t ticks = ffxi_performance::draw_callback_ticks[i].exchange(0u, std::memory_order_relaxed);
+        performance.Add(static_cast<ffxi_performance::TimerId>(ffxi_performance::TIMER_SCENE_DRAWS + i),
+                        ticks * ms_per_tick);
+      }
+      if (session != nullptr) {
+        // A sample that the helper is writing right now is skipped.
+        const auto& timing = *session->timing;
+        const uint32_t sequence = timing.sequence.load(std::memory_order_acquire);
+        const uint32_t frame_value = timing.frame_value.load(std::memory_order_relaxed);
+        const uint32_t motion_vectors_ns = timing.motion_vectors_ns.load(std::memory_order_relaxed);
+        const uint32_t dlss_ns = timing.dlss_ns.load(std::memory_order_relaxed);
+        const uint32_t color_conversion_ns = timing.color_conversion_ns.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (sequence % 2u == 0u && sequence == timing.sequence.load(std::memory_order_relaxed)
+            && frame_value > session->last_timed_frame_value) {
+          session->last_timed_frame_value = frame_value;
+          performance.Add(ffxi_performance::TIMER_MOTION_VECTORS, motion_vectors_ns * 1e-6);
+          performance.Add(ffxi_performance::TIMER_DLSS, dlss_ns * 1e-6);
+          performance.Add(ffxi_performance::TIMER_COLOR_CONVERSION, color_conversion_ns * 1e-6);
+        }
+      }
+      if (now - performance.window_start >= ffxi_performance::DISPLAY_INTERVAL) {
+        performance.shown = std::exchange(performance.window, {});
+        const auto& shown = performance.shown;
+        // The three parts always have the same count.
+        if (shown[ffxi_performance::TIMER_DLAA].count != 0u && shown[ffxi_performance::TIMER_DLSS].count != 0u) {
+          const double rest_ms = shown[ffxi_performance::TIMER_DLAA].GetAverage()
+                                 - shown[ffxi_performance::TIMER_DLSS].GetAverage()
+                                 - shown[ffxi_performance::TIMER_MOTION_VECTORS].GetAverage()
+                                 - shown[ffxi_performance::TIMER_COLOR_CONVERSION].GetAverage();
+          performance.shown[ffxi_performance::TIMER_COPIES_AND_WAITING] = {.count = 1u, .total_ms = std::max(rest_ms, 0.)};
+        }
+        performance.window_start = now;
+      }
+    }
+    performance.last_present = now;
+    performance.last_present_ticks = now_ticks;
   }
   const bool is_session_ready = session != nullptr && !session->stopping
                                 && ffxi_helper_bridge::bridge_state.status == ffxi_helper_bridge::SessionStatus::READY;
@@ -1860,6 +1927,9 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
         ++split_state.timing.gpu_gaps;
         split_state.timing.gpu_gap_total_ms += gap_ms;
         split_state.timing.gpu_gap_max_ms = std::max(split_state.timing.gpu_gap_max_ms, gap_ms);
+        if (slot.measurement_id == split_state.performance.measurement_id) {
+          split_state.performance.Add(ffxi_performance::TIMER_DLAA, gap_ms);
+        }
       }
       const D3D12_RANGE written_range = {};
       resources.timestamp_readback->Unmap(0u, &written_range);
@@ -1909,6 +1979,9 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   ID3D12Resource* native_depth_buffer = nullptr;
   auto depth_buffer_state = D3D12_RESOURCE_STATE_COMMON;
   if (use_helper) {
+    if (split_state.performance.is_measuring) {
+      frame.flags |= ffxi_helper::FRAME_FLAG_MEASURE_TIME;
+    }
     if (!split_state.has_submitted_before_present || split_state.helper_mode != mode) {
       frame.flags |= ffxi_helper::FRAME_FLAG_RESET_HISTORY;
     }
@@ -2043,11 +2116,13 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
       start_next_jitter();
     }
   }
+  const bool is_dlaa_frame = use_helper && split_state.can_jitter_next_frame;
   if (resources.timestamp_heap != nullptr) {
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp + 1u);
     native_list->ResolveQueryData(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp, 2u,
                                   resources.timestamp_readback.Get(), timestamp_offset);
     slot.has_timestamps = true;
+    slot.measurement_id = (is_dlaa_frame ? split_state.performance.measurement_id : 0u);
   }
 
   // The restored viewports are the game's own.
@@ -2074,6 +2149,9 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   ++timing.splits;
   timing.cpu_total_ms += cpu_ms;
   timing.cpu_max_ms = std::max(timing.cpu_max_ms, cpu_ms);
+  if (is_dlaa_frame) {
+    split_state.performance.Add(ffxi_performance::TIMER_DLAA_FRAME, cpu_ms);
+  }
   if (timing.splits >= TIMING_LOG_INTERVAL_SPLITS) {
     renodx::utils::log::i(std::format(
         "ffxi_split: splits={} skips={} cpu_avg={:.3f}ms cpu_max={:.3f}ms gpu_gap_avg={:.3f}ms gpu_gap_max={:.3f}ms "

@@ -1,6 +1,6 @@
 # RenoDX for Final Fantasy XI
 
-RenoDX HDR and tone mapping mod for **Final Fantasy XI** (32-bit Direct3D 8) running under **Ashita 4** and **dgVoodoo2 v2.87 (`0x287`)** on Direct3D 12.
+RenoDX HDR and tone mapping mod for **Final Fantasy XI** (32-bit Direct3D 8) running through **dgVoodoo2 v2.87 (`0x287`)** on Direct3D 12.
 
 See [GLOSSARY.md](./GLOSSARY.md) for project terminology and [docs/adr/0001-wrapper-and-float-rt-baseline.md](./docs/adr/0001-wrapper-and-float-rt-baseline.md) for the wrapper/render-target decision record.
 
@@ -8,7 +8,7 @@ See [GLOSSARY.md](./GLOSSARY.md) for project terminology and [docs/adr/0001-wrap
 
 Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function state, shader hashes depend on the dgVoodoo2 version and backend:
 
-- **Launcher**: Ashita 4 in **Windowed / Borderless** mode (`pol.exe`, 32-bit `x86`).
+- **Launcher**: Developed and tested only with **Ashita 4**. The vanilla client and Windower may also work, but are untested.
 - **4GB patch**: `...\SquareEnix\PlayOnlineViewer\pol.exe` must be patched with [NTCore's 4GB Patch](https://ntcore.com/software/4gb-patch/). See [4GB Patch](#4gb-patch).
 - **dgVoodoo2**: Version `0x287` (`v2.87`) with the following baseline settings in `dgVoodoo.conf`:
   - `[General]` `OutputAPI = d3d12_fl12_0`, `FullScreenMode = false`
@@ -17,6 +17,13 @@ Because dgVoodoo2 synthesizes the D3D12 shaders from Direct3D 8 fixed-function s
   - `[DirectXExt]` `Default3DRenderFormat = argb16161616`, `Dithering = disabled`
 - **ReShade**: 32-bit ReShade loaded as `dxgi.dll` in `...\SquareEnix\PlayOnlineViewer\`.
 - **Unsupported addons**: Disable **Display Commander** and **ReshadeEffectShaderToggler (REST)** alongside RenoDX (`relimiter.addon32` is fine).
+
+### Recommended Game Settings
+
+Set these in Final Fantasy XI Config, or in your launcher's settings if it has its own:
+
+- **Window mode**: `Borderless Window`.
+- **Background resolution**: with **DLAA** on, start with your screen resolution, for example `3840x2160` on a 4K screen. DLAA is heavy, and its cost grows with this resolution: `4096x4096` has about twice as many pixels as `3840x2160`. Raise it only if your GPU has room. The **Performance** page shows what DLAA costs.
 
 ### 4GB Patch
 
@@ -44,9 +51,10 @@ The patch changes `pol.exe`, so its Square Enix signature is no longer valid. To
 5. Character name plates are also drawn into the Scene Buffer, with `0x020AB888` and the same vertex shader. They get the same per-draw flag, clamp and rescale. Their normal alpha blend is unchanged. With **DLAA** on, they are also drawn after it.
 6. `OnCreateSampler` upgrades two groups of samplers to anisotropic filtering at the level set by **Anisotropic Filtering** (default 16×): every mipmapped sampler (`max_lod > 0`), and every bilinear sampler (`0x14`, including the `4096×4096 → 3840×2160` scene downsample blit). Mipmapped `MAG=POINT` samplers (`0x1`) are included, so those textures are also smoothed up close. Point samplers without mips (`0x0`, `0x10`: map, slider brackets, logo, text) are untouched.
 7. `SwapChainPass` encodes the final display buffer to **HDR10 (PQ)** or **SDR** via the runtime **Output Mode** toggle. On swapchain initialization (falling back to the first present if display info is not yet available), `addon.cpp` queries the display via `GetDisplayInfo` and updates **Output Mode** when Windows display HDR state has changed since the last detection (`HDR10` when Windows HDR is active, `SDR` otherwise). **Gamma Correction** defaults to `2.2` in `HDR10`, and is disabled and forced off in `SDR`. Each preset keeps separate **Tone Mapping** and **Color Grading** values for `HDR10` and `SDR`. The SDR values use the same config keys with `SDR` at the end, for example `ToneMapTypeSDR`. `SyncOutputMode` switches the keys when the output mode changes. **Tone Mapper** defaults to `Prism` in `HDR10` and `Vanilla` in `SDR`. The brightness settings are shared, apply only in `HDR10`, and are not reset in `SDR`. Values saved by older versions are used for `HDR10`.
-8. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **HDR** holds the Display Output, Tone Mapping and Color Grading sections, and **Graphics** holds the settings in items 9 and 10. Debug builds also have a **Debug** page with test settings. A new section appears under **HDR** unless its name is added to `CATEGORIES`.
+8. `settings_ui.hpp` draws the settings overlay in the Falcom Engine+ style. It replaces only the drawing code: settings, presets and saved values still come from `src/utils/settings.hpp`. **HDR** holds the Display Output, Tone Mapping and Color Grading sections, and **Graphics** holds the settings in items 9 and 10. **Info** shows status, and **Performance** shows what the addon's work costs. Debug builds also have a **Debug** page with test settings. A new section appears under **HDR** unless its name is added to `CATEGORIES`.
 9. **Anisotropic Filtering** changes state that is fixed when a sampler is created. `DllMain` reads it once at startup, so changes apply after a game restart, and the overlay shows a notice until then. It is global: presets, Preset Off and **Reset All** do not change it. **Off** leaves the game's own sampler state unmodified.
 10. **DLAA** (off by default) sends the 3D scene through the 64-bit `renodx-ffxi-helper.exe`, which anti-aliases it with NVIDIA DLAA. To do this, `scene_split.hpp` submits dgVoodoo2's D3D12 command list before the first name plate or damage number, or before the scene is drawn to the display buffer when there is none, and then reopens it with the same state. The state tracking this needs is added at startup only when **DLAA** is on, so turning it on for the first time needs a game restart. After that it can be turned off and on while playing. The tracking stays until the next start. Presets, Preset Off and **Reset All** do not change **DLAA**. **DLAA Preset** (default `K`) selects the DLSS model and applies without a restart: the helper replaces only the DLSS feature and starts a new history. The list holds the presets that give different images in `nvngx_dlss.dll` 310.9.16. All other presets are the same as `K`. With DLL 310.3.0, `L` and `M` are also the same as `K`. Check this again when the DLL version changes.
+11. **Performance** measures only while the page is open and refreshes twice a second. **Frame** is the time between presents, and **Frame Share** is each row's average divided by the average frame time, not the FPS that turning a feature off would gain. **DLAA** (GPU) is the time between two timestamps in the game's queue; it includes the scene, depth and vertex copies, waiting for the helper, and any other GPU work in between, and GPU times rise when the GPU lowers its clock at low load. Under **DLAA**, the helper reports **DLSS**, **Motion Vectors**, and **Color Conversion** (sRGB decode and encode), and **Copies and Waiting** is the rest of **DLAA** (not below 0, with no maximum because the parts come from slightly different frames); replace the addon and `renodx-ffxi-helper.exe` together. **Object Motion** (CPU) covers `UpdateObjectMotion` and the scenery comparison, not pipeline lookup, bind callbacks or extra driver work; its GPU cost runs inside the game's own draws and cannot be isolated. **DLAA Frame** (CPU) starts after the checks, the state snapshot and `PrepareFrame`. **Scene Draws**, **Scene Text** and **Interface Draws** (CPU) time only this addon's own shader callbacks, not the shared RenoDX code that calls them. GPU frame time, the GPU cost of tone mapping and interface draws, the swap chain proxy and shared RenoDX code (`src/mods`, `src/utils`) are not measured.
 
 ## Known Limitations
 
@@ -123,7 +131,7 @@ Output artifact: `build/ffxi-helper/renodx-ffxi-helper.exe`. Copy it next to `re
 11. Stand near several characters with **UI Brightness** at `100` and then `300`, and confirm their names follow the slider. Repeat over a bright sky and over a dark background, with names partly hidden behind scenery, and confirm the glyph edges and occlusion look the same as before.
 12. With names on screen, confirm that nearby world geometry and effects do not change with **UI Brightness**. Note any other in-world text or marker that does.
 13. Repeat step 11 with the `Vanilla` tone mapper, where names stay at Game Brightness, and in `SDR` output mode.
-14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics**, **Info** and **Discord**. A Debug build also has **Debug**, and a Release build does not. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
+14. Open the RenoDX overlay. Confirm the header has the preset, **Settings Mode** and **Reset All** controls, and the sidebar has **HDR**, **Graphics**, **Info**, **Performance** and **Discord**. A Debug build also has **Debug**, and a Release build does not. Confirm **HDR** shows the Display Output, Tone Mapping and Color Grading cards. Switch between `Simple`, `Intermediate` and `Advanced` and confirm **HDR** rows appear and disappear at once.
 15. Change a value in `Preset #1`, switch to `Preset #2`, set a different value, and switch back. Confirm each preset keeps its own value. Restart the game and confirm `Preset #1` and **Settings Mode** are restored.
 16. Select the `Off` preset. Confirm tone mapping and grading go to the vanilla look, and that every row, reset button and **Settings Mode** is locked while the preset control still works. Return to `Preset #1` and confirm its values are unchanged.
 17. Confirm a row reset, **Reset Category** and **Reset All** restore defaults, that **Reset Category** leaves hidden rows alone, that **Output Mode** and **Peak Brightness** are never reset, and that **Reset All** keeps the **Graphics** settings. Confirm that in `SDR`, **Game Brightness** and **UI Brightness** are not reset.
@@ -174,6 +182,18 @@ Steps marked **Debug build** need the Debug addon. Do not load a Debug `renodx-d
 14. Change the preset several times in quick succession, also while the camera moves and while zoning. Confirm the helper keeps running.
 15. Select `F`, restart the game, and confirm `F` is still selected and the helper log starts with preset F only. Turn **DLAA** off and on and confirm the same.
 16. Use the new addon with a helper from before **DLAA Preset** was added. Confirm the original scene, `Helper Stopped`, and a protocol version line in the helper log. Repeat with the old addon and the new helper.
+17. Open **Performance** with **DLAA** on in a 3D scene. Confirm `Measuring...` for a moment, then values that change about twice a second. Compare **DLAA**, **Object Motion** and **DLAA Frame** with `gpu_gap_avg`, `cpu_avg` of `ffxi_motion` and `cpu_avg` of `ffxi_split` in `ReShade.log`. They should be close.
+18. Confirm the log lines still appear at the same rate, with the page open and closed.
+19. Turn **DLAA** off. Confirm its rows and **Object Motion** show `Off` within a second. Turn it on and confirm `N/A` until the scene is processed, then values.
+20. Switch to another page or close the overlay for a while, and return. Confirm `Measuring...` first, with no old numbers.
+21. Select the `Off` preset and make the overlay narrow. Confirm the page is not dimmed, has no **Reset Category**, and all numbers stay readable.
+22. Confirm **DLSS** is the largest part, and that the four parts together equal **DLAA**.
+23. Change **DLAA Preset** with the page open. Confirm the **DLSS** time changes, the helper keeps running, and the page recovers.
+24. End `renodx-ffxi-helper.exe` in Task Manager with the page open. Confirm the game continues and all DLAA rows show `N/A` within a second, not 0 and not frozen values. Turn **DLAA** off and on and confirm the values return.
+25. Use the new addon with the old helper. Confirm `Helper Stopped` on **Info** and `N/A` here.
+26. In a still scene, compare `gpu_gap_avg` in `ReShade.log` with the page open and closed. A small difference is expected.
+27. With names, damage numbers and a full chat log, confirm **Scene Draws**, **Scene Text** and **Interface Draws** show values. Hide the interface and confirm **Interface Draws** falls.
+28. In a crowded place without moving, compare `cpu_avg` in the log and the frame rate with the page open and closed. Alternate several times, because players walking by change both.
 
 ### Debug Page (Debug builds)
 

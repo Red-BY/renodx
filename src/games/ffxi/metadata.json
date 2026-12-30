@@ -5,14 +5,15 @@
   "category": "game",
   "compatibility": "in-progress",
   "status": "experimental",
-  "summary": "HDR and tone mapping mod for Final Fantasy XI running under dgVoodoo2 (D3D12) and Ashita 4.",
+  "summary": "HDR and tone mapping mod for Final Fantasy XI running through dgVoodoo2 (D3D12).",
   "tags": [
     "HDR",
     "dgVoodoo2",
     "Ashita"
   ],
   "notes": [
-    "Requires 32-bit dgVoodoo2 v2.87 (0x287) with OutputAPI = d3d12_fl12_0 and Windowed/Borderless mode (Ashita 4).",
+    "Requires 32-bit dgVoodoo2 v2.87 (0x287) with OutputAPI = d3d12_fl12_0 and Windowed/Borderless mode.",
+    "Developed and tested only with Ashita 4. The vanilla client and Windower are untested.",
     "Display Commander and ReshadeEffectShaderToggler (REST) are unsupported alongside RenoDX."
   ],
   "deploy": {
