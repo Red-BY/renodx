@@ -36,11 +36,7 @@ struct ShaderInjectData {
 #define UI_HEADROOM 8.f
 
 #ifndef __cplusplus
-#if ((__SHADER_TARGET_MAJOR == 5 && __SHADER_TARGET_MINOR >= 1) || __SHADER_TARGET_MAJOR >= 6)
 cbuffer shader_injection : register(b13, space50) {
-#elif (__SHADER_TARGET_MAJOR < 5) || ((__SHADER_TARGET_MAJOR == 5) && (__SHADER_TARGET_MINOR < 1))
-cbuffer shader_injection : register(b13) {
-#endif
   ShaderInjectData shader_injection : packoffset(c0);
 }
 

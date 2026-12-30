@@ -482,7 +482,7 @@ bool DrawDisplayCopy(reshade::api::command_list* cmd_list, const InterfaceListSt
       const auto create = [&](std::span<const uint8_t> pixel_shader, reshade::api::format format,
                               std::optional<reshade::api::blend_op> color_op) {
         renodx::utils::pipeline::PipelineSubobjects options = {
-            .vertex_shader = __swap_chain_proxy_vertex_shader_dx12,
+            .vertex_shader = __swap_chain_proxy_vertex_shader,
             .pixel_shader = pixel_shader,
         };
         options.render_target_formats = {format};
@@ -1850,17 +1850,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         });
         renodx::mods::swapchain::swap_chain_proxy_shaders = {
             {
-                reshade::api::device_api::d3d11,
-                {
-                    .vertex_shader = __swap_chain_proxy_vertex_shader_dx11,
-                    .pixel_shader = __swap_chain_proxy_pixel_shader_dx11,
-                },
-            },
-            {
                 reshade::api::device_api::d3d12,
                 {
-                    .vertex_shader = __swap_chain_proxy_vertex_shader_dx12,
-                    .pixel_shader = __swap_chain_proxy_pixel_shader_dx12,
+                    .vertex_shader = __swap_chain_proxy_vertex_shader,
+                    .pixel_shader = __swap_chain_proxy_pixel_shader,
                 },
             },
         };
