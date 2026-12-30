@@ -202,7 +202,7 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
     any_change = true;
   }
   ImGui::SetItemTooltip(
-      "Reset this preset to its default values, including hidden settings.\n"
+      "Reset this preset to its default values for the current output mode, including hidden settings.\n"
       "Output Mode, Peak Brightness and Graphics settings are kept.");
   ImGui::EndDisabled();
   ImGui::Separator();
