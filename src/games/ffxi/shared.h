@@ -33,6 +33,10 @@ struct ShaderInjectData {
   float prism_attenuation;
   float prism_input_gamut;
   float prism_output_gamut;
+  float prism_primaries;
+  float prism_shoulder;
+  float prism_compression_strength;
+  float prism_white_clip;
 };
 
 // The addon's UI buffer can hold RGB divided by this, so scene highlights behind the interface fit below 1.
@@ -76,6 +80,10 @@ cbuffer shader_injection : register(b13) {
 #define RENODX_PRISM_ATTENUATION             shader_injection.prism_attenuation
 #define RENODX_PRISM_INPUT_GAMUT             shader_injection.prism_input_gamut
 #define RENODX_PRISM_OUTPUT_GAMUT            shader_injection.prism_output_gamut
+#define RENODX_PRISM_PRIMARIES               shader_injection.prism_primaries
+#define RENODX_PRISM_SHOULDER                shader_injection.prism_shoulder
+#define RENODX_PRISM_COMPRESSION_STRENGTH    shader_injection.prism_compression_strength
+#define RENODX_PRISM_WHITE_CLIP              shader_injection.prism_white_clip
 
 #include "../../shaders/renodx.hlsl"
 

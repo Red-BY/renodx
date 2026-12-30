@@ -52,6 +52,8 @@ namespace {
 
 constexpr float SWAP_CHAIN_OUTPUT_PRESET_SDR = 0.f;
 constexpr float SWAP_CHAIN_OUTPUT_PRESET_HDR10 = 1.f;
+constexpr float GAMMA_CORRECTION_OFF = 0.f;
+constexpr float GAMMA_CORRECTION_2_2 = 1.f;
 constexpr float RENO_DRT_METHOD_REINHARD = 1.f;
 constexpr float RENO_DRT_METHOD_NEUTWO = 3.f;
 constexpr float TONE_MAP_TYPE_PRISM = 4.f;
@@ -74,6 +76,7 @@ constexpr float ANISOTROPY_LEVELS[] = {0.f, 4.f, 8.f, 16.f};
 ShaderInjectData shader_injection;
 
 float current_settings_mode = 0.f;
+std::optional<bool> detected_display_hdr;
 std::atomic<uint64_t> swapchain_size = 0u;
 // Resource last blitted to the display buffer. Identifies the Scene Buffer when size alone is ambiguous.
 std::atomic<uint64_t> scene_buffer_handle = 0u;
@@ -788,12 +791,13 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 auto* output_mode_setting = new renodx::utils::settings::Setting{
     .key = "OutputMode",
     .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-    .default_value = 1.f,
+    .default_value = SWAP_CHAIN_OUTPUT_PRESET_HDR10,
     .can_reset = false,
     .label = "Output Mode",
     .section = "Display Output",
     .tooltip = "Selects SDR or HDR10 display output.",
     .labels = {"SDR", "HDR10"},
+    .is_global = true,
 };
 
 auto* tone_map_peak_nits_setting = new renodx::utils::settings::Setting{
@@ -833,6 +837,32 @@ auto* tone_map_ui_nits_setting = new renodx::utils::settings::Setting{
     .is_enabled = []() { return output_mode_setting->GetValue() != 0.f; },
 };
 
+auto* tone_map_type_setting = new renodx::utils::settings::Setting{
+    .key = "ToneMapType",
+    .binding = &shader_injection.tone_map_type,
+    .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+    .default_value = TONE_MAP_TYPE_PRISM,
+    .can_reset = true,
+    .label = "Tone Mapper",
+    .section = "Tone Mapping",
+    .tooltip = "Sets the tone mapper type",
+    .labels = {"Vanilla", "None", "ACES", "RenoDRT", "Prism"},
+    .is_visible = []() { return current_settings_mode >= 1.f; },
+};
+
+auto* gamma_correction_setting = new renodx::utils::settings::Setting{
+    .key = "GammaCorrection",
+    .binding = &shader_injection.gamma_correction,
+    .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+    .default_value = GAMMA_CORRECTION_2_2,
+    .label = "Gamma Correction",
+    .section = "Tone Mapping",
+    .tooltip = "Emulates a display EOTF.",
+    .labels = {"Off", "2.2", "BT.1886"},
+    .is_enabled = []() { return output_mode_setting->GetValue() != 0.f; },
+    .is_visible = []() { return current_settings_mode >= 1.f; },
+};
+
 auto* anisotropic_filtering_setting = new renodx::utils::settings::Setting{
     .key = "AnisotropicFiltering",
     .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -846,23 +876,6 @@ auto* anisotropic_filtering_setting = new renodx::utils::settings::Setting{
     .is_global = true,
 };
 
-void ApplyPrismLook(float contrast, float shadow_softness, float shadows) {
-  renodx::utils::settings::UpdateSettings({
-      {"ToneMapType", TONE_MAP_TYPE_PRISM},
-      // The looks are made without gamma correction, which would darken the shadows a second time.
-      {"GammaCorrection", 0.f},
-      {"PrismAttenuation", 50.f},
-      {"ColorGradeHighlights", 50.f},
-      {"PrismHighlightDefinition", 50.f},
-      {"ColorGradeShadows", shadows},
-      {"PrismShadowSoftness", shadow_softness},
-      {"PrismDeepShadow", 0.f},
-      {"ColorGradeContrast", contrast},
-      {"ColorGradeSaturation", 50.f},
-      {"ColorGradeHighlightSaturation", 50.f},
-  });
-}
-
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "SettingsMode",
@@ -875,18 +888,7 @@ renodx::utils::settings::Settings settings = {
         .is_global = true,
     },
     output_mode_setting,
-    new renodx::utils::settings::Setting{
-        .key = "ToneMapType",
-        .binding = &shader_injection.tone_map_type,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = TONE_MAP_TYPE_PRISM,
-        .can_reset = true,
-        .label = "Tone Mapper",
-        .section = "Tone Mapping",
-        .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "None", "ACES", "RenoDRT", "Prism"},
-        .is_visible = []() { return current_settings_mode >= 1.f; },
-    },
+    tone_map_type_setting,
     new renodx::utils::settings::Setting{
         .key = "ToneMapMethod",
         .binding = &shader_injection.tone_map_method,
@@ -904,17 +906,7 @@ renodx::utils::settings::Settings settings = {
     tone_map_peak_nits_setting,
     tone_map_game_nits_setting,
     tone_map_ui_nits_setting,
-    new renodx::utils::settings::Setting{
-        .key = "GammaCorrection",
-        .binding = &shader_injection.gamma_correction,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Gamma Correction",
-        .section = "Tone Mapping",
-        .tooltip = "Emulates a display EOTF.",
-        .labels = {"Off", "2.2", "BT.1886"},
-        .is_visible = []() { return current_settings_mode >= 1.f; },
-    },
+    gamma_correction_setting,
     new renodx::utils::settings::Setting{
         .key = "ToneMapScaling",
         .binding = &shader_injection.tone_map_per_channel,
@@ -999,6 +991,53 @@ renodx::utils::settings::Settings settings = {
         .is_enabled = []() { return shader_injection.tone_map_type >= 1.f; },
         .parse = [](float value) { return value - 1.f; },
         .is_visible = []() { return current_settings_mode >= 2.f && shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PrismPrimaries",
+        .binding = &shader_injection.prism_primaries,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Primaries",
+        .section = "Tone Mapping",
+        .tooltip = "Selects Prism Default filmic primaries or Neutral hue-preserving primaries.",
+        .labels = {"Prism Default", "Neutral"},
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PrismShoulder",
+        .binding = &shader_injection.prism_shoulder,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .label = "Shoulder",
+        .section = "Tone Mapping",
+        .tooltip = "Reinhard rolls off highlights earlier; C-Infinity Rolloff stays closer to 1:1 before rolling off.",
+        .labels = {"Reinhard", "C-Infinity Rolloff"},
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PrismCompressionStrength",
+        .binding = &shader_injection.prism_compression_strength,
+        .default_value = 1.5f,
+        .label = "Compression Strength",
+        .section = "Tone Mapping",
+        .tooltip = "Higher values compress highlights more.",
+        .min = 1.f,
+        .max = 5.f,
+        .format = "%.2f",
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM
+                   && shader_injection.prism_shoulder != 0.f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "PrismWhiteClip",
+        .binding = &shader_injection.prism_white_clip,
+        .default_value = 100.f,
+        .label = "White Clip",
+        .section = "Tone Mapping",
+        .tooltip = "Scene brightness that reaches peak brightness.",
+        .min = 1.f,
+        .max = 100.f,
+        .format = "%.0f",
+        .is_visible = []() { return current_settings_mode >= 1.f && shader_injection.tone_map_type == TONE_MAP_TYPE_PRISM; },
     },
     new renodx::utils::settings::Setting{
         .key = "PrismInputGamut",
@@ -1150,32 +1189,6 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return shader_injection.tone_map_type != TONE_MAP_TYPE_PRISM; },
     },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .can_reset = false,
-        .label = "HDR Look",
-        .section = "Color Grading",
-        .tooltip = "Applies the Prism author's recommended look, with more contrast and deeper shadows.\n"
-                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
-                   "Exposure and brightness settings are kept.",
-        .on_click = []() {
-          ApplyPrismLook(53.75f, 28.f, 36.f);
-          return true;
-        },
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .can_reset = false,
-        .label = "Neutral",
-        .section = "Color Grading",
-        .tooltip = "Applies Prism without extra contrast or shadow changes.\n"
-                   "Selects the Prism tone mapper, turns Gamma Correction off and replaces your Color Grading values.\n"
-                   "Exposure and brightness settings are kept.",
-        .on_click = []() {
-          ApplyPrismLook(50.f, 50.f, 50.f);
-          return true;
-        },
-    },
     anisotropic_filtering_setting,
     split_scene_command_list_setting,
     helper_round_trip_setting,
@@ -1210,6 +1223,73 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("ColorGradeFlare", 0.f);
 }
 
+void SyncOutputMode() {
+  const bool is_hdr_output = output_mode_setting->GetValue() != 0.f;
+  gamma_correction_setting->default_value = is_hdr_output ? GAMMA_CORRECTION_2_2 : GAMMA_CORRECTION_OFF;
+  if (is_hdr_output) {
+    shader_injection.peak_white_nits = tone_map_peak_nits_setting->GetValue();
+    shader_injection.diffuse_white_nits = tone_map_game_nits_setting->GetValue();
+    shader_injection.graphics_white_nits = tone_map_ui_nits_setting->GetValue();
+    shader_injection.gamma_correction = gamma_correction_setting->GetValue();
+    shader_injection.swap_chain_output_preset = SWAP_CHAIN_OUTPUT_PRESET_HDR10;
+  } else {
+    shader_injection.peak_white_nits = 1.f;
+    shader_injection.diffuse_white_nits = 1.f;
+    shader_injection.graphics_white_nits = 1.f;
+    shader_injection.gamma_correction = GAMMA_CORRECTION_OFF;
+    shader_injection.swap_chain_output_preset = SWAP_CHAIN_OUTPUT_PRESET_SDR;
+  }
+
+  // mods::swapchain applies the requested space later in this present and again on every swapchain init.
+  const auto output_color_space = (is_hdr_output
+                                       ? reshade::api::color_space::hdr10_st2084
+                                       : reshade::api::color_space::srgb_nonlinear);
+  if (!renodx::mods::swapchain::set_color_space
+      || renodx::mods::swapchain::target_color_space != output_color_space) {
+    renodx::mods::swapchain::SetColorSpace(output_color_space);
+  }
+}
+
+void DetectDisplayOutputMode(reshade::api::swapchain* swapchain) {
+  if (swapchain == nullptr) return;
+  const auto display_info = renodx::utils::swapchain::GetDisplayInfo(swapchain);
+  if (!display_info.display_config.has_value()) return;
+
+  const bool is_display_hdr = display_info.hdr_supported && display_info.hdr_enabled;
+  if (detected_display_hdr.has_value() && *detected_display_hdr == is_display_hdr) return;
+  detected_display_hdr = is_display_hdr;
+
+  const float detected_output_mode = is_display_hdr ? SWAP_CHAIN_OUTPUT_PRESET_HDR10 : SWAP_CHAIN_OUTPUT_PRESET_SDR;
+  {
+    const std::unique_lock lock(renodx::utils::mutex::global_mutex);
+    output_mode_setting->default_value = detected_output_mode;
+    output_mode_setting->Set(detected_output_mode)->Write();
+    gamma_correction_setting->default_value = is_display_hdr ? GAMMA_CORRECTION_2_2 : GAMMA_CORRECTION_OFF;
+    if (!renodx::utils::settings::IsPresetOff()) {
+      const auto preset_name = renodx::utils::settings::GetCurrentPresetName();
+      if (!preset_name.empty()) {
+        int saved_value = 0;
+        if (!reshade::get_config_value(nullptr, preset_name.c_str(), gamma_correction_setting->key.c_str(),
+                                       saved_value)) {
+          gamma_correction_setting->Set(gamma_correction_setting->default_value)->Write();
+        }
+      }
+    }
+  }
+
+  renodx::utils::log::i(is_display_hdr
+                            ? "Display HDR is active; using HDR10 output (default Gamma Correction: 2.2)."
+                            : "Display is in SDR mode; using SDR output (Gamma Correction off).");
+}
+
+void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  (void)resize;
+  DetectDisplayOutputMode(swapchain);
+  if (detected_display_hdr.has_value()) {
+    SyncOutputMode();
+  }
+}
+
 void OnPresent(reshade::api::command_queue* queue,
                reshade::api::swapchain* swapchain,
                const reshade::api::rect* source_rect,
@@ -1237,26 +1317,10 @@ void OnPresent(reshade::api::command_queue* queue,
       (static_cast<uint64_t>(back_buffer_desc.texture.width) << 32u) | back_buffer_desc.texture.height,
       std::memory_order_relaxed);
 
-  const bool is_hdr_output = output_mode_setting->GetValue() != 0.f;
-  if (is_hdr_output) {
-    shader_injection.peak_white_nits = tone_map_peak_nits_setting->GetValue();
-    shader_injection.diffuse_white_nits = tone_map_game_nits_setting->GetValue();
-    shader_injection.graphics_white_nits = tone_map_ui_nits_setting->GetValue();
-    shader_injection.swap_chain_output_preset = SWAP_CHAIN_OUTPUT_PRESET_HDR10;
-  } else {
-    shader_injection.peak_white_nits = 1.f;
-    shader_injection.diffuse_white_nits = 1.f;
-    shader_injection.graphics_white_nits = 1.f;
-    shader_injection.swap_chain_output_preset = SWAP_CHAIN_OUTPUT_PRESET_SDR;
+  if (!detected_display_hdr.has_value()) {
+    DetectDisplayOutputMode(swapchain);
   }
-
-  // mods::swapchain applies the requested space later in this present and again on every swapchain init.
-  const auto output_color_space = (is_hdr_output
-                                       ? reshade::api::color_space::hdr10_st2084
-                                       : reshade::api::color_space::srgb_nonlinear);
-  if (renodx::mods::swapchain::target_color_space != output_color_space) {
-    renodx::mods::swapchain::SetColorSpace(output_color_space);
-  }
+  SyncOutputMode();
 }
 
 bool OnCreateSampler(reshade::api::device* device, reshade::api::sampler_desc& desc) {
@@ -1784,6 +1848,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         renodx::mods::swapchain::expected_constant_buffer_space = 50;
         renodx::mods::swapchain::use_resource_cloning = true;
         renodx::mods::swapchain::SetUseHDR10(true);
+        // Defer DXGI color space signaling until display detection selects SDR or HDR10.
+        renodx::mods::swapchain::set_color_space = false;
         // dgVoodoo2 Default3DRenderFormat=argb16161616 allocates 64-bit r16g16b16a16_typeless
         // resources with r16g16b16a16_unorm views. Upgrade full-size display buffers and 3D scene
         // buffers (>= 1024x720) to r16g16b16a16_float so tiny dynamic textures are left untouched.
@@ -1818,6 +1884,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
         reshade::register_event<reshade::addon_event::create_sampler>(OnCreateSampler);
         reshade::register_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
+        reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
         reshade::register_event<reshade::addon_event::present>(OnPresent);
         reshade::register_event<reshade::addon_event::init_command_list>(OnInitCommandList);
         reshade::register_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
@@ -1840,7 +1907,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_overlay(renodx::utils::settings::overlay_title.c_str(), ffxi_ui::OnRegisterOverlay);
       reshade::unregister_event<reshade::addon_event::create_sampler>(OnCreateSampler);
       reshade::unregister_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
+      reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
+      detected_display_hdr.reset();
       reshade::unregister_event<reshade::addon_event::init_command_list>(OnInitCommandList);
       reshade::unregister_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
       reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetCommandList);

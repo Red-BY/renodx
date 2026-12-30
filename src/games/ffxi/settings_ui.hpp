@@ -281,7 +281,6 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
 
       for (auto* setting : *renodx::utils::settings::settings) {
         if (setting->section != section || !is_active_row(setting)) continue;
-        if (setting->value_type == renodx::utils::settings::SettingValueType::BUTTON) continue;
 
         bool changed = false;
         ImGui::TableNextRow();
@@ -373,25 +372,6 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         }
       }
       ImGui::EndTable();
-    }
-
-    // Buttons share one line below the rows, at equal widths.
-    std::vector<renodx::utils::settings::Setting*> buttons;
-    for (auto* setting : *renodx::utils::settings::settings) {
-      if (setting->value_type != renodx::utils::settings::SettingValueType::BUTTON) continue;
-      if (setting->section != section || !is_active_row(setting)) continue;
-      buttons.push_back(setting);
-    }
-    for (size_t i = 0u; i < buttons.size(); ++i) {
-      if (i != 0u) {
-        ImGui::SameLine();
-      }
-      const auto button_count = static_cast<float>(buttons.size());
-      const float button_width = (available_width - (style.ItemSpacing.x * (button_count - 1.f))) / button_count;
-      if (ImGui::Button(buttons[i]->label.c_str(), ImVec2(button_width, 0.f)) && buttons[i]->on_click()) {
-        any_change = true;
-      }
-      ImGui::SetItemTooltip("%s", buttons[i]->tooltip.c_str());
     }
 
     ImGui::EndChild();
