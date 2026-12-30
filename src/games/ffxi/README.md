@@ -24,6 +24,7 @@ Set these in Final Fantasy XI Config, or in your launcher's settings if it has i
 
 - **Window mode**: `Borderless Window`.
 - **Background resolution**: with **DLAA** on, start with your screen resolution, for example `3840x2160` on a 4K screen. DLAA is heavy, and its cost grows with this resolution: `4096x4096` has about twice as many pixels as `3840x2160`. Raise it only if your GPU has room. The **Performance** page shows what DLAA costs.
+- **DLAA Preset**: keep `K`, the best choice for most players. If your GPU struggles, try the lighter `E` or `F` (CNN). `L` and `M` are very heavy and are not recommended here: they are made for upscaling from low resolutions, which DLAA does not do.
 
 ### 4GB Patch
 
@@ -69,7 +70,7 @@ The patch changes `pol.exe`, so its Square Enix signature is no longer valid. To
 - **Damage number and name plate brightness**: Both are still tone mapped and graded with the scene. They can end up slightly below UI Brightness. With `RenoDRT`, a 1000-nit peak and default brightness, white is about 2% lower. Lower peaks and higher UI Brightness increase the difference.
 - **Damage numbers and name plates in Vanilla**: The Vanilla tone mapper keeps both at Game Brightness. The `MAX` blend for damage numbers is fixed when the pipeline is created, so it also applies in Vanilla and with Preset Off, where the additive layer can look slightly dimmer than the original.
 - **Other scene text**: Melee and offensive spell damage numbers were confirmed in game to follow UI Brightness. Healing numbers were not tested. Other pop-up text may use other shaders and stay HDR. Any other draw that uses one of the two shader pairs is also limited to UI Brightness.
-- **Anisotropic Filtering reach**: UI draws that use a bilinear sampler are upgraded too. For the `4096×4096 → 3840×2160` scene blit, 4×, 8× and 16× should look the same, and only **Off** should differ.
+- **Anisotropic Filtering reach**: UI draws that use a bilinear sampler are upgraded too. For the `4096×4096 → 3840×2160` scene blit, 2×, 4×, 8× and 16× should look the same, and only **Off** should differ.
 - **Prism and in-world text**: Prism compresses highlights earlier than `RenoDRT`, so damage numbers and name plates end up further below UI Brightness.
 - **Names behind scenery in DLAA**: Names are drawn without jitter but are tested against the jittered scene depth. Names partly behind scenery can shimmer slightly at the edge that hides them.
 - **Object motion for one frame**: A character has only camera motion in its first frame, and sometimes for one more frame when the game changes its index buffer. When the number of identical models changes, some of them can have wrong motion for one frame. Scenery that starts to move, such as a door or a windmill that appears, also has only camera motion for one frame.
@@ -138,7 +139,7 @@ Output artifact: `build/ffxi-helper/renodx-ffxi-helper.exe`. Copy it next to `re
 18. Make the overlay narrow, then wide. Confirm the header controls move below the title instead of covering it, and that every row stays usable.
 19. With no saved **Graphics** values, confirm **Anisotropic Filtering** is `16x`, **DLAA** is `Off`, no restart notice is shown, and the image matches the previous version.
 20. Change **Anisotropic Filtering**. Confirm the image does not change, the restart notice appears, and it disappears when the original value is selected again. Switch presets and confirm the value stays the same.
-21. Restart with **Anisotropic Filtering** at `Off`, `4x`, `8x` and `16x`. Compare ground textures at a shallow angle, and confirm the value is kept and no notice is shown.
+21. Restart with **Anisotropic Filtering** at `Off`, `2x`, `4x`, `8x` and `16x`. Compare ground textures at a shallow angle, and confirm the value is kept and no notice is shown.
 22. After damage numbers have been shown, confirm `ReShade.log` has the `Overrode 0xA468F74B` line and no other `Overrode` line, and confirm damage numbers do not glow over bright areas and have no solid or dark boxes.
 23. With no saved values, confirm **Tone Mapper** is `Prism` in `HDR10` and `Vanilla` in `SDR`. Select `Prism` in `SDR` and confirm both modes have **Primaries** `Neutral` and **Shoulder** `C-Infinity Rolloff`. Confirm **Gamma Correction** is `2.2` in `HDR10` and disabled in `SDR`. Confirm **Reset All** returns each mode to these defaults. Switch between `Prism` and every other tone mapper and confirm the image changes at once, with no black, flashing or wrongly colored pixels.
 24. Check which rows appear:

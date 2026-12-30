@@ -75,7 +75,7 @@ constexpr uint32_t INTERFACE_FILL_PS_HASH = 0xBCE32EDAu;
 constexpr uint32_t INTERFACE_COMPOSITE_PS_HASH = 0x41CE20BCu;
 constexpr uint32_t UI_HEADROOM_PAUSE_FRAMES = 60u;
 // Indexed by the Anisotropic Filtering setting. The first entry is Off.
-constexpr float ANISOTROPY_LEVELS[] = {0.f, 4.f, 8.f, 16.f};
+constexpr float ANISOTROPY_LEVELS[] = {0.f, 2.f, 4.f, 8.f, 16.f};
 // Indexed by the DLAA Preset setting. The index is saved, so add new presets at the end.
 constexpr ffxi_helper::DlssPreset DLSS_PRESETS[] = {
     ffxi_helper::DlssPreset::E,
@@ -891,13 +891,13 @@ auto* gamma_correction_setting = new renodx::utils::settings::Setting{
 auto* anisotropic_filtering_setting = new renodx::utils::settings::Setting{
     .key = "AnisotropicFiltering",
     .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-    .default_value = 3.f,
+    .default_value = 4.f,
     .label = "Anisotropic Filtering",
     .section = "Graphics",
     .tooltip = "Keeps distant and angled textures sharp. Higher levels are sharper.\n"
                "Off uses the game's own texture filtering.\n"
                "Restart the game to apply.",
-    .labels = {"Off", "4x", "8x", "16x"},
+    .labels = {"Off", "2x", "4x", "8x", "16x"},
     .is_global = true,
 };
 
