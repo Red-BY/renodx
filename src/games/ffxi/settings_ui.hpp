@@ -65,15 +65,15 @@ struct TimingRow {
 };
 
 constexpr TimingRow GPU_TIMING_ROWS[] = {
-    {.id = ffxi_performance::TIMER_DLAA, .label = "DLAA"},
-    {.id = ffxi_performance::TIMER_DLSS, .label = "DLSS", .is_part = true},
+    {.id = ffxi_performance::TIMER_ANTI_ALIASING, .label = "DLAA"},
+    {.id = ffxi_performance::TIMER_UPSCALER, .label = "DLSS", .is_part = true},
     {.id = ffxi_performance::TIMER_MOTION_VECTORS, .label = "Motion Vectors", .is_part = true},
     {.id = ffxi_performance::TIMER_COLOR_CONVERSION, .label = "Color Conversion", .is_part = true},
     {.id = ffxi_performance::TIMER_COPIES_AND_WAITING, .label = "Copies and Waiting", .is_part = true},
 };
 constexpr TimingRow CPU_TIMING_ROWS[] = {
     {.id = ffxi_performance::TIMER_OBJECT_MOTION, .label = "Object Motion"},
-    {.id = ffxi_performance::TIMER_DLAA_FRAME, .label = "DLAA Frame"},
+    {.id = ffxi_performance::TIMER_ANTI_ALIASING_FRAME, .label = "DLAA Frame"},
     {.id = ffxi_performance::TIMER_SCENE_DRAWS, .label = "Scene Draws"},
     {.id = ffxi_performance::TIMER_SCENE_TEXT, .label = "Scene Text"},
     {.id = ffxi_performance::TIMER_INTERFACE_DRAWS, .label = "Interface Draws"},
@@ -358,30 +358,30 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         draw_status_row("4GB Patch", THEME_STATUS_GOOD, "On", nullptr);
       }
 
-      switch (ffxi_split::dlaa_status.load(std::memory_order_relaxed)) {
-        case ffxi_split::DlaaStatus::OFF:
+      switch (ffxi_split::anti_aliasing_status.load(std::memory_order_relaxed)) {
+        case ffxi_split::AntiAliasingStatus::OFF:
           draw_status_row("DLAA", THEME_TEXT_DIM, "Off", nullptr);
           break;
-        case ffxi_split::DlaaStatus::RESTART_REQUIRED:
+        case ffxi_split::AntiAliasingStatus::RESTART_REQUIRED:
           draw_status_row("DLAA", THEME_STATUS_WARNING, "Restart Needed", "Restart the game to use DLAA.");
           break;
-        case ffxi_split::DlaaStatus::HELPER_FAILED:
+        case ffxi_split::AntiAliasingStatus::HELPER_FAILED:
           draw_status_row("DLAA", THEME_STATUS_WARNING, "Helper Stopped",
                           "Turn DLAA off and on in Graphics. If this returns, check ReShade.log.");
           break;
-        case ffxi_split::DlaaStatus::STARTING:
+        case ffxi_split::AntiAliasingStatus::STARTING:
           draw_status_row("DLAA", THEME_TEXT_DIM, "Starting", nullptr);
           break;
-        case ffxi_split::DlaaStatus::UNAVAILABLE:
+        case ffxi_split::AntiAliasingStatus::UNAVAILABLE:
           draw_status_row("DLAA", THEME_STATUS_WARNING, "Unavailable",
                           "Needs an NVIDIA RTX GPU and nvngx_dlss.dll next to renodx-ffxi-helper.exe. "
                           "Restart the game after adding the file.");
           break;
-        case ffxi_split::DlaaStatus::WAITING:
+        case ffxi_split::AntiAliasingStatus::WAITING:
           draw_status_row("DLAA", THEME_TEXT_DIM, "Waiting for 3D Scene",
                           "If this stays during play, check ReShade.log.");
           break;
-        case ffxi_split::DlaaStatus::ACTIVE:
+        case ffxi_split::AntiAliasingStatus::ACTIVE:
           draw_status_row("DLAA", THEME_STATUS_GOOD, "Active", nullptr);
           break;
       }
@@ -403,8 +403,8 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
       ImGui::TextDisabled("Measuring...");
     } else {
       const double frame_ms = frame_timer.GetAverage();
-      const bool is_dlaa_off =
-          (ffxi_split::dlaa_status.load(std::memory_order_relaxed) == ffxi_split::DlaaStatus::OFF);
+      const bool is_anti_aliasing_off = (ffxi_split::anti_aliasing_status.load(std::memory_order_relaxed)
+                                         == ffxi_split::AntiAliasingStatus::OFF);
       ImGui::PushStyleColor(ImGuiCol_ChildBg, THEME_CARD);
       ImGui::PushStyleColor(ImGuiCol_PlotHistogram, THEME_ACCENT_DIM);
       ImGui::BeginChild(
@@ -447,7 +447,7 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
             ImGui::TextUnformatted(row.label);
             ImGui::TableSetColumnIndex(1);
             if (timer.count == 0u) {
-              ImGui::TextDisabled("%s", is_dlaa_off ? "Off" : "N/A");
+              ImGui::TextDisabled("%s", is_anti_aliasing_off ? "Off" : "N/A");
               continue;
             }
             const double average_ms = timer.GetAverage();

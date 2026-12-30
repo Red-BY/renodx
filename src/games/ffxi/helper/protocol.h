@@ -20,14 +20,14 @@ constexpr wchar_t LOG_NAME[] = L"renodx-ffxi-helper.log";
 
 // The helper signals the output fence to one of these values when it can accept frames.
 constexpr uint64_t READY_FENCE_VALUE = 1u;
-constexpr uint64_t READY_DLAA_FENCE_VALUE = 2u;
+constexpr uint64_t READY_ANTI_ALIASING_FENCE_VALUE = 2u;
 constexpr uint64_t FIRST_FRAME_FENCE_VALUE = 3u;
 
 enum class HelperMode : uint32_t {
   COPY = 0u,
   DEBUG_DEPTH = 1u,
   DEBUG_MOTION = 2u,
-  DLAA = 3u,
+  ANTI_ALIASING = 3u,
 };
 
 // Values of NVSDK_NGX_DLSS_Hint_Render_Preset. Only the presets that differ in nvngx_dlss.dll 310.9.16. All others
@@ -103,14 +103,14 @@ static_assert(offsetof(FrameMessage, projection) == 88u);
 static_assert(offsetof(FrameMessage, dlss_preset) == 152u);
 static_assert(offsetof(FrameMessage, padding) == 156u);
 
-// GPU times of the last measured DLAA frame, in shared memory that starts as zeros. Only the helper writes it.
+// GPU times of the last measured anti-aliased frame, in shared memory that starts as zeros. Only the helper writes it.
 struct FrameTiming {
   // Odd while the helper writes the other fields.
   std::atomic<uint32_t> sequence;
   // The low half of FrameMessage::frame_value.
   std::atomic<uint32_t> frame_value;
   std::atomic<uint32_t> motion_vectors_ns;
-  std::atomic<uint32_t> dlss_ns;
+  std::atomic<uint32_t> upscaler_ns;
   std::atomic<uint32_t> color_conversion_ns;
 };
 
@@ -119,7 +119,7 @@ static_assert(sizeof(FrameTiming) == 20u);
 static_assert(offsetof(FrameTiming, sequence) == 0u);
 static_assert(offsetof(FrameTiming, frame_value) == 4u);
 static_assert(offsetof(FrameTiming, motion_vectors_ns) == 8u);
-static_assert(offsetof(FrameTiming, dlss_ns) == 12u);
+static_assert(offsetof(FrameTiming, upscaler_ns) == 12u);
 static_assert(offsetof(FrameTiming, color_conversion_ns) == 16u);
 
 }  // namespace ffxi_helper

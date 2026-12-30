@@ -65,8 +65,8 @@ enum DescriptorIndex : uint32_t {
   DESCRIPTOR_INDEX_MOTION_UAV,
   DESCRIPTOR_INDEX_OUTPUT_UAV,
   DESCRIPTOR_INDEX_INPUT_SRV,
-  DESCRIPTOR_INDEX_DLSS_INPUT_UAV,
-  DESCRIPTOR_INDEX_DLSS_OUTPUT_SRV,
+  DESCRIPTOR_INDEX_UPSCALER_INPUT_UAV,
+  DESCRIPTOR_INDEX_UPSCALER_OUTPUT_SRV,
   DESCRIPTOR_INDEX_OBJECT_MOTION_SRV,
   DESCRIPTOR_INDEX_COUNT,
 };
@@ -75,7 +75,7 @@ enum TimestampIndex : uint32_t {
   TIMESTAMP_INDEX_BEGIN,
   TIMESTAMP_INDEX_MOTION_VECTORS_END,
   TIMESTAMP_INDEX_DECODE_END,
-  TIMESTAMP_INDEX_DLSS_END,
+  TIMESTAMP_INDEX_UPSCALER_END,
   TIMESTAMP_INDEX_END,
   TIMESTAMP_INDEX_COUNT,
 };
@@ -220,17 +220,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
                                            IID_PPV_ARGS(&motion_texture));
   if (FAILED(result)) return fail("Motion texture creation", result);
-  // The scene in linear color, before and after DLSS.
+  // The scene in linear color, before and after the upscaler.
   work_texture_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-  ComPtr<ID3D12Resource> dlss_input_texture;
+  ComPtr<ID3D12Resource> upscaler_input_texture;
   result = device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &work_texture_desc,
                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
-                                           IID_PPV_ARGS(&dlss_input_texture));
+                                           IID_PPV_ARGS(&upscaler_input_texture));
   if (FAILED(result)) return fail("DLSS input texture creation", result);
-  ComPtr<ID3D12Resource> dlss_output_texture;
+  ComPtr<ID3D12Resource> upscaler_output_texture;
   result = device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &work_texture_desc,
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                           IID_PPV_ARGS(&dlss_output_texture));
+                                           IID_PPV_ARGS(&upscaler_output_texture));
   if (FAILED(result)) return fail("DLSS output texture creation", result);
 
   const D3D12_DESCRIPTOR_HEAP_DESC descriptor_heap_desc = {
@@ -253,10 +253,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   device->CreateUnorderedAccessView(output_texture.Get(), nullptr, nullptr,
                                     get_cpu_descriptor(DESCRIPTOR_INDEX_OUTPUT_UAV));
   device->CreateShaderResourceView(input_texture.Get(), nullptr, get_cpu_descriptor(DESCRIPTOR_INDEX_INPUT_SRV));
-  device->CreateUnorderedAccessView(dlss_input_texture.Get(), nullptr, nullptr,
-                                    get_cpu_descriptor(DESCRIPTOR_INDEX_DLSS_INPUT_UAV));
-  device->CreateShaderResourceView(dlss_output_texture.Get(), nullptr,
-                                   get_cpu_descriptor(DESCRIPTOR_INDEX_DLSS_OUTPUT_SRV));
+  device->CreateUnorderedAccessView(upscaler_input_texture.Get(), nullptr, nullptr,
+                                    get_cpu_descriptor(DESCRIPTOR_INDEX_UPSCALER_INPUT_UAV));
+  device->CreateShaderResourceView(upscaler_output_texture.Get(), nullptr,
+                                   get_cpu_descriptor(DESCRIPTOR_INDEX_UPSCALER_OUTPUT_SRV));
   device->CreateShaderResourceView(object_motion_texture.Get(), nullptr,
                                    get_cpu_descriptor(DESCRIPTOR_INDEX_OBJECT_MOTION_SRV));
 
@@ -602,7 +602,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
   }
 
-  result = output_fence->Signal(dlss_feature != nullptr ? ffxi_helper::READY_DLAA_FENCE_VALUE
+  result = output_fence->Signal(dlss_feature != nullptr ? ffxi_helper::READY_ANTI_ALIASING_FENCE_VALUE
                                                         : ffxi_helper::READY_FENCE_VALUE);
   if (FAILED(result)) return fail("Ready signal", result);
   log(std::format("Ready, {}x{}.", width, height));
@@ -624,11 +624,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     auto mode = static_cast<ffxi_helper::HelperMode>(frame.mode);
     if ((frame.flags & REQUIRED_FLAGS) != REQUIRED_FLAGS
         || (mode != ffxi_helper::HelperMode::DEBUG_DEPTH && mode != ffxi_helper::HelperMode::DEBUG_MOTION
-            && (mode != ffxi_helper::HelperMode::DLAA || dlss_feature == nullptr))) {
+            && (mode != ffxi_helper::HelperMode::ANTI_ALIASING || dlss_feature == nullptr))) {
       mode = ffxi_helper::HelperMode::COPY;
     }
 
-    if (mode == ffxi_helper::HelperMode::DLAA && frame.dlss_preset != dlss_preset) {
+    if (mode == ffxi_helper::HelperMode::ANTI_ALIASING && frame.dlss_preset != dlss_preset) {
       result = wait_for_frame(last_frame_value, ALLOCATOR_WAIT_TIMEOUT_MS);
       if (FAILED(result)) return fail("Waiting for the last frame", result);
       release_dlss_feature();
@@ -649,7 +649,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         .jitter = {frame.jitter_x, frame.jitter_y},
     };
     bool is_reset = true;
-    if (mode == ffxi_helper::HelperMode::DEBUG_MOTION || mode == ffxi_helper::HelperMode::DLAA) {
+    if (mode == ffxi_helper::HelperMode::DEBUG_MOTION || mode == ffxi_helper::HelperMode::ANTI_ALIASING) {
       Camera camera = {};
       std::ranges::copy(frame.view, camera.view.begin());
       std::ranges::copy(frame.projection, camera.projection.begin());
@@ -703,11 +703,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         frame_timing->frame_value.store(static_cast<uint32_t>(slot.frame_value), std::memory_order_relaxed);
         frame_timing->motion_vectors_ns.store(
             get_ns(TIMESTAMP_INDEX_BEGIN, TIMESTAMP_INDEX_MOTION_VECTORS_END), std::memory_order_relaxed);
-        frame_timing->dlss_ns.store(get_ns(TIMESTAMP_INDEX_DECODE_END, TIMESTAMP_INDEX_DLSS_END),
-                                    std::memory_order_relaxed);
+        frame_timing->upscaler_ns.store(get_ns(TIMESTAMP_INDEX_DECODE_END, TIMESTAMP_INDEX_UPSCALER_END),
+                                        std::memory_order_relaxed);
         frame_timing->color_conversion_ns.store(
             get_ns(TIMESTAMP_INDEX_MOTION_VECTORS_END, TIMESTAMP_INDEX_DECODE_END)
-                + get_ns(TIMESTAMP_INDEX_DLSS_END, TIMESTAMP_INDEX_END),
+                + get_ns(TIMESTAMP_INDEX_UPSCALER_END, TIMESTAMP_INDEX_END),
             std::memory_order_relaxed);
         frame_timing->sequence.store(sequence + 2u, std::memory_order_release);
       }
@@ -716,7 +716,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (FAILED(result)) return fail("Command allocator reset", result);
     result = list->Reset(slot.allocator.Get(), nullptr);
     if (FAILED(result)) return fail("Command list reset", result);
-    const bool is_timed = mode == ffxi_helper::HelperMode::DLAA
+    const bool is_timed = mode == ffxi_helper::HelperMode::ANTI_ALIASING
                           && (frame.flags & ffxi_helper::FRAME_FLAG_MEASURE_TIME) != 0u;
     const auto write_timestamp = [&](TimestampIndex index) {
       if (!is_timed) return;
@@ -737,11 +737,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
       list->CopyResource(output_texture.Get(), input_texture.Get());
     } else {
       bind_compute_state(constants);
-      if (mode == ffxi_helper::HelperMode::DLAA) {
+      if (mode == ffxi_helper::HelperMode::ANTI_ALIASING) {
         std::array<D3D12_RESOURCE_BARRIER, 4u> input_barriers = {
             make_transition(motion_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            make_transition(dlss_input_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            make_transition(upscaler_input_texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             make_transition(object_motion_texture, D3D12_RESOURCE_STATE_COMMON,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
@@ -756,7 +756,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
           list->ResourceBarrier(1u, &uav_barrier);
         }
         write_timestamp(TIMESTAMP_INDEX_MOTION_VECTORS_END);
-        dispatch(srgb_decode_pipeline, DESCRIPTOR_INDEX_INPUT_SRV, DESCRIPTOR_INDEX_DLSS_INPUT_UAV);
+        dispatch(srgb_decode_pipeline, DESCRIPTOR_INDEX_INPUT_SRV, DESCRIPTOR_INDEX_UPSCALER_INPUT_UAV);
         for (auto& barrier : input_barriers) {
           std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         }
@@ -765,7 +765,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         write_timestamp(TIMESTAMP_INDEX_DECODE_END);
 
         NVSDK_NGX_D3D12_DLSS_Eval_Params eval_params = {
-            .Feature = {.pInColor = dlss_input_texture.Get(), .pInOutput = dlss_output_texture.Get()},
+            .Feature = {.pInColor = upscaler_input_texture.Get(), .pInOutput = upscaler_output_texture.Get()},
             .pInDepth = depth_texture.Get(),
             .pInMotionVectors = motion_texture.Get(),
             .InJitterOffsetX = frame.jitter_x,
@@ -781,17 +781,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             NGX_D3D12_EVALUATE_DLSS_EXT(list.Get(), dlss_feature, dlss_parameters, &eval_params);
         // Ends the helper, so that the addon stops the jitter.
         if (NVSDK_NGX_FAILED(eval_result)) return fail("DLSS evaluation", static_cast<HRESULT>(eval_result));
-        write_timestamp(TIMESTAMP_INDEX_DLSS_END);
+        write_timestamp(TIMESTAMP_INDEX_UPSCALER_END);
 
         // NGX changed the list's bindings.
         bind_compute_state(constants);
-        auto dlss_output_barrier = make_transition(dlss_output_texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        list->ResourceBarrier(1u, &dlss_output_barrier);
+        auto upscaler_output_barrier = make_transition(upscaler_output_texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1u, &upscaler_output_barrier);
         list->SetComputeRootDescriptorTable(3u, get_gpu_descriptor(DESCRIPTOR_INDEX_INPUT_SRV));
-        dispatch(srgb_encode_pipeline, DESCRIPTOR_INDEX_DLSS_OUTPUT_SRV, DESCRIPTOR_INDEX_OUTPUT_UAV);
-        std::swap(dlss_output_barrier.Transition.StateBefore, dlss_output_barrier.Transition.StateAfter);
-        const std::array<D3D12_RESOURCE_BARRIER, 2u> end_barriers = {dlss_output_barrier, input_barriers.back()};
+        dispatch(srgb_encode_pipeline, DESCRIPTOR_INDEX_UPSCALER_OUTPUT_SRV, DESCRIPTOR_INDEX_OUTPUT_UAV);
+        std::swap(upscaler_output_barrier.Transition.StateBefore, upscaler_output_barrier.Transition.StateAfter);
+        const std::array<D3D12_RESOURCE_BARRIER, 2u> end_barriers = {upscaler_output_barrier, input_barriers.back()};
         list->ResourceBarrier(static_cast<UINT>(end_barriers.size()), end_barriers.data());
       } else if (mode == ffxi_helper::HelperMode::DEBUG_MOTION) {
         std::array<D3D12_RESOURCE_BARRIER, 2u> motion_barriers = {
