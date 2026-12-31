@@ -99,18 +99,17 @@ enum SkipReason : uint32_t {
   SKIP_REASON_NO_SNAPSHOT = 1u << 4u,
   SKIP_REASON_NO_LAYOUT = 1u << 5u,
   SKIP_REASON_ALLOCATORS_BUSY = 1u << 6u,
-  // These skip only the helper round trip.
+  // These skip the helper round trip and its split.
   SKIP_REASON_UNSUPPORTED_SCENE_BUFFER = 1u << 7u,
   SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE = 1u << 8u,
   // These skip only the depth copy.
   SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER = 1u << 9u,
   SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE = 1u << 10u,
-  // These skip nothing. They warn that the depth buffer may not hold the whole scene.
-  WARNING_DEPTH_BUFFER_REUSED = 1u << 11u,
-  WARNING_DEPTH_BUFFER_CLEARED_AGAIN = 1u << 12u,
-  WARNING_ANTI_ALIASING_UNAVAILABLE = 1u << 13u,
+  // These skip nothing. The first one warns that the depth buffer may not hold the whole scene.
+  WARNING_DEPTH_BUFFER_CLEARED_AGAIN = 1u << 11u,
+  WARNING_ANTI_ALIASING_UNAVAILABLE = 1u << 12u,
   // Skips only the split before scene text. The blit split still runs.
-  SKIP_REASON_SCENE_TEXT_SPLIT = 1u << 14u,
+  SKIP_REASON_SCENE_TEXT_SPLIT = 1u << 13u,
 };
 
 enum class SplitPoint : uint8_t {
@@ -707,14 +706,14 @@ static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
   reshade::api::resource depth_buffer = {0u};
   if (scene_buffer_handle != 0u && count != 0u && rtvs[0].handle != 0u) {
     target = renodx::utils::resource::GetResourceFromView(device, rtvs[0]);
-    if (dsv.handle != 0u) {
-      depth_buffer = renodx::utils::resource::GetResourceFromView(device, dsv);
-    }
   }
   const bool is_scene_buffer = (target.handle != 0u && target.handle == scene_buffer_handle);
+  if (is_scene_buffer && dsv.handle != 0u) {
+    depth_buffer = renodx::utils::resource::GetResourceFromView(device, dsv);
+  }
 
   std::unique_lock lock(split_state.mutex);
-  if (depth_buffer.handle != 0u && is_scene_buffer) {
+  if (depth_buffer.handle != 0u) {
     split_state.frame_inputs.depth_buffer_handle = depth_buffer.handle;
     if (split_state.depth_buffer_handle != depth_buffer.handle) {
       split_state.depth_buffer_handle = depth_buffer.handle;
@@ -722,9 +721,6 @@ static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
       split_state.depth_buffer_usages.try_emplace(depth_buffer.handle, reshade::api::resource_usage::undefined);
       split_state.is_tracking_depth.store(true, std::memory_order_relaxed);
     }
-  } else if (depth_buffer.handle != 0u && split_state.depth_buffer_handle == depth_buffer.handle) {
-    LogOnce(&split_state, WARNING_DEPTH_BUFFER_REUSED, "",
-            "The scene depth buffer is also used with another render target.");
   }
   const auto found = split_state.lists.find(cmd_list);
   if (found == split_state.lists.end()) return;
@@ -1455,7 +1451,7 @@ static void UpdateHelperRoundTrip(ffxi_helper::AntiAliasingMethod method,
     split_state.logged_skip_reasons &=
         ~(SKIP_REASON_UNSUPPORTED_SCENE_BUFFER | SKIP_REASON_UNKNOWN_SCENE_BUFFER_STATE
           | SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER | SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE
-          | WARNING_DEPTH_BUFFER_REUSED | WARNING_DEPTH_BUFFER_CLEARED_AGAIN | WARNING_ANTI_ALIASING_UNAVAILABLE
+          | WARNING_DEPTH_BUFFER_CLEARED_AGAIN | WARNING_ANTI_ALIASING_UNAVAILABLE
           | SKIP_REASON_SCENE_TEXT_SPLIT);
     split_state.logged_late_draws.clear();
     ffxi_helper_bridge::Stop(ffxi_helper_bridge::SessionStatus::STOPPED);
