@@ -135,3 +135,17 @@ Output artifact: `build/ffxi-helper/renodx-ffxi-helper.exe`. Copy it next to `re
 
 - **DLAA**: The `external/DLSS` submodule has an older `nvngx_dlss.dll`, in which presets `L` and `M` are the same as `K`. Never put that older DLL in a release. NGX writes its logs to `%LOCALAPPDATA%\renodx-ffxi-helper`.
 - **FSR**: The AMD headers in `helper/ffx` are unmodified copies from the same SDK as the DLLs. When the SDK version changes, update the headers and both DLLs together.
+
+### Release Package
+
+`release/package.ps1` makes `build32/ffxi-release/renodx-ffxi.zip`, which Git ignores. It does not upload anything. The name must not change, because the download link in the README depends on it.
+
+1. Download the DLLs listed in [Anti-Aliasing Files](../README.md#anti-aliasing-files), and extract the official [dgVoodoo2 2.87.8](https://github.com/dege-diosg/dgVoodoo2/releases/tag/v2.87.8) zip. Keep both outside the repository.
+2. Commit all changes, and build the helper from an **x64** prompt.
+3. From an **x86** VS 2022 Developer Prompt with LLVM on `PATH`, run:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File src/games/ffxi/release/package.ps1 -DlssDll <path to nvngx_dlss.dll> -FsrDir <folder with both AMD DLLs> -DgVoodooDir <dgVoodoo2 folder>
+   ```
+
+The script checks the downloads, builds the addon and makes `dgVoodoo.conf` from the dgVoodoo2 default. It stops if the helper is out of date or a file contains a local path. When DLSS, FSR or dgVoodoo2 changes, update the hashes and line numbers in the script, the texts in `release/` and the README together.
