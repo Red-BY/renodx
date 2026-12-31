@@ -416,6 +416,22 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, THEME_CARD);
+    ImGui::BeginChild(
+        "##CreditsCard",
+        ImVec2(0.f, 0.f),
+        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::TextColored(THEME_ACCENT, "Credits");
+    ImGui::Spacing();
+    ImGui::TextWrapped("DLAA uses NVIDIA DLSS. This mod is not affiliated with or endorsed by NVIDIA.");
+    ImGui::TextWrapped("FSR 3 and FSR 4 use the AMD FSR SDK. This mod is not affiliated with or endorsed by AMD.");
+    ImGui::TextWrapped("dgVoodoo2 by Dege: github.com/dege-diosg/dgVoodoo2");
+    ImGui::TextWrapped("Luma Framework by Filippo Tarpini and contributors, including Hlib Omelchenko: reference for DLSS in 32-bit games and motion vectors.");
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
   }
 
   if (is_performance_page) {
