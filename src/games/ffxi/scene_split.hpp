@@ -1995,7 +1995,14 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
                                                        split_state.anti_aliasing_method, split_state.dlss_preset);
     }
   }
-  if (is_text_split && !use_helper) return false;
+  if (!use_helper) {
+    // There is nothing to exchange, so the game's list stays open.
+    if (!is_text_split) {
+      ResetFrameInputs(&split_state);
+      split_state.has_submitted_since_present = false;
+    }
+    return false;
+  }
 
   ffxi_helper::FrameMessage frame = {
       .mode = static_cast<uint32_t>(mode),
@@ -2005,57 +2012,55 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   };
   ID3D12Resource* native_depth_buffer = nullptr;
   auto depth_buffer_state = D3D12_RESOURCE_STATE_COMMON;
-  if (use_helper) {
-    if (split_state.performance.is_measuring) {
-      frame.flags |= ffxi_helper::FRAME_FLAG_MEASURE_TIME;
-    }
-    if (!split_state.has_submitted_before_present || split_state.helper_mode != mode) {
-      frame.flags |= ffxi_helper::FRAME_FLAG_RESET_HISTORY;
-    }
-    if (mode == ffxi_helper::HelperMode::ANTI_ALIASING
-        && !ffxi_helper_bridge::bridge_state.session->has_anti_aliasing) {
-      LogOnce(&split_state, WARNING_ANTI_ALIASING_UNAVAILABLE, "",
-              "The selected anti-aliasing is unavailable, so the scene is unchanged. "
-              "renodx-ffxi-helper.log has the reason.");
-    }
-    const auto& inputs = split_state.frame_inputs;
-    if (inputs.has_camera) {
-      frame.flags |= ffxi_helper::FRAME_FLAG_HAS_CAMERA;
-      std::ranges::copy(inputs.view, frame.view);
-      std::ranges::copy(inputs.projection, frame.projection);
+  if (split_state.performance.is_measuring) {
+    frame.flags |= ffxi_helper::FRAME_FLAG_MEASURE_TIME;
+  }
+  if (!split_state.has_submitted_before_present || split_state.helper_mode != mode) {
+    frame.flags |= ffxi_helper::FRAME_FLAG_RESET_HISTORY;
+  }
+  if (mode == ffxi_helper::HelperMode::ANTI_ALIASING
+      && !ffxi_helper_bridge::bridge_state.session->has_anti_aliasing) {
+    LogOnce(&split_state, WARNING_ANTI_ALIASING_UNAVAILABLE, "",
+            "The selected anti-aliasing is unavailable, so the scene is unchanged. "
+            "renodx-ffxi-helper.log has the reason.");
+  }
+  const auto& inputs = split_state.frame_inputs;
+  if (inputs.has_camera) {
+    frame.flags |= ffxi_helper::FRAME_FLAG_HAS_CAMERA;
+    std::ranges::copy(inputs.view, frame.view);
+    std::ranges::copy(inputs.projection, frame.projection);
+  } else {
+    ++split_state.timing.frames_without_camera;
+  }
+  if (inputs.depth_buffer_handle != 0u) {
+    auto* depth_buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(inputs.depth_buffer_handle));
+    const D3D12_RESOURCE_DESC scene_desc = native_scene_buffer->GetDesc();
+    const D3D12_RESOURCE_DESC desc = depth_buffer->GetDesc();
+    auto usage = reshade::api::resource_usage::undefined;
+    split_state.depth_buffer_usages.if_contains(inputs.depth_buffer_handle,
+                                                [&usage](const auto& entry) {
+                                                  const auto& [handle, tracked_usage] = entry;
+                                                  usage = tracked_usage;
+                                                });
+    if (desc.Format != DXGI_FORMAT_R24G8_TYPELESS || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
+        || desc.SampleDesc.Count != 1u || desc.Width != scene_desc.Width || desc.Height != scene_desc.Height) {
+      LogOnce(&split_state, SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER, "Scene depth skipped: ",
+              "the depth buffer is not a readable single-sample R24G8 texture with the size of the Scene Buffer.");
+    } else if (usage == reshade::api::resource_usage::undefined) {
+      LogOnce(&split_state, SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE, "Scene depth skipped: ",
+              "the depth buffer state is unknown.");
     } else {
-      ++split_state.timing.frames_without_camera;
-    }
-    if (inputs.depth_buffer_handle != 0u) {
-      auto* depth_buffer = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(inputs.depth_buffer_handle));
-      const D3D12_RESOURCE_DESC scene_desc = native_scene_buffer->GetDesc();
-      const D3D12_RESOURCE_DESC desc = depth_buffer->GetDesc();
-      auto usage = reshade::api::resource_usage::undefined;
-      split_state.depth_buffer_usages.if_contains(inputs.depth_buffer_handle,
-                                                  [&usage](const auto& entry) {
-                                                    const auto& [handle, tracked_usage] = entry;
-                                                    usage = tracked_usage;
-                                                  });
-      if (desc.Format != DXGI_FORMAT_R24G8_TYPELESS || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
-          || desc.SampleDesc.Count != 1u || desc.Width != scene_desc.Width || desc.Height != scene_desc.Height) {
-        LogOnce(&split_state, SKIP_REASON_UNSUPPORTED_DEPTH_BUFFER, "Scene depth skipped: ",
-                "the depth buffer is not a readable single-sample R24G8 texture with the size of the Scene Buffer.");
-      } else if (usage == reshade::api::resource_usage::undefined) {
-        LogOnce(&split_state, SKIP_REASON_UNKNOWN_DEPTH_BUFFER_STATE, "Scene depth skipped: ",
-                "the depth buffer state is unknown.");
-      } else {
-        // Same mapping as ReShade's convert_usage_to_resource_states. general has no D3D12 state bits.
-        auto state_bits = static_cast<uint32_t>(usage) & 0xFFFFFFFu;
-        if (usage == reshade::api::resource_usage::depth_stencil) {
-          state_bits = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-        } else if ((usage & reshade::api::resource_usage::depth_stencil)
-                   == reshade::api::resource_usage::depth_stencil) {
-          state_bits &= ~static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        }
-        native_depth_buffer = depth_buffer;
-        depth_buffer_state = static_cast<D3D12_RESOURCE_STATES>(state_bits);
-        frame.flags |= ffxi_helper::FRAME_FLAG_HAS_DEPTH;
+      // Same mapping as ReShade's convert_usage_to_resource_states. general has no D3D12 state bits.
+      auto state_bits = static_cast<uint32_t>(usage) & 0xFFFFFFFu;
+      if (usage == reshade::api::resource_usage::depth_stencil) {
+        state_bits = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+      } else if ((usage & reshade::api::resource_usage::depth_stencil)
+                 == reshade::api::resource_usage::depth_stencil) {
+        state_bits &= ~static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE);
       }
+      native_depth_buffer = depth_buffer;
+      depth_buffer_state = static_cast<D3D12_RESOURCE_STATES>(state_bits);
+      frame.flags |= ffxi_helper::FRAME_FLAG_HAS_DEPTH;
     }
   }
   // The split is certain from here on. The rest of this frame has no jitter.
@@ -2066,7 +2071,7 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
     motion->current.has_camera = split_state.frame_inputs.has_camera;
     motion->current.view = split_state.frame_inputs.view;
     motion->current.projection = split_state.frame_inputs.projection;
-    if (use_helper && motion->draw_count != 0u) {
+    if (motion->draw_count != 0u) {
       frame.flags |= ffxi_helper::FRAME_FLAG_HAS_OBJECT_MOTION;
     }
   } else if (motion != nullptr) {
@@ -2094,16 +2099,13 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp);
   }
   if (motion != nullptr) {
-    // Without the helper, nothing uses this frame's motion.
-    if (use_helper && motion->pending_list == cmd_list) {
+    if (motion->pending_list == cmd_list) {
       ffxi_motion::FlushVertexCopies(motion, native_list);
     }
     motion->DropPendingCopies();
   }
-  if (use_helper) {
-    ffxi_helper_bridge::RecordInput(native_device, native_list, native_scene_buffer, scene_buffer_state,
-                                    native_depth_buffer, depth_buffer_state, slot_index);
-  }
+  ffxi_helper_bridge::RecordInput(native_device, native_list, native_scene_buffer, scene_buffer_state,
+                                  native_depth_buffer, depth_buffer_state, slot_index);
   result = native_list->Close();
   if (FAILED(result)) {
     DisableSession(&split_state, "Command list close", result);
@@ -2116,7 +2118,7 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   split_state.native_queue->ExecuteCommandLists(1u, submitted_lists);
   // A second split before a reset has just submitted the work recorded on the previous slot.
   RetireActiveSlot(&split_state, &list);
-  const bool is_frame_submitted = use_helper && ffxi_helper_bridge::SubmitFrame(split_state.native_queue, frame);
+  const bool is_frame_submitted = ffxi_helper_bridge::SubmitFrame(split_state.native_queue, frame);
   split_state.has_submitted_since_present = is_frame_submitted;
   split_state.helper_mode = mode;
 
@@ -2129,24 +2131,22 @@ static bool TrySplit(reshade::api::command_list* cmd_list,
   list.active_allocator_slot = static_cast<int32_t>(slot_index);
   resources.next_slot = (slot_index + 1u) % ALLOCATOR_RING_SIZE;
 
-  if (use_helper) {
-    list.uses_helper_objects = true;
-    ffxi_helper_bridge::RecordOutput(native_list, native_scene_buffer, scene_buffer_state, is_frame_submitted);
-    constexpr uint32_t REQUIRED_FLAGS = ffxi_helper::FRAME_FLAG_HAS_CAMERA | ffxi_helper::FRAME_FLAG_HAS_DEPTH;
-    split_state.can_jitter_next_frame =
-        is_frame_submitted && mode == ffxi_helper::HelperMode::ANTI_ALIASING
-        && ffxi_helper_bridge::bridge_state.session->has_anti_aliasing
-        && (frame.flags & REQUIRED_FLAGS) == REQUIRED_FLAGS;
-    if (split_state.can_jitter_next_frame) {
-      split_state.scene_width = ffxi_helper_bridge::bridge_state.session->width;
-      split_state.scene_height = ffxi_helper_bridge::bridge_state.session->height;
-    }
-    // After a text split, more draws of this frame go into the Scene Buffer, so its blit starts the next jitter.
-    if (!is_text_split) {
-      start_next_jitter();
-    }
+  list.uses_helper_objects = true;
+  ffxi_helper_bridge::RecordOutput(native_list, native_scene_buffer, scene_buffer_state, is_frame_submitted);
+  constexpr uint32_t REQUIRED_FLAGS = ffxi_helper::FRAME_FLAG_HAS_CAMERA | ffxi_helper::FRAME_FLAG_HAS_DEPTH;
+  split_state.can_jitter_next_frame =
+      is_frame_submitted && mode == ffxi_helper::HelperMode::ANTI_ALIASING
+      && ffxi_helper_bridge::bridge_state.session->has_anti_aliasing
+      && (frame.flags & REQUIRED_FLAGS) == REQUIRED_FLAGS;
+  if (split_state.can_jitter_next_frame) {
+    split_state.scene_width = ffxi_helper_bridge::bridge_state.session->width;
+    split_state.scene_height = ffxi_helper_bridge::bridge_state.session->height;
   }
-  const bool is_anti_aliased_frame = use_helper && split_state.can_jitter_next_frame;
+  // After a text split, more draws of this frame go into the Scene Buffer, so its blit starts the next jitter.
+  if (!is_text_split) {
+    start_next_jitter();
+  }
+  const bool is_anti_aliased_frame = split_state.can_jitter_next_frame;
   if (resources.timestamp_heap != nullptr) {
     native_list->EndQuery(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp + 1u);
     native_list->ResolveQueryData(resources.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_timestamp, 2u,
