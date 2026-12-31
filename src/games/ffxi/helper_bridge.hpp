@@ -146,21 +146,15 @@ static DWORD WINAPI WatchSession(void* parameter) {
       break;
     }
 
-    uint64_t submitted_value = 0u;
-    {
-      const std::shared_lock lock(session->mutex);
-      submitted_value = session->last_frame_value;
-    }
-    const uint64_t completed_value = session->output_fence->GetCompletedValue();
-    const auto now = std::chrono::steady_clock::now();
+    // The game's queue signals the input of a frame and then waits for its output, so the input fence is ahead only
+    // while the helper works on that frame. It is read first, so a frame that finishes in between does not count.
     // PrepareFrame limits how long the helper may take to become ready.
-    if (submitted_value < ffxi_helper::FIRST_FRAME_FENCE_VALUE || completed_value >= submitted_value) {
+    const uint64_t input_value = session->input_fence->GetCompletedValue();
+    const auto now = std::chrono::steady_clock::now();
+    if (input_value <= session->output_fence->GetCompletedValue()) {
       pending_value = 0u;
-    } else if (pending_value == 0u || completed_value >= pending_value) {
-      pending_value = submitted_value;
-      pending_since = now;
-    } else if (session->input_fence->GetCompletedValue() < pending_value) {
-      // The game's own GPU work is late, so the helper cannot start yet.
+    } else if (input_value != pending_value) {
+      pending_value = input_value;
       pending_since = now;
     } else if (now - pending_since >= FRAME_TIMEOUT) {
       failure = "stopped responding";
