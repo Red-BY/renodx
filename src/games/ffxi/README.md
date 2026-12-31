@@ -68,3 +68,7 @@ The full list is under [Known Limitations](./docs/technical.md#known-limitations
 - [Capability inventory](./docs/capabilities.md): what the addon uses from RenoDX and ReShade, and why.
 - [Manual verification](./docs/testing.md): in-game checks after a change.
 - [Glossary](./GLOSSARY.md) and [wrapper decision record](./docs/adr/0001-wrapper-and-float-rt-baseline.md).
+
+## Credits
+
+- **[Luma Framework](https://github.com/Filoppi/Luma-Framework)** by Filippo Tarpini and contributors, including Hlib Omelchenko: reference for running DLSS from a 32-bit game and for motion vectors. No Luma code is included.
