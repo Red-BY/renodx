@@ -4,7 +4,7 @@ Final Fantasy XI is a 32-bit Direct3D 8 game with no native modern shader or HDR
 
 ## Considered Options
 
-- **dgVoodoo2 D3D11 (`d3d11_fl11_0`)**: More common in existing dgVoodoo2 RenoDX mods (such as `castlevanialos`), but the target environment uses D3D12. We retain D3D11 only as an explicit fallback if DevKit inspection or resource handling hits a D3D12-specific blocker.
+- **dgVoodoo2 D3D11 (`d3d11_fl11_0`)**: More common in existing dgVoodoo2 RenoDX mods (such as `castlevanialos`), but the target environment uses D3D12. The addon has no D3D11 support. We would add it only if DevKit inspection or resource handling hits a D3D12-specific blocker.
 - **RenoDX-only resource upgrades with `Default3DRenderFormat = auto` (8-bit)**: Forces C++ hooks to intercept and upgrade every dgVoodoo2-internal D3D12 render target and view alias. Letting dgVoodoo2 allocate 16-bit-per-channel 3D render targets means RenoDX only has to change view formats to float on the large targets, which reduces hook fragility.
 - **Allowing Display Commander / REST alongside RenoDX**: Display Commander hooks swapchain/HDR presentation and conflicts with RenoDX's `SwapChainPass` and color-space management; REST can interfere with shader/RT tracking. Both are excluded from the supported stack.
 

@@ -65,5 +65,6 @@ The full list is under [Known Limitations](./docs/technical.md#known-limitations
 ## Development
 
 - [Technical notes](./docs/technical.md): how the mod works, all known limitations, Prism, and how to build it.
+- [Capability inventory](./docs/capabilities.md): what the addon uses from RenoDX and ReShade, and why.
 - [Manual verification](./docs/testing.md): in-game checks after a change.
 - [Glossary](./GLOSSARY.md) and [wrapper decision record](./docs/adr/0001-wrapper-and-float-rt-baseline.md).
