@@ -1307,6 +1307,8 @@ void OnPresent(reshade::api::command_queue* queue,
 #ifndef NDEBUG
   use_object_motion = object_motion_setting->GetValue() != 0.f;
 #endif
+  // Adopts a queue that was created before the previous one was destroyed.
+  ffxi_split::OnInitCommandQueue(queue);
   ffxi_split::UpdateHelperRoundTrip(
       static_cast<ffxi_helper::AntiAliasingMethod>(static_cast<uint32_t>(anti_aliasing_setting->GetValue())),
       use_object_motion, GetHelperMode() == ffxi_helper::HelperMode::ANTI_ALIASING,
