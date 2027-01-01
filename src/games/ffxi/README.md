@@ -56,7 +56,6 @@ The patch changes `pol.exe`, so its Square Enix signature is no longer valid. To
 
 - **Untested GPUs**: `FSR 4`, and all anti-aliasing on AMD and Intel GPUs, are untested.
 - **Restarts**: **Anisotropic Filtering** changes apply after a game restart. Turning anti-aliasing on for the first time also needs one.
-- **Highlights behind the interface**: In `SDR` and with the `Vanilla` tone mapper, bright scene parts are clipped behind transparent interface.
 
 The full list is under [Known Limitations](./docs/technical.md#known-limitations). Report problems in the [RenoDX Discord](https://discord.com/invite/renodx). Include the version from `renodx-ffxi-version.txt`, `ReShade.log`, and `renodx-ffxi-helper.log` if you use anti-aliasing.
 
