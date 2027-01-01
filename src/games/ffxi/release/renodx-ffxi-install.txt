@@ -1,34 +1,28 @@
 RenoDX for Final Fantasy XI
 
 WHAT YOU NEED
-- Final Fantasy XI with Ashita 4. The vanilla client and Windower may also work,
-  but are untested.
+- Final Fantasy XI. Tested with Ashita 4. The vanilla client and Windower may
+  also work, but are untested.
 - NTCore's 4GB Patch: https://ntcore.com/software/4gb-patch/
 - ReShade 6.8.0 or newer with full add-on support: https://reshade.me/
   Tested with 6.9.1.
 - For DLAA: an NVIDIA RTX GPU.
-- For FSR 3 and FSR 4: the Microsoft Visual C++ Redistributable (x64). Many PCs
-  already have it: https://aka.ms/vc14/vc_redist.x64.exe
+- For FSR 3 and FSR 4: the Microsoft Visual C++ Redistributable (x64):
+  https://aka.ms/vc14/vc_redist.x64.exe
 - For FSR 4: a Radeon RX 6000 or newer. FSR 4 is untested.
 
 dgVoodoo2 2.87.8 is included. Newer versions are untested.
-Disable Display Commander and ReshadeEffectShaderToggler (REST). They are not
-supported together with this mod.
 
 INSTALL
-1. Close the game and PlayOnline.
-2. Open the folder ...\SquareEnix\PlayOnlineViewer. It contains pol.exe.
-3. If the folder already has D3D8.dll or dgVoodoo.conf, rename them to keep a
-   copy. The files in this zip have the same names and would replace them.
-4. Extract all files from this zip into the folder.
-5. Run the 4GB Patch and select pol.exe in this folder. Do not select
-   bootloader\pol.exe in the Ashita folder.
-6. Run the ReShade installer, select the same pol.exe, and choose
+1. Extract all files from this zip into the folder
+   ...\SquareEnix\PlayOnlineViewer. It contains pol.exe.
+2. Run the 4GB Patch and select pol.exe in this folder.
+3. Run the ReShade installer, select the same pol.exe, and choose
    DirectX 10/11/12. The folder must then contain dxgi.dll. If you already use
    ReShade there, keep it and your ReShade.ini.
-7. Set the game's window mode to Borderless Window.
-8. Start the game with Ashita and press Home to open ReShade. RenoDX is on the
-   Add-ons tab. Its Info page shows if the 4GB Patch is on.
+4. Set the game's window mode to Borderless Window.
+5. Start the game and press Home to open ReShade. RenoDX is on the Add-ons tab.
+   Its Info page shows if the 4GB Patch is on.
 
 ANTI-ALIASING
 It is off at first. Select Anti-Aliasing Method on the Graphics page, then restart
@@ -36,10 +30,9 @@ the game. Use DLAA on NVIDIA RTX GPUs. FSR 3 works on a wide variety of GPUs. Al
 anti-aliasing on AMD and Intel GPUs is untested.
 
 UPDATE
-1. Close the game and PlayOnline.
-2. If you changed dgVoodoo.conf, do not replace it. Extract all other files and
+1. If you changed dgVoodoo.conf, do not replace it. Extract all other files and
    check that your file has the settings below.
-3. Always replace renodx-ffxi.addon32 and renodx-ffxi-helper.exe together.
+2. Always replace renodx-ffxi.addon32 and renodx-ffxi-helper.exe together.
    Anti-aliasing does not work with files from different versions.
 
 Your RenoDX settings are in ReShade.ini. An update does not change them.
@@ -57,13 +50,11 @@ These differ from the dgVoodoo2 defaults:
 PROBLEMS
 Report problems in the RenoDX Discord: https://discord.com/invite/renodx
 Include the version from renodx-ffxi-version.txt, ReShade.log, and
-renodx-ffxi-helper.log if you use anti-aliasing. ReShade.log contains folder
-paths. If your Windows user name is in them, replace it before you post the log.
+renodx-ffxi-helper.log if you use anti-aliasing.
 
 UNINSTALL
-Close the game and delete the files that came with this zip from the folder.
-Rename your old D3D8.dll and dgVoodoo.conf back if you kept them. ReShade and the
-4GB Patch are separate and stay installed.
+Delete the files that came with this zip from the folder. ReShade and the 4GB
+Patch are separate and stay installed.
 
 LICENSES
 DLAA uses NVIDIA DLSS. FSR 3 and FSR 4 use the AMD FSR SDK. The NVIDIA and AMD
