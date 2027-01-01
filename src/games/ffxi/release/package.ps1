@@ -56,7 +56,7 @@ Copy-Item -Destination $stage -LiteralPath @(
   "$FsrDir\amd_fidelityfx_loader_dx12.dll",
   "$FsrDir\amd_fidelityfx_upscaler_dx12.dll",
   "$DgVoodooDir\MS\x86\D3D8.dll",
-  "$PSScriptRoot\renodx-ffxi-install.txt",
+  "$PSScriptRoot\README.txt",
   "$PSScriptRoot\renodx-ffxi-notices.txt",
   "$PSScriptRoot\renodx-ffxi-nvidia-license.txt")
 
