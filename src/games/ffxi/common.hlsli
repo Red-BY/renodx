@@ -28,7 +28,7 @@ bool IsUiScaled() {
 }
 
 // addon.cpp sets custom_scene_text_mode before every draw of each shader that reads it:
-// 0 = world draw, 1 = scene text, 2 = scene text with MAX blend.
+// -1 = blur around a character, 0 = world draw, 1 = scene text, 2 = scene text with MAX blend.
 bool IsSceneText() {
   return shader_injection.custom_scene_text_mode > 0.5f;
 }

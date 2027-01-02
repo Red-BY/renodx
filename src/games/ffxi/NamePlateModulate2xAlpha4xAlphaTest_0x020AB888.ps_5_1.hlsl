@@ -21,11 +21,14 @@ void main(
 {
   float4 r0,r1,r2;
 
-  // CUSTOM: Scene text keeps the original clamps.
+  // CUSTOM: Scene text and the blur around a character keep the original clamps.
   const bool custom_is_scene_text = IsSceneText();
-  const bool custom_unclamp = IsUnclamped() && !custom_is_scene_text;
+  const bool custom_is_character_blur = shader_injection.custom_scene_text_mode < -0.5f;
+  const bool custom_unclamp = IsUnclamped() && !custom_is_scene_text && !custom_is_character_blur;
 
   r0.xyzw = t0[0].Sample(s0[0], v5.xy).xyzw;
+  // CUSTOM: The game's own image cannot hold RGB above 1. The float image can, which would make the tint too bright.
+  if (custom_is_character_blur) r0.xyz = saturate(r0.xyz);
   r2.xyzw = saturate(v2.xyzw);
   r1.xyz = r0.xyz * r2.xyz;
   // CUSTOM: Input of the clamp below.
