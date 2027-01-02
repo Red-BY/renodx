@@ -39,10 +39,10 @@
 
 // Splits dgVoodoo2's D3D12 command list at the final scene blit: submits what is recorded so far, reopens the same
 // list on an addon-owned allocator and restores its state. The Scene Buffer can make a round trip through the 64-bit
-// helper between the two halves, together with the frame's camera and depth. For anti-aliasing, the viewport of Scene
-// Buffer draws also moves by a sub-pixel jitter. In anti-aliasing mode the split moves to just before the first scene
-// text draw, so that the text is drawn on top of the result. Scene draws whose shape can change also write motion
-// vectors to a second render target.
+// helper between the two halves, together with the frame's camera and depth. For anti-aliasing, the viewport of scene
+// draws also moves by a sub-pixel jitter. In anti-aliasing mode the split moves to just before the first scene text
+// draw, so that the text is drawn on top of the result. Scene draws whose shape can change also write motion vectors
+// to a second render target.
 namespace ffxi_split {
 
 constexpr uint32_t ALLOCATOR_RING_SIZE = ffxi_helper_bridge::INPUT_SLOT_COUNT;
@@ -140,6 +140,10 @@ struct ListTracking {
   bool uses_helper_objects = false;
 
   bool is_scene_buffer_bound = false;
+  // The bound character image, or 0. See UpdateDrawJitter.
+  reshade::api::resource character_image = {0u};
+  // False for targets and draws that must use the game's own viewports.
+  bool can_jitter = false;
   // As set by the game, without jitter.
   uint32_t viewport_count = 0u;
   std::array<reshade::api::viewport, MAX_VIEWPORTS> viewports = {};
@@ -275,6 +279,10 @@ struct SplitState {
   uint32_t scene_height = 0u;
   // True while any list can have jittered viewports. Atomic so that render target changes cost one load without them.
   std::atomic<bool> may_have_jittered_viewports = false;
+  // Both are atomic so that draws cost two loads in frames without a character image.
+  std::atomic<bool> is_character_image_bound = false;
+  // The image that a character was drawn into in this frame, or 0.
+  std::atomic<uint64_t> character_image_handle = 0u;
   // Changed only with the mutex held. Atomic so that draws and binds cost one load when it is off.
   std::atomic<ObjectMotionStatus> object_motion_status = ObjectMotionStatus::OFF;
   // True while ObjectMotion exists. Its vertex counts must follow the game's index buffers also when the status is OFF.
@@ -317,18 +325,19 @@ static void LogOnce(SplitState* state, SkipReason reason, const char* prefix, co
 
 static void ResetFrameInputs(SplitState* state) {
   state->frame_inputs = {};
+  state->character_image_handle.store(0u, std::memory_order_relaxed);
   // Scene draws can be recognized only once the Scene Buffer is known.
   state->is_camera_wanted.store(state->scene_buffer_handle.load(std::memory_order_relaxed) != 0u,
                                 std::memory_order_relaxed);
 }
 
-// Call after the game changed the list's viewports or render targets. Unlocks the mutex before calling ReShade.
-// These calls raise no addon events, so utils::state only sees the game's viewports.
+// Call after the game changed the list's viewports or render targets, or after can_jitter changed. Unlocks the mutex
+// before calling ReShade. These calls raise no addon events, so utils::state only sees the game's viewports.
 static void UpdateViewportJitter(reshade::api::command_list* cmd_list,
                                  ListTracking* list,
                                  std::unique_lock<std::shared_mutex>* lock) {
   const auto [jitter_x, jitter_y] = split_state.jitter;
-  const bool use_jitter = list->is_scene_buffer_bound && (jitter_x != 0.f || jitter_y != 0.f);
+  const bool use_jitter = list->can_jitter && (jitter_x != 0.f || jitter_y != 0.f);
   if (!use_jitter && !list->has_jittered_viewports) return;
 
   auto viewports = list->viewports;
@@ -414,6 +423,8 @@ static void ReleaseQueue(SplitState* state) {
     list.active_allocator_slot = -1;
     list.uses_helper_objects = false;
     list.is_scene_buffer_bound = false;
+    list.character_image = {0u};
+    list.can_jitter = false;
     list.is_motion_target_bound = false;
     list.motion_pipeline = {0u};
     list.read_vertices = nullptr;
@@ -708,12 +719,12 @@ static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
     target = renodx::utils::resource::GetResourceFromView(device, rtvs[0]);
   }
   const bool is_scene_buffer = (target.handle != 0u && target.handle == scene_buffer_handle);
-  if (is_scene_buffer && dsv.handle != 0u) {
+  if (target.handle != 0u && dsv.handle != 0u) {
     depth_buffer = renodx::utils::resource::GetResourceFromView(device, dsv);
   }
 
   std::unique_lock lock(split_state.mutex);
-  if (depth_buffer.handle != 0u) {
+  if (is_scene_buffer && depth_buffer.handle != 0u) {
     split_state.frame_inputs.depth_buffer_handle = depth_buffer.handle;
     if (split_state.depth_buffer_handle != depth_buffer.handle) {
       split_state.depth_buffer_handle = depth_buffer.handle;
@@ -722,10 +733,16 @@ static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_l
       split_state.is_tracking_depth.store(true, std::memory_order_relaxed);
     }
   }
+  // No other target uses the scene depth buffer.
+  const bool is_character_image = !is_scene_buffer && depth_buffer.handle != 0u
+                                  && depth_buffer.handle == split_state.frame_inputs.depth_buffer_handle;
+  split_state.is_character_image_bound.store(is_character_image, std::memory_order_relaxed);
   const auto found = split_state.lists.find(cmd_list);
   if (found == split_state.lists.end()) return;
   auto& list = found->second;
   list.is_scene_buffer_bound = is_scene_buffer;
+  list.character_image = (is_character_image ? target : reshade::api::resource{0u});
+  list.can_jitter = is_scene_buffer;
   list.rtv = (count != 0u ? rtvs[0] : reshade::api::resource_view{0u});
   list.dsv = dsv;
   list.render_target_count = count;
@@ -942,6 +959,34 @@ static void CheckLateSceneDraw(reshade::api::command_list* cmd_list, uint32_t ve
       vertex_shader_hash, pixel_shader_hash, vertex_or_index_count, (is_indexed ? "indices" : "vertices")));
 }
 
+// Call before every draw. The game draws a character with a blur effect or a fade into an image of its own first, and
+// then draws that image into the Scene Buffer. The character needs the jitter. The finished image does not, because it
+// would move twice.
+static void UpdateDrawJitter(reshade::api::command_list* cmd_list, const DrawCall& draw) {
+  const uint64_t character_image_handle = split_state.character_image_handle.load(std::memory_order_relaxed);
+  if (character_image_handle == 0u && !split_state.is_character_image_bound.load(std::memory_order_relaxed)) return;
+  std::unique_lock lock(split_state.mutex);
+  const auto found = split_state.lists.find(cmd_list);
+  if (found == split_state.lists.end()) return;
+  auto& list = found->second;
+  bool can_jitter = list.is_scene_buffer_bound;
+  if (list.character_image.handle != 0u) {
+    // The game also uses the image to test the visibility of lights, with screen-space draws.
+    can_jitter = renodx::utils::state::GetCurrentShaderHash(cmd_list, reshade::api::pipeline_stage::vertex_shader)
+                 != SCREEN_SPACE_VS_HASH;
+    if (can_jitter) {
+      split_state.character_image_handle.store(list.character_image.handle, std::memory_order_relaxed);
+    }
+  } else if (can_jitter && character_image_handle != 0u && !draw.is_indexed && draw.count == 4u) {
+    const auto texture_view = renodx::utils::state::GetBoundResourceView(
+        cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u);
+    can_jitter = renodx::utils::resource::GetResourceFromView(cmd_list->get_device(), texture_view).handle
+                 != character_image_handle;
+  }
+  if (std::exchange(list.can_jitter, can_jitter) == can_jitter) return;
+  UpdateViewportJitter(cmd_list, &list, &lock);
+}
+
 // Call before every draw. Gives a draw that can have its own motion the motion pipeline and the second render target,
 // and gives every other draw the game's own state. The native calls raise no addon events, so utils::state only sees the
 // game's state.
@@ -961,7 +1006,8 @@ static void UpdateObjectMotion(reshade::api::command_list* cmd_list, const DrawC
   // Returns false when the draw must use the game's own state.
   const auto bind_motion_state = [&]() -> bool {
     if (status != ObjectMotionStatus::RECORDING || pipeline_info == nullptr) return false;
-    if (!list.is_scene_buffer_bound || list.render_target_count != 1u || list.dsv.handle == 0u) return false;
+    if (!list.is_scene_buffer_bound && list.character_image.handle == 0u) return false;
+    if (list.render_target_count != 1u || list.dsv.handle == 0u) return false;
     if (draw.instance_count != 1u || draw.first_instance != 0u || draw.vertex_offset != 0) return false;
     if (draw.count == 0u || list.viewport_count != 1u || list.vertex_buffer.handle == 0u) return false;
     if (draw.is_indexed && (list.index_buffer.handle == 0u || list.index_size != 2u)) return false;
@@ -1409,6 +1455,7 @@ static bool OnDraw(reshade::api::command_list* cmd_list,
       .first_instance = first_instance,
       .is_indexed = false,
   };
+  UpdateDrawJitter(cmd_list, draw);
   UpdateObjectMotion(cmd_list, draw);
   CheckLateSceneDraw(cmd_list, vertex_count, false);
   return false;
@@ -1429,6 +1476,7 @@ static bool OnDrawIndexed(reshade::api::command_list* cmd_list,
       .first_instance = first_instance,
       .is_indexed = true,
   };
+  UpdateDrawJitter(cmd_list, draw);
   UpdateObjectMotion(cmd_list, draw);
   CheckLateSceneDraw(cmd_list, index_count, true);
   return false;
@@ -1465,7 +1513,11 @@ static void UpdateHelperRoundTrip(ffxi_helper::AntiAliasingMethod method,
   for (auto& [cmd_list, list] : split_state.lists) {
     has_jittered_viewports |= list.has_jittered_viewports;
     // Render target changes are no longer tracked without a Scene Buffer.
-    list.is_scene_buffer_bound &= !must_stop;
+    if (must_stop) {
+      list.is_scene_buffer_bound = false;
+      list.character_image = {0u};
+      list.can_jitter = false;
+    }
   }
   split_state.may_have_jittered_viewports.store(has_jittered_viewports, std::memory_order_relaxed);
 

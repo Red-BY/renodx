@@ -66,6 +66,7 @@ constexpr float SCENE_BLIT_MODE_DISPLAY = 1.f;
 constexpr float SCENE_BLIT_MODE_SDR = 2.f;
 constexpr float SCENE_BLIT_MODE_UI_BACKGROUND = 3.f;
 constexpr float SCENE_BLIT_MODE_UI_SCALED = 4.f;
+constexpr float SCENE_TEXT_MODE_CHARACTER_BLUR = -1.f;
 constexpr float SCENE_TEXT_MODE_NONE = 0.f;
 constexpr float SCENE_TEXT_MODE_ALPHA = 1.f;
 constexpr float SCENE_TEXT_MODE_MAX = 2.f;
@@ -358,6 +359,23 @@ bool OnReplaceSceneText(reshade::api::command_list* cmd_list) {
   const uint32_t vertex_shader_hash = renodx::utils::state::GetCurrentShaderHash(
       cmd_list, reshade::api::pipeline_stage::vertex_shader);
   if (vertex_shader_hash != ffxi_split::SCREEN_SPACE_VS_HASH) return true;
+
+  // The blur around a character uses the same two shaders as name plates, but its texture is a render target.
+  const auto texture = renodx::utils::resource::GetResourceFromView(
+      cmd_list->get_device(),
+      renodx::utils::state::GetBoundResourceView(
+          cmd_list, reshade::api::shader_stage::pixel, reshade::api::descriptor_type::shader_resource_view, 0u));
+  bool is_render_target = false;
+  if (texture.handle != 0u) {
+    renodx::utils::resource::GetLiveResourceInfo(texture, [&](const renodx::utils::resource::ResourceInfo& info) {
+      is_render_target = (info.desc.usage & reshade::api::resource_usage::render_target)
+                         != reshade::api::resource_usage::undefined;
+    });
+  }
+  if (is_render_target) {
+    shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_CHARACTER_BLUR;
+    return true;
+  }
 
   shader_injection.custom_scene_text_mode = SCENE_TEXT_MODE_ALPHA;
   bool use_text_split =
