@@ -861,6 +861,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x17E85B0E),
     CustomShaderEntry(0xAEB7F7F9),
     CustomShaderEntry(0xC2FAB68B),
+    CustomShaderEntry(0xC20F73D9),
     CustomShaderEntryCallback(0xA468F74B, &OnReplaceSceneText),
     CustomShaderEntry(0xB69C7584),
 };

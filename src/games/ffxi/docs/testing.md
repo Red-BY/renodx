@@ -47,6 +47,7 @@ See the [README](../README.md) for requirements and [technical.md](./technical.m
 37. In each output mode, select the `Off` preset and confirm the vanilla look. Then, with `Off` selected, turn Windows HDR off or on so that **Output Mode** changes, select `Preset #1`, and confirm the values are the ones saved for the new mode.
 38. After a change to the replacement shaders, compare the same views before and after with `Vanilla`, `Prism` and the `Off` preset: a town and an outdoor area with fog, water or metal with reflections, foliage and other cut-out textures, character equipment, spell effects, names and damage numbers, and the interface. Confirm there is no visible difference and `ReShade.log` has no new error. Repeat once with **Anti-Aliasing Method** on and confirm moving characters have no new trails.
 39. Open **Info** and confirm the **Credits** card is below **Status**, its text wraps when the overlay is narrow, and it is not dimmed with the `Off` preset.
+40. In `HDR10` with `Prism`, stand near a character with the game's blur effect, such as the trust Selh'teus, and turn the effect off and on. Confirm its highlights are equally bright both ways in Lilium's HDR Analysis. Repeat with `Vanilla` and in `SDR`, and watch a character fade in and out. Confirm no jump in brightness.
 
 ## DLAA
 

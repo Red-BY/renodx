@@ -32,7 +32,7 @@ What the addon uses from RenoDX and ReShade, and why. Update it when a capabilit
 | `r16g16b16a16_typeless` upgrade, `1024×720` and larger | dgVoodoo2 views these targets as `unorm`, which clips at `1.0`. Float views keep highlights | Keep | Step 3 |
 | Swap chain proxy shaders | `SwapChainPass` encodes the float display buffer to HDR10 or SDR | Keep | Steps 5 and 6 |
 | The addon's `UNORM16` UI buffer and `interface_*` shaders | Interface layers need the original clamp at 0 and 1, which the float upgrade removes | Keep | Step 29 |
-| 20 replacement shaders | Each clips RGB at `1.0`, or draws the interface. See [Shader Files](./technical.md#shader-files) | Keep | Step 38 |
+| 21 replacement shaders | Each clips RGB at `1.0`, or draws the interface. See [Shader Files](./technical.md#shader-files) | Keep | Step 38 |
 | `depth_copy.cs_5_1.hlsl` | Copies the game's depth for the helper | Keep, anti-aliasing only | `DLAA` section |
 
 ## ReShade Events
