@@ -40,6 +40,8 @@ Set these in Final Fantasy XI Config, or in your launcher's settings if it has i
 - **Anti-Aliasing Method**: use `DLAA` on NVIDIA RTX GPUs and `FSR 4` on Radeon RX 6000 and newer. `FSR 3` works on a wide variety of GPUs. See [Anti-Aliasing Files](#anti-aliasing-files) for what each one needs.
 - **DLAA Preset**: keep `K`, the best choice for most players. If your GPU struggles, try the lighter `E` or `F` (CNN). `L` and `M` are very heavy and are not recommended here: they are made for upscaling from low resolutions, which DLAA does not do.
 
+[Portfix](https://github.com/voetre/portfix) is also recommended, but not required. It fixes several of the game's visual effects and supports Ashita and Windower.
+
 ## 4GB Patch
 
 Without the patch, the game can use only 2 GB of memory. It can then crash when ReShade reloads its effects, for example after a change of **Output Mode**.

@@ -83,6 +83,11 @@ In these steps and on the Debug page, turning **DLAA** on or off means setting *
 26. In a still scene, compare `gpu_gap_avg` in `ReShade.log` with the page open and closed. A small difference is expected.
 27. With names, damage numbers and a full chat log, confirm **Scene Draws**, **Scene Text** and **Interface Draws** show values. Hide the interface and confirm **Interface Draws** falls.
 28. In a crowded place without moving, compare `cpu_avg` in the log and the frame rate with the page open and closed. Alternate several times, because players walking by change both.
+29. Turn the game's blur effect on and stand near a character that has it, such as the trust Selh'teus or a summon. Confirm its edges are as smooth as with the effect off, also while it walks and attacks. The character can look slightly softer. Turn the effect off and confirm the character still looks as before.
+30. Watch characters fade in and out, for example by walking toward and away from a crowd. Confirm no shaking, doubled edges or flash at the start and end of the fade.
+31. With Portfix, repeat step 29 with `/portfix halo` on and off, and once without Portfix. Confirm the character's edges stay smooth each time. With the halo fix off, the blocky outline is the game's own.
+32. Let a character with the effect walk in front of and behind other characters and scenery, also with several such characters on screen. Confirm correct edges, and that no character takes over the movement of another one.
+33. At night, stand near lanterns and turn the camera. Confirm their glow does not flicker more than with **DLAA** off.
 
 ## FSR
 
@@ -100,6 +105,7 @@ These checks are for an NVIDIA RTX GPU.
 10. With `FSR 3`, end `renodx-ffxi-helper.exe` in Task Manager. Confirm the original scene and `Helper Stopped`. Select `DLAA` and confirm it starts.
 11. Restart with `FSR 3` saved. Confirm it is still selected and becomes `Active`.
 12. With a `4096x4096` background, play for about 15 minutes with `FSR 3`. Confirm no crash and no new error in `ReShade.log`.
+13. Repeat DLAA steps 29 to 33 with `FSR 3`.
 
 ## Debug Page (Debug builds)
 
@@ -108,7 +114,7 @@ These checks are for an NVIDIA RTX GPU.
 - **Copy**: the scene, unchanged.
 - **Depth Debug**: the scene depth. The far plane is magenta. Other surfaces go from black at 1 world unit from the camera to white at 1000.
 - **Motion Debug**: motion since the last frame. Dark gray is no motion. The color is the direction, and it is brighter and more saturated at higher speeds, up to 64 pixels per frame. White marks an invalid value. Scenery shows camera motion. With **Object Motion Vectors** on, characters and moving scenery, such as doors, ships and windmills, show their own motion.
-- **Anti-Aliasing**: the scene, anti-aliased with the selected method. While it runs, the addon moves the viewport of Scene Buffer draws by less than half a pixel, differently in each frame. When the method is unavailable, the scene is unchanged and there is no movement. Name plates and damage numbers are drawn on top of the result, without the movement. Turn off **Nameplates After Anti-Aliasing** (on by default) to send them through anti-aliasing with the scene.
+- **Anti-Aliasing**: the scene, anti-aliased with the selected method. While it runs, the addon moves the viewport of scene draws by less than half a pixel, differently in each frame. When the method is unavailable, the scene is unchanged and there is no movement. Name plates and damage numbers are drawn on top of the result, without the movement. Turn off **Nameplates After Anti-Aliasing** (on by default) to send them through anti-aliasing with the scene.
 
 **Object Motion Vectors** (**Debug** page, on by default) works in `Motion Debug` and `Anti-Aliasing`. Characters and other models that the game animates on the CPU then also write motion vectors to a texture, and so does scenery that moves, such as doors, ships, lifts and windmills. The helper uses them instead of camera motion where the model is visible. They include walking and animation. `ReShade.log` has these `ffxi_motion` lines:
 
@@ -116,7 +122,7 @@ These checks are for an NVIDIA RTX GPU.
 - `No motion vectors for vertex shader ... with pixel shader ...`: a pair that keeps the game's own shaders, with the reason.
 - `draws=... matched=... patched=... cpu_avg=... cpu_max=... clipped=... copied_avg=... uncounted=... counted=... dropped=... scenery_draws=... scenery_moving=... scenery_unsure=... scenery_patched=...`: totals since the last such line, after every 120 splits. `draws` can have their own motion, `matched` were also found in the frame before, and `patched` wrote motion vectors, including scenery. `clipped` have only camera motion in the next frame, because their vertices did not fit in the copy. `uncounted` have no known vertex count, so 4096 vertices are copied for each of them. They still have their own motion, but it would be wrong for a model that uses more vertices. `counted` are the index ranges that were read, which takes a few frames after a model first appears, and `dropped` are the counts discarded because the game changed or destroyed the index buffer. `scenery_draws` are scenery draws that were checked for movement, which are not part of `draws`. `scenery_moving` moved within the last 30 frames, `scenery_unsure` are those without a certain match in the frame before, and `scenery_patched` wrote motion vectors. The CPU times and the copied vertices are per frame.
 
-The addon reads the view and projection matrices from the first scene draw that has a complete camera, and copies the scene depth buffer to a texture shared with the helper. A frame without a camera or without depth is shown unchanged. This is expected on the first frames. `no_camera` in the `ffxi_split` timing lines counts the frames without a camera. The game also uses the scene depth buffer with a second window-sized target, for a visibility test (vertex shader `0x150A0E4C` with pixel shader `0x0A37509C`). That test does not write depth.
+The addon reads the view and projection matrices from the first scene draw that has a complete camera, and copies the scene depth buffer to a texture shared with the helper. A frame without a camera or without depth is shown unchanged. This is expected on the first frames. `no_camera` in the `ffxi_split` timing lines counts the frames without a camera. The game also uses the scene depth buffer with a second window-sized target, for a visibility test (vertex shader `0x150A0E4C` with pixel shader `0x0A37509C`). That test does not write depth. Characters with a blur effect or a fade are drawn into that same target first, with depth, and have jitter and their own motion there.
 
 1. Start the game with **DLAA** on and **Helper Mode** at `Copy`. Confirm the image is unchanged and `ReShade.log` has no `Scene depth skipped` or `The scene depth buffer is cleared` line.
 2. Select `Depth Debug`. Confirm distant scenery has clean shading that is not blank, flickering or overwritten by shadows. Note whether the sky is magenta.
@@ -149,3 +155,4 @@ The addon reads the view and projection matrices from the first scene draw that 
     - Restart with **DLAA** on and **Helper Mode** at `Anti-Aliasing`. Confirm `Waiting for 3D Scene` until a 3D scene is shown, perhaps `Starting` for a moment, and then a steady `Active` in town, in combat and while the camera moves.
     - End `renodx-ffxi-helper.exe` in Task Manager while a 3D scene is shown. Confirm `Helper Stopped`. Turn **DLAA** `Off` and `On` and confirm `Active` returns.
     - Close the game, move `nvngx_dlss.dll` away and start the game. Confirm `Unavailable` once a 3D scene is shown. Put the file back afterward.
+27. In `Motion Debug`, watch a character with the game's blur effect walk while the camera stands still. Confirm it lights up like other characters. Repeat with one that fades in or out.

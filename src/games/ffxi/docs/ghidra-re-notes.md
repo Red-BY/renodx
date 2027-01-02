@@ -73,4 +73,20 @@ Exact per-frame render order:
 ## 6. `D3DTOP_MODULATE2X` / `MODULATE4X` Audit
 
 - 32 functions across `FFXiMain.dll` set `D3DTSS_COLOROP = D3DTOP_MODULATE2X` or `MODULATE4X`, including several 2D/UI/overlay paths (`FUN_10161B70`, `FUN_10120880`, `FUN_1000C0B0`, `FUN_1000A820`, `FUN_10011A00`, `FUN_100132B0`, `FUN_1021EBD0`, `FUN_1025F220`).
-- Confirms the 6 remaining clamped non-fogged `MODULATE2X` shaders cannot be blindly unclamped globally without RT/pass gating.
+- Confirms the 5 remaining clamped non-fogged `MODULATE2X` shaders cannot be blindly unclamped globally without RT/pass gating.
+
+## 7. Characters with a Blur Effect or a Fade (`FUN_1002B6E0`)
+
+`FUN_1002B6E0` draws one character. It uses a separate image when the character has a blur list and game setting `200` is on, or when its color alpha is not `0x80` (fading).
+
+1. `FUN_1001D240` pushes the scene-sized image `DAT_10457F00` with the current depth surface and clears color only. `FUN_1001D0A0` creates the image.
+2. `FUN_1002C360` draws the model, with depth test and depth write on. Each part also goes into the shadow target.
+3. `FUN_1001D350` pops the image.
+4. With a blur list, `FUN_10038A80` copies the image to the 256×256 target `DAT_1047CB08`, and `FUN_10038E10` draws N quads from that copy into the Scene Buffer, offset in a circle and tinted. The last one is opaque and alpha tested. Portfix draws these quads from the full-size image instead.
+5. `FUN_1001D3B0` draws the full-size image into the Scene Buffer with the fade's alpha.
+
+All quads are `DrawPrimitiveUP` strips of 4 vertices (`XYZRHW | DIFFUSE | TEX1`) without depth test or depth write.
+
+- **Seen in a recording** of three fading characters: the model uses `0x4CE3AA3B` with `0x4B592F3A` and the scene camera, as in the normal path, and the last paste uses `0x150A0E4C` with `0xC20F73D9`. A blur was not recorded.
+- **Shared image**: The visibility test for lights (`0x150A0E4C` with `0x0A37509C`) draws into the same image.
+- **Second output**: When `FUN_1000D660` returns true, the game also fills `DAT_10457F04` and `DAT_1047CB0C`. These targets were in no recording.
